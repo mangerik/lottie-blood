@@ -1,0 +1,10 @@
+/// `lottie_web`: the renderer as a WebAssembly module. `player.js` is its JavaScript side.
+Package {
+    name: "lottie_web"
+    caps: []
+    deps: [
+        Dep { name: "lottie", caps: [] }
+        Dep { name: "svg", source: .Blood, caps: [] }
+    ]
+    ffi: Ffi { symbols: ["lottie_*"] }
+}

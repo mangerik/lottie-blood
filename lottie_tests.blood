@@ -1,0 +1,104 @@
+namespace lottie
+
+priv fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.01 }
+
+/// A 20x20 file with one shape layer holding `shapes`, plus extra layer fields.
+priv fn file(shapes: str, extra: str) -> str {
+    r#"{"v":"5.7.0","w":20,"h":20,"fr":10,"ip":0,"op":10,"layers":[{"ty":4,"ind":1,"ip":0,"op":10,"st":0,"ks":{}EXTRA,"shapes":[SHAPES]}]}"#
+        .replace("EXTRA", extra).replace("SHAPES", shapes)
+}
+
+priv const RED_BOX: str = r#"{"ty":"rc","p":{"k":[10,10]},"s":{"k":[10,10]},"r":{"k":0}},{"ty":"fl","c":{"k":[1,0,0,1]},"o":{"k":100}}"#
+
+priv fn pixel(c: svg.Canvas, x: u64, y: u64) -> u32 { std.bytes.load_u32_le(c.pixels, (y * c.width + x) * 4) }
+
+priv fn first_frame(text: str, frame: f64) -> svg.Canvas fails { Error, svg.Error } {
+    let doc = parse(text)?
+    let r = Renderer.new(doc.w, doc.h)
+    r.draw(doc, frame)?
+}
+
+test "easing keeps its ends and is symmetric" {
+    assert ease(0.4, 0.0, 0.6, 1.0, 0.0) == 0.0
+    assert ease(0.4, 0.0, 0.6, 1.0, 1.0) == 1.0
+    assert near(ease(0.4, 0.0, 0.6, 1.0, 0.5), 0.5)
+    assert ease(0.4, 0.0, 0.6, 1.0, 0.2) < 0.2
+}
+
+test "a filled box lands where it should" {
+    let c = first_frame(file(RED_BOX, ""), 0.0)?
+    assert pixel(c, 10, 10) == 0xFF0000FFu32
+    assert pixel(c, 2, 2) == 0u32
+}
+
+test "a layer is hidden after its out point" {
+    let c = first_frame(file(RED_BOX, ""), 10.0)?
+    assert pixel(c, 10, 10) == 0u32
+}
+
+test "keyframes interpolate and hold" {
+    let moving = r#"{"ty":"el","p":{"k":[{"t":0,"s":[0,10],"o":{"x":0,"y":0},"i":{"x":1,"y":1}},{"t":10,"s":[20,10]}]},"s":{"k":[4,4]}},{"ty":"fl","c":{"k":[0,0,1,1]},"o":{"k":100}}"#
+    let c = first_frame(file(moving, ""), 5.0)?
+    assert pixel(c, 10, 10) == 0xFFFF0000u32
+    assert pixel(c, 2, 10) == 0u32
+    let held = moving.replace("\"t\":0,", "\"t\":0,\"h\":1,")
+    let d = first_frame(file(held, ""), 9.0)?
+    assert pixel(d, 0, 10) != 0u32
+    assert pixel(d, 10, 10) == 0u32
+}
+
+test "a subtract mask cuts a hole" {
+    let hole = r#","masksProperties":[{"mode":"s","inv":false,"o":{"k":100},"pt":{"k":{"c":true,"v":[[8,8],[12,8],[12,12],[8,12]],"i":[[0,0],[0,0],[0,0],[0,0]],"o":[[0,0],[0,0],[0,0],[0,0]]}}}]"#
+    let c = first_frame(file(RED_BOX, hole), 0.0)?
+    assert pixel(c, 10, 10) == 0u32
+    assert pixel(c, 6, 6) == 0xFF0000FFu32
+}
+
+test "trimming keeps the asked-for length" {
+    let list: Vec<Contour> = [Contour.rect(0.0, 0.0, 10.0, 10.0, 0.0)]
+    trim(mut list, 0, trim_range(0.0, 25.0, 0.0, false))
+    assert !list[0].closed
+    assert near(total_of(list[0].lengths()), 10.0)
+    // Wrapping past the start keeps the length too.
+    let wrapped: Vec<Contour> = [Contour.rect(0.0, 0.0, 10.0, 10.0, 0.0)]
+    trim(mut wrapped, 0, trim_range(0.0, 50.0, 270.0, false))
+    assert near(total_of(wrapped[0].lengths()), 20.0)
+}
+
+test "dashes cover their share of the line" {
+    let line: Vec<Contour> = [Contour.from_vertices([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0], false)]
+    let cut = dash(line, [2.0, 3.0], 0.0)
+    assert cut.len() == 2
+    assert near(cut[1].segs[0].x0, 5.0)
+}
+
+test "linear gradient runs from one end to the other" {
+    let g = r#"{"ty":"rc","p":{"k":[10,10]},"s":{"k":[20,20]},"r":{"k":0}},{"ty":"gf","t":1,"o":{"k":100},"s":{"k":[0,0]},"e":{"k":[20,0]},"g":{"p":2,"k":{"k":[0,1,0,0,1,0,0,1]}}}"#
+    let c = first_frame(file(g, ""), 0.0)?
+    assert (pixel(c, 0, 5) & 255u32) > 240u32
+    assert ((pixel(c, 19, 5) >> 16u32) & 255u32) > 240u32
+}
+
+test "versions compare by number" {
+    assert older_than("4.1.8", 4, 1, 9)
+    assert !older_than("4.10.0", 4, 1, 9)
+    assert !older_than("5.0.0", 4, 1, 9)
+}
+
+test "unsupported features are reported" {
+    let doc = parse(file(r#"{"ty":"rp"}"#, ""))?
+    assert doc.warnings.len() == 1
+}
+
+test "bad input is refused" {
+    assert (try parse("nope")) is .Err
+    assert (try parse("{}")) is .Err
+}
+
+test "straight motion paths ignore overshooting tangents" {
+    let shape = r#"{"ty":"el","p":{"k":[{"t":0,"s":[0,10],"to":[-8,0],"ti":[30,0],"o":{"x":0,"y":0},"i":{"x":1,"y":1}},{"t":10,"s":[20,10]}]},"s":{"k":[4,4]}},{"ty":"fl","c":{"k":[0,0,1,1]},"o":{"k":100}}"#
+    let doc = parse(file(shape, ""))?
+    let (x, y) = doc.layers[0].items[0].pos.xy(5.0)
+    assert near(x, 10.0)
+    assert near(y, 10.0)
+}

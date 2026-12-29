@@ -1,0 +1,10 @@
+/// `lottie`: renders Lottie (Bodymovin) JSON animations to pixels on the CPU.
+Package {
+    name: "lottie"
+    version: "0.1.0"
+    entry: "lottie.main"
+    deps: [
+        Dep { name: "svg", source: .Blood, caps: [] }
+        Dep { name: "image", source: .Blood, caps: [] }
+    ]
+}

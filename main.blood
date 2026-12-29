@@ -1,0 +1,131 @@
+/// The command line: `info`, `frame` and `render`.
+namespace lottie
+
+priv const USAGE: str = "usage:
+  lottie info FILE.json
+  lottie frame FILE.json N OUT.png
+  lottie render FILE.json OUT.mp4|OUT.webm|OUT.gif
+WebM keeps transparency. MP4 and GIF are drawn on white. render needs ffmpeg.
+"
+
+/// Why a command stopped.
+priv struct Stop { message: str }
+
+/// Frames drawn before each write. Bounds memory while keeping every core busy.
+priv const BATCH: u64 = 16
+
+pub fn Doc.frames(d: Doc) -> u64 { std.num.max<f64>(std.f64.floor(d.op - d.ip), 0.0).to_u64() }
+
+/// One frame as straight RGBA, over white when `opaque`.
+priv fn pixels_of(doc: Doc, frame: u64, opaque: bool) -> Result<Vec<u8>, svg.Error> {
+    try {
+        let r = Renderer.new(doc.w, doc.h)
+        let c = r.draw(doc, frame.to_f64())?
+        if opaque {
+            let page = svg.canvas_try_new(doc.w, doc.h)?
+            svg.canvas_clear(mut page, 0xFFFF_FFFFu32)
+            svg.composite_layer(mut page, c, 1.0)
+            c = move page
+        }
+        let svg.Surface { pixels, .. } = svg.canvas_into_surface(move c)
+        pixels
+    }
+}
+
+priv fn load(path: str) -> Doc needs { std.sys.Fs } fails { Stop } {
+    let text = std.sys.Fs.read_text(path) catch { e => fail Stop { message: "cannot read $path" } }
+    parse(text) catch {
+        Error.BadJson => fail Stop { message: "$path is not valid JSON" },
+        Error.NotLottie => fail Stop { message: "$path is not a Lottie animation" },
+    }
+}
+
+priv fn save_frame(doc: Doc, n: u64, path: str) needs { std.sys.Fs } fails { Stop } {
+    let px = match pixels_of(doc, n, false) {
+        .Ok(v) => v,
+        .Err(_) => fail Stop { message: "cannot draw a ${doc.w}x${doc.h} canvas" },
+    }
+    let png = image.png_encode(image.Image { w: doc.w.to_u32(), h: doc.h.to_u32(), pixels: move px }) catch { _ => fail Stop { message: "cannot encode the frame" } }
+    std.sys.Fs.write(path, png) catch { _ => fail Stop { message: "cannot write $path" } }
+}
+
+priv fn encoder(doc: Doc, path: str) -> std.sys.Command {
+    let c = std.sys.command("ffmpeg")
+    let size = "${doc.w}x${doc.h}"
+    let args: Vec<str> = ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", size, "-r", "${doc.fps}", "-i", "-"]
+    for a in args { std.sys.arg(mut c, a) }
+    let tail: Vec<str> = if path.ends_with(".webm") {
+        ["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-crf", "24", "-b:v", "0", "-row-mt", "1", "-cpu-used", "4"]
+    } else if path.ends_with(".gif") {
+        ["-vf", "split[a][b];[a]palettegen[p];[b][p]paletteuse"]
+    } else {
+        // H.264 in 4:2:0 needs even sides.
+        ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2:color=white", "-c:v", "libx264", "-crf", "16", "-preset", "fast", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+    }
+    for a in tail { std.sys.arg(mut c, a) }
+    // `file:` keeps a name such as `-x.mp4` or `a:b.mp4` from being read as something else.
+    std.sys.arg(mut c, "file:$path")
+    c
+}
+
+priv fn render(doc: Doc, path: str) needs { std.sys.Process, std.tasks.Tasks } fails { Stop } {
+    let total = doc.frames()
+    if total == 0 { fail Stop { message: "the animation has no frames" } }
+    let child = std.sys.spawn_io(encoder(doc, path), std.sys.SpawnOptions.piped()) catch { _ => fail Stop { message: "cannot start ffmpeg. Is it installed?" } }
+    let opaque = !path.ends_with(".webm")
+    let problem: Option<str> = .None
+    let at: u64 = 0
+    while at < total && problem is .None {
+        let batch = [n for n in at..std.num.min<u64>(at + BATCH, total)]
+        let drawn = std.tasks.par_map(batch) { n => pixels_of(doc, n, opaque) }
+        for d in drawn {
+            match d {
+                .Ok(px) => { child.write_all(px) catch { _ => { problem = .Some("ffmpeg stopped early") } } },
+                .Err(_) => { problem = .Some("cannot draw a ${doc.w}x${doc.h} canvas") },
+            }
+            if problem is .Some(_) { break }
+        }
+        at += BATCH
+    }
+    child.close_stdin()
+    let done = std.sys.IoChild.close(move child) catch { _ => fail Stop { message: problem ?? "ffmpeg failed" } }
+    if problem is .Some(p) { fail Stop { message: p.clone() } }
+    if !(done.status is .Code(0)) { fail Stop { message: "ffmpeg could not write $path" } }
+}
+
+priv fn warn_all(doc: Doc) needs { std.sys.Stdio } {
+    for w in doc.warnings { std.sys.Stdio.eprintln("not supported, ignored: $w") }
+}
+
+priv fn run(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
+    if a.len() == 2 && a[0] == "info" {
+        let doc = load(a[1])?
+        std.sys.Stdio.write_out("${doc.w}x${doc.h}, ${doc.fps} fps, ${doc.frames()} frames, ${doc.layers.len()} layers\n")?
+        for w in doc.warnings { std.sys.Stdio.write_out("not supported, ignored: $w\n")? }
+        return 0
+    }
+    if a.len() == 4 && a[0] == "frame" {
+        let n = std.num.parse_u64(a[2]) catch { _ => fail Stop { message: "N must be a frame number" } }
+        let doc = load(a[1])?
+        warn_all(doc)
+        save_frame(doc, n, a[3])?
+        return 0
+    }
+    if a.len() == 3 && a[0] == "render" {
+        let doc = load(a[1])?
+        warn_all(doc)
+        render(doc, a[2])?
+        return 0
+    }
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try { run(std.os.args())? } catch {
+            Stop { message } => { std.sys.Stdio.eprintln("lottie: $message"); 1 },
+            std.sys.IoError { .. } => 1,
+        }
+    }
+}

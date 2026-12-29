@@ -1,0 +1,545 @@
+/// The typed animation model, and the parser from Lottie JSON into it.
+namespace lottie
+
+/// One keyframe. Paths are flattened to numbers, so they share this type with every other value.
+pub struct Key {
+    pub t: f64,
+    pub hold: bool,
+    pub s: Vec<f64>,
+    pub e: Vec<f64>,
+    /// Easing handles, one per component or one for all.
+    pub ox: Vec<f64>,
+    pub oy: Vec<f64>,
+    pub ix: Vec<f64>,
+    pub iy: Vec<f64>,
+    /// Spatial tangents of a motion path. Empty when the path is straight.
+    pub to: Vec<f64>,
+    pub ti: Vec<f64>,
+}
+
+/// An animatable value: `fixed` when `keys` is empty.
+pub struct Prop {
+    pub keys: Vec<Key>,
+    pub fixed: Vec<f64>,
+}
+
+pub struct Xform {
+    pub anchor: Prop,
+    pub pos: Prop,
+    pub split: bool,
+    pub px: Prop,
+    pub py: Prop,
+    pub scale: Prop,
+    pub rot: Prop,
+    pub opacity: Prop,
+    pub skew: Prop,
+    pub skew_axis: Prop,
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Group, Path, Ellipse, Rect, Star, Fill, Stroke, Trim, Other }
+
+/// One entry of a shape layer. Which properties matter depends on `kind`.
+pub struct Item {
+    pub kind: Kind,
+    pub kids: Vec<Item>,
+    pub tr: Xform,
+    /// Path vertices, six numbers each: x, y, in dx, in dy, out dx, out dy.
+    pub path: Prop,
+    pub closed: bool,
+    pub pos: Prop,
+    pub size: Prop,
+    pub round: Prop,
+    pub inner_r: Prop,
+    pub inner_round: Prop,
+    pub outer_r: Prop,
+    pub points: Prop,
+    pub rot: Prop,
+    pub polygon: bool,
+    pub reversed: bool,
+    pub color: Prop,
+    pub opacity: Prop,
+    pub width: Prop,
+    pub even_odd: bool,
+    pub cap: u64,
+    pub join: u64,
+    pub miter: f64,
+    pub dashes: Vec<Prop>,
+    pub dash_offset: Prop,
+    /// 0 = plain color, 1 = linear, 2 = radial.
+    pub gradient: u64,
+    pub stops: Prop,
+    pub stop_count: u64,
+    pub g_start: Prop,
+    pub g_end: Prop,
+    pub start: Prop,
+    pub end: Prop,
+    pub offset: Prop,
+    pub sequential: bool,
+}
+
+@derive(Copy, Eq)
+pub enum MaskMode { Add, Subtract, Intersect, Skip }
+
+pub struct Mask {
+    pub mode: MaskMode,
+    pub inverted: bool,
+    pub closed: bool,
+    pub path: Prop,
+    pub opacity: Prop,
+}
+
+pub struct Layer {
+    pub ty: u64,
+    pub ind: i64,
+    pub parent: i64,
+    pub ip: f64,
+    pub op: f64,
+    pub st: f64,
+    pub stretch: f64,
+    pub hidden: bool,
+    pub is_matte: bool,
+    pub matte: u64,
+    pub tr: Xform,
+    pub items: Vec<Item>,
+    pub masks: Vec<Mask>,
+    pub asset: str,
+    pub w: f64,
+    pub h: f64,
+    pub color: Vec<f64>,
+    pub has_remap: bool,
+    pub remap: Prop,
+}
+
+pub struct Asset {
+    pub id: str,
+    pub layers: Vec<Layer>,
+}
+
+pub struct Doc {
+    pub w: u64,
+    pub h: u64,
+    pub fps: f64,
+    pub ip: f64,
+    pub op: f64,
+    pub layers: Vec<Layer>,
+    pub assets: Vec<Asset>,
+    /// Features the file uses that this renderer ignores.
+    pub warnings: Vec<str>,
+}
+
+@derive(Show)
+pub enum Error { BadJson, NotLottie }
+
+priv struct Ctx {
+    byte_colors: bool,
+    warnings: Vec<str>,
+}
+
+priv fn warn(mut c: Ctx, text: str) {
+    for w in c.warnings { if w == text { return } }
+    c.warnings.push(text.clone())
+}
+
+pub fn Prop.of(v: f64) -> Prop { Prop { keys: [], fixed: [v] } }
+pub fn Prop.pair(x: f64, y: f64) -> Prop { Prop { keys: [], fixed: [x, y] } }
+priv fn Prop.none() -> Prop { Prop { keys: [], fixed: [] } }
+
+priv fn num_of(o: std.json.Value, key: str, fallback: f64) -> f64 {
+    if o.get_view(key) is .Some(v) { v.as_f64() ?? fallback } else { fallback }
+}
+
+priv fn int_of(o: std.json.Value, key: str, fallback: i64) -> i64 {
+    num_of(o, key, fallback.to_f64()).to_i64()
+}
+
+/// Lottie writes flags as `true` or as `1`.
+priv fn flag_of(o: std.json.Value, key: str) -> bool {
+    if o.get_view(key) is .Some(v) { v.as_bool() ?? ((v.as_f64() ?? 0.0) != 0.0) } else { false }
+}
+
+priv fn text_of(o: std.json.Value, key: str) -> str {
+    if o.get_view(key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+priv fn push_shape(o: std.json.Value, mut out: Vec<f64>) {
+    let .Some(vs) = o.get_view("v") else { return }
+    let .Some(ins) = o.get_view("i") else { return }
+    let .Some(outs) = o.get_view("o") else { return }
+    for k in 0..vs.len() {
+        push_xy(vs, k, mut out)
+        push_xy(ins, k, mut out)
+        push_xy(outs, k, mut out)
+    }
+}
+
+priv fn push_xy(list: std.json.Value, k: u64, mut out: Vec<f64>) {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    if list.at_view(k) is .Some(p) {
+        if p.at_view(0) is .Some(a) { x = a.as_f64() ?? 0.0 }
+        if p.at_view(1) is .Some(b) { y = b.as_f64() ?? 0.0 }
+    }
+    out.push(x)
+    out.push(y)
+}
+
+/// Numbers from a number, an array of numbers, a path, or a one-path array.
+priv fn numbers(v: std.json.Value) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if v.is_object() {
+        push_shape(v, mut out)
+    } else if v.is_array() {
+        for k in 0..v.len() {
+            if v.at_view(k) is .Some(x) {
+                if x.is_object() { push_shape(x, mut out) } else { out.push(x.as_f64() ?? 0.0) }
+            }
+        }
+    } else {
+        out.push(v.as_f64() ?? 0.0)
+    }
+    out
+}
+
+priv fn numbers_at(o: std.json.Value, key: str) -> Vec<f64> {
+    if o.get_view(key) is .Some(v) { numbers(v) } else { [] }
+}
+
+priv fn handle(o: std.json.Value, key: str, axis: str) -> Vec<f64> {
+    if o.get_view(key) is .Some(h) { numbers_at(h, axis) } else { [] }
+}
+
+/// Whether a motion path stays on the line between its ends. lottie-web then ignores the tangents,
+/// even ones that would overshoot.
+priv fn straight(k: Key) -> bool {
+    if k.s.len() < 2 || k.e.len() < 2 || k.to.len() < 2 || k.ti.len() < 2 { return false }
+    let dx = k.e[0] - k.s[0]
+    let dy = k.e[1] - k.s[1]
+    if dx == 0.0 && dy == 0.0 { return false }
+    std.f64.abs(dx * k.to[1] - dy * k.to[0]) < 0.001 && std.f64.abs(dx * k.ti[1] - dy * k.ti[0]) < 0.001
+}
+
+priv fn parse_prop(o: std.json.Value, mut c: Ctx) -> Prop {
+    if o.get_view("x") is .Some(x) { if x.is_str() { warn(mut c, "expressions") } }
+    let .Some(k) = o.get_view("k") else { return Prop.none() }
+    let animated = if k.is_array() {
+        if k.at_view(0) is .Some(first) { first.is_object() && first.get_view("t") is .Some(_) } else { false }
+    } else { false }
+    if !animated { return Prop { keys: [], fixed: numbers(k) } }
+    let keys: Vec<Key> = []
+    for i in 0..k.len() {
+        if k.at_view(i) is .Some(f) {
+            let to = numbers_at(f, "to")
+            let ti = numbers_at(f, "ti")
+            let curved = to.any { v => v != 0.0 } || ti.any { v => v != 0.0 }
+            if !curved { to.clear(); ti.clear() }
+            keys.push(Key {
+                t: num_of(f, "t", 0.0),
+                hold: flag_of(f, "h"),
+                s: numbers_at(f, "s"),
+                e: numbers_at(f, "e"),
+                ox: handle(f, "o", "x"), oy: handle(f, "o", "y"),
+                ix: handle(f, "i", "x"), iy: handle(f, "i", "y"),
+                to: move to, ti: move ti,
+            })
+        }
+    }
+    // Old files give each key an end and leave the last key empty. New files only give starts.
+    let n = keys.len()
+    for i in 0..n {
+        if i > 0 && keys[i].s.len() == 0 {
+            let prev = keys[i - 1].e.clone()
+            keys[i].s = move prev
+        }
+        if i + 1 < n && keys[i].e.len() == 0 {
+            let next = if keys[i + 1].s.len() > 0 { keys[i + 1].s.clone() } else { keys[i].s.clone() }
+            keys[i].e = move next
+        }
+        if straight(keys[i]) { keys[i].to.clear(); keys[i].ti.clear() }
+    }
+    Prop { keys: move keys, fixed: [] }
+}
+
+priv fn prop_at(o: std.json.Value, key: str, mut c: Ctx, move fallback: Prop) -> Prop {
+    if o.get_view(key) is .Some(v) {
+        let p = parse_prop(v, mut c)
+        if p.keys.len() > 0 || p.fixed.len() > 0 { return p }
+    }
+    fallback
+}
+
+priv fn Xform.identity() -> Xform {
+    Xform {
+        anchor: Prop.pair(0.0, 0.0), pos: Prop.pair(0.0, 0.0), split: false,
+        px: Prop.of(0.0), py: Prop.of(0.0), scale: Prop.pair(100.0, 100.0), rot: Prop.of(0.0),
+        opacity: Prop.of(100.0), skew: Prop.of(0.0), skew_axis: Prop.of(0.0),
+    }
+}
+
+priv fn parse_xform(o: std.json.Value, mut c: Ctx) -> Xform {
+    let x = Xform.identity()
+    x.anchor = prop_at(o, "a", mut c, Prop.pair(0.0, 0.0))
+    if o.get_view("p") is .Some(p) {
+        if flag_of(p, "s") {
+            x.split = true
+            x.px = prop_at(p, "x", mut c, Prop.of(0.0))
+            x.py = prop_at(p, "y", mut c, Prop.of(0.0))
+        } else {
+            x.pos = prop_at(o, "p", mut c, Prop.pair(0.0, 0.0))
+        }
+    }
+    x.scale = prop_at(o, "s", mut c, Prop.pair(100.0, 100.0))
+    if o.get_view("rz") is .Some(_) {
+        warn(mut c, "3D layers (drawn flat)")
+        x.rot = prop_at(o, "rz", mut c, Prop.of(0.0))
+    } else {
+        x.rot = prop_at(o, "r", mut c, Prop.of(0.0))
+    }
+    x.opacity = prop_at(o, "o", mut c, Prop.of(100.0))
+    x.skew = prop_at(o, "sk", mut c, Prop.of(0.0))
+    x.skew_axis = prop_at(o, "sa", mut c, Prop.of(0.0))
+    x
+}
+
+priv fn Item.empty(kind: Kind) -> Item {
+    Item {
+        kind, kids: [], tr: Xform.identity(), path: Prop.none(), closed: false,
+        pos: Prop.pair(0.0, 0.0), size: Prop.pair(0.0, 0.0), round: Prop.of(0.0),
+        inner_r: Prop.of(0.0), inner_round: Prop.of(0.0), outer_r: Prop.of(0.0),
+        points: Prop.of(5.0), rot: Prop.of(0.0), polygon: false, reversed: false,
+        color: Prop.none(), opacity: Prop.of(100.0), width: Prop.of(1.0), even_odd: false,
+        cap: 1, join: 1, miter: 4.0, dashes: [], dash_offset: Prop.of(0.0),
+        gradient: 0, stops: Prop.none(), stop_count: 0,
+        g_start: Prop.pair(0.0, 0.0), g_end: Prop.pair(0.0, 0.0),
+        start: Prop.of(0.0), end: Prop.of(100.0), offset: Prop.of(0.0), sequential: false,
+    }
+}
+
+priv fn to_bytes_scale(mut p: Prop) {
+    for v in mut p.fixed { v = v / 255.0 }
+    for k in mut p.keys {
+        for v in mut k.s { v = v / 255.0 }
+        for v in mut k.e { v = v / 255.0 }
+    }
+}
+
+priv fn parse_paint(o: std.json.Value, ty: str, mut it: Item, mut c: Ctx) {
+    it.opacity = prop_at(o, "o", mut c, Prop.of(100.0))
+    if ty == "fl" || ty == "st" {
+        it.color = prop_at(o, "c", mut c, Prop.none())
+        if c.byte_colors { to_bytes_scale(mut it.color) }
+    } else {
+        it.gradient = if int_of(o, "t", 1) == 2 { 2 } else { 1 }
+        it.g_start = prop_at(o, "s", mut c, Prop.pair(0.0, 0.0))
+        it.g_end = prop_at(o, "e", mut c, Prop.pair(0.0, 0.0))
+        if o.get_view("g") is .Some(g) {
+            it.stop_count = std.num.max<i64>(int_of(g, "p", 0), 0).to_u64()
+            it.stops = prop_at(g, "k", mut c, Prop.none())
+        }
+        if num_of(o, "h", 0.0) != 0.0 { warn(mut c, "radial gradient highlight") }
+    }
+    if ty == "st" || ty == "gs" {
+        it.width = prop_at(o, "w", mut c, Prop.of(1.0))
+        it.cap = std.num.max<i64>(int_of(o, "lc", 2), 0).to_u64()
+        it.join = std.num.max<i64>(int_of(o, "lj", 2), 0).to_u64()
+        it.miter = num_of(o, "ml", 4.0)
+        if o.get_view("d") is .Some(d) {
+            for k in 0..d.len() {
+                if d.at_view(k) is .Some(part) {
+                    let p = prop_at(part, "v", mut c, Prop.of(0.0))
+                    if text_of(part, "n") == "o" { it.dash_offset = move p } else { it.dashes.push(move p) }
+                }
+            }
+        }
+    } else {
+        it.even_odd = int_of(o, "r", 1) == 2
+    }
+}
+
+priv fn parse_item(o: std.json.Value, mut c: Ctx) -> Item {
+    let ty = text_of(o, "ty")
+    let kind: Kind = if flag_of(o, "hd") { .Other }
+        else if ty == "gr" { .Group }
+        else if ty == "sh" { .Path }
+        else if ty == "el" { .Ellipse }
+        else if ty == "rc" { .Rect }
+        else if ty == "sr" { .Star }
+        else if ty == "fl" || ty == "gf" { .Fill }
+        else if ty == "st" || ty == "gs" { .Stroke }
+        else if ty == "tm" { .Trim }
+        else { .Other }
+    let it = Item.empty(kind)
+    // `mm` (merge paths) is ignored by the lottie-web SVG player too.
+    if kind == .Other && ty != "tr" && !flag_of(o, "hd") {
+        warn(mut c, if ty == "mm" { "merge paths" } else if ty == "rp" { "repeaters" }
+            else if ty == "rd" { "rounded corners" } else { "shape type `$ty`" })
+    }
+    it.reversed = int_of(o, "d", 1) == 3
+    if kind == .Group {
+        if o.get_view("it") is .Some(list) {
+            for k in 0..list.len() {
+                if list.at_view(k) is .Some(child) {
+                    if text_of(child, "ty") == "tr" { it.tr = parse_xform(child, mut c) }
+                    else { it.kids.push(parse_item(child, mut c)) }
+                }
+            }
+        }
+    } else if kind == .Path {
+        it.closed = path_closed(o, "ks", flag_of(o, "closed"))
+        it.path = prop_at(o, "ks", mut c, Prop.none())
+    } else if kind == .Ellipse || kind == .Rect || kind == .Star {
+        it.pos = prop_at(o, "p", mut c, Prop.pair(0.0, 0.0))
+        it.size = prop_at(o, "s", mut c, Prop.pair(0.0, 0.0))
+        it.rot = Prop.of(0.0)
+        if kind == .Rect { it.round = prop_at(o, "r", mut c, Prop.of(0.0)) }
+        if kind == .Star {
+            it.polygon = int_of(o, "sy", 1) == 2
+            it.rot = prop_at(o, "r", mut c, Prop.of(0.0))
+            it.points = prop_at(o, "pt", mut c, Prop.of(5.0))
+            it.inner_r = prop_at(o, "ir", mut c, Prop.of(0.0))
+            it.inner_round = prop_at(o, "is", mut c, Prop.of(0.0))
+            it.outer_r = prop_at(o, "or", mut c, Prop.of(0.0))
+            it.round = prop_at(o, "os", mut c, Prop.of(0.0))
+        }
+    } else if kind == .Fill || kind == .Stroke {
+        parse_paint(o, ty, mut it, mut c)
+    } else if kind == .Trim {
+        it.start = prop_at(o, "s", mut c, Prop.of(0.0))
+        it.end = prop_at(o, "e", mut c, Prop.of(100.0))
+        it.offset = prop_at(o, "o", mut c, Prop.of(0.0))
+        it.sequential = int_of(o, "m", 1) == 2
+    }
+    it
+}
+
+/// Whether the path at `key` is closed. Files before 4.4.18 say so beside the path instead.
+priv fn path_closed(o: std.json.Value, key: str, fallback: bool) -> bool {
+    let .Some(p) = o.get_view(key) else { return fallback }
+    let .Some(k) = p.get_view("k") else { return fallback }
+    if k.is_object() {
+        return if k.get_view("c") is .Some(_) { flag_of(k, "c") } else { fallback }
+    }
+    let .Some(first) = k.at_view(0) else { return fallback }
+    let .Some(s) = first.get_view("s") else { return fallback }
+    let .Some(shape) = s.at_view(0) else { return fallback }
+    if shape.get_view("c") is .Some(_) { flag_of(shape, "c") } else { fallback }
+}
+
+priv fn hex_digit(b: u8) -> f64 {
+    if b >= '0' && b <= '9' { (b - '0').to_f64() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_f64() + 10.0 }
+    else if b >= 'A' && b <= 'F' { (b - 'A').to_f64() + 10.0 }
+    else { 0.0 }
+}
+
+priv fn hex_color(s: str) -> Vec<f64> {
+    if s.len() < 7 { return [0.0, 0.0, 0.0] }
+    [
+        (hex_digit(s.byte(1)) * 16.0 + hex_digit(s.byte(2))) / 255.0,
+        (hex_digit(s.byte(3)) * 16.0 + hex_digit(s.byte(4))) / 255.0,
+        (hex_digit(s.byte(5)) * 16.0 + hex_digit(s.byte(6))) / 255.0,
+    ]
+}
+
+priv fn parse_layer(o: std.json.Value, fps: f64, mut c: Ctx) -> Layer {
+    let ty = std.num.max<i64>(int_of(o, "ty", 3), 0).to_u64()
+    if ty == 2 { warn(mut c, "image layers") }
+    if ty == 5 { warn(mut c, "text layers") }
+    if ty > 5 { warn(mut c, "layer type $ty") }
+    if flag_of(o, "ao") { warn(mut c, "auto-orient") }
+    if num_of(o, "bm", 0.0) != 0.0 { warn(mut c, "blend modes") }
+    if o.get_view("ef") is .Some(ef) { if ef.len() > 0 { warn(mut c, "layer effects") } }
+    let items: Vec<Item> = []
+    if o.get_view("shapes") is .Some(list) {
+        for k in 0..list.len() {
+            if list.at_view(k) is .Some(s) { items.push(parse_item(s, mut c)) }
+        }
+    }
+    let masks: Vec<Mask> = []
+    if o.get_view("masksProperties") is .Some(list) {
+        for k in 0..list.len() {
+            if list.at_view(k) is .Some(m) {
+                let mode = text_of(m, "mode")
+                let known: MaskMode = if mode == "a" { .Add } else if mode == "s" { .Subtract }
+                    else if mode == "i" { .Intersect } else { .Skip }
+                if known == .Skip && mode != "n" { warn(mut c, "mask mode `$mode`") }
+                masks.push(Mask {
+                    mode: known,
+                    inverted: flag_of(m, "inv"),
+                    closed: path_closed(m, "pt", true),
+                    path: prop_at(m, "pt", mut c, Prop.none()),
+                    opacity: prop_at(m, "o", mut c, Prop.of(100.0)),
+                })
+            }
+        }
+    }
+    let tr = if o.get_view("ks") is .Some(ks) { parse_xform(ks, mut c) } else { Xform.identity() }
+    let has_remap = o.get_view("tm") is .Some(_)
+    let remap = prop_at(o, "tm", mut c, Prop.of(0.0))
+    // Time remapping is in seconds. The renderer works in frames.
+    for v in mut remap.fixed { v = v * fps }
+    for k in mut remap.keys {
+        for v in mut k.s { v = v * fps }
+        for v in mut k.e { v = v * fps }
+    }
+    let solid = ty == 1
+    let stretch = num_of(o, "sr", 1.0)
+    Layer {
+        ty,
+        ind: int_of(o, "ind", -1), parent: int_of(o, "parent", -1),
+        ip: num_of(o, "ip", 0.0), op: num_of(o, "op", 0.0), st: num_of(o, "st", 0.0),
+        stretch: if stretch == 0.0 { 1.0 } else { stretch },
+        hidden: flag_of(o, "hd"), is_matte: flag_of(o, "td"),
+        matte: std.num.max<i64>(int_of(o, "tt", 0), 0).to_u64(),
+        tr: move tr, items: move items, masks: move masks,
+        asset: text_of(o, "refId"),
+        w: num_of(o, if solid { "sw" } else { "w" }, 0.0),
+        h: num_of(o, if solid { "sh" } else { "h" }, 0.0),
+        color: hex_color(text_of(o, "sc")),
+        has_remap, remap: move remap,
+    }
+}
+
+priv fn parse_layers(o: std.json.Value, fps: f64, mut c: Ctx) -> Vec<Layer> {
+    let out: Vec<Layer> = []
+    if o.get_view("layers") is .Some(list) {
+        for k in 0..list.len() {
+            if list.at_view(k) is .Some(l) { out.push(parse_layer(l, fps, mut c)) }
+        }
+    }
+    out
+}
+
+/// Whether `version` ("4.1.7") is older than `major.minor.patch`.
+pub fn older_than(version: str, major: u64, minor: u64, patch: u64) -> bool {
+    let parts: Vec<u64> = []
+    for p in version.split(".") { parts.push(std.num.parse_u64(p) catch { _ => 0u64 }) }
+    while parts.len() < 3 { parts.push(0) }
+    if parts[0] != major { return parts[0] < major }
+    if parts[1] != minor { return parts[1] < minor }
+    parts[2] < patch
+}
+
+pub fn parse(text: str) -> Doc fails { Error } {
+    let root = std.json.Value.parse(text) catch { _ => fail Error.BadJson }
+    let w = num_of(root, "w", 0.0)
+    let h = num_of(root, "h", 0.0)
+    let fps = num_of(root, "fr", 0.0)
+    if w < 1.0 || h < 1.0 || fps <= 0.0 { fail Error.NotLottie }
+    let c = Ctx { byte_colors: older_than(text_of(root, "v"), 4, 1, 9), warnings: [] }
+    let layers = parse_layers(root, fps, mut c)
+    let assets: Vec<Asset> = []
+    if root.get_view("assets") is .Some(list) {
+        for k in 0..list.len() {
+            if list.at_view(k) is .Some(a) {
+                assets.push(Asset { id: text_of(a, "id"), layers: parse_layers(a, fps, mut c) })
+            }
+        }
+    }
+    let Ctx { warnings, .. } = move c
+    Doc {
+        w: w.to_u64(), h: h.to_u64(), fps,
+        ip: num_of(root, "ip", 0.0), op: num_of(root, "op", 0.0),
+        layers: move layers, assets: move assets, warnings: move warnings,
+    }
+}

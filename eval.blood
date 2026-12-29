@@ -1,0 +1,106 @@
+/// Values at a point in time: keyframes, easing, motion paths and transforms.
+namespace lottie
+
+/// `y` of the CSS-style cubic Bezier easing at `x`.
+pub fn ease(x1: f64, y1: f64, x2: f64, y2: f64, x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    if x1 == y1 && x2 == y2 { return x }
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    let t = x
+    for _ in 0..40 {
+        let d = bez(x1, x2, t) - x
+        if std.f64.abs(d) < 1e-7 { break }
+        if d > 0.0 { hi = t } else { lo = t }
+        let u = 1.0 - t
+        let slope = 3.0 * u * u * x1 + 6.0 * u * t * (x2 - x1) + 3.0 * t * t * (1.0 - x2)
+        let next = if slope > 1e-6 { t - d / slope } else { -1.0 }
+        t = if next > lo && next < hi { next } else { (lo + hi) * 0.5 }
+    }
+    bez(y1, y2, t)
+}
+
+priv fn bez(a: f64, b: f64, t: f64) -> f64 {
+    let u = 1.0 - t
+    3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+}
+
+priv fn pick(v: [f64], j: u64, fallback: f64) -> f64 {
+    if v.len() == 0 { fallback } else if j < v.len() { v[j] } else { v[v.len() - 1] }
+}
+
+priv fn key_ease(k: Key, j: u64, u: f64) -> f64 {
+    if k.ox.len() == 0 || k.ix.len() == 0 { return u }
+    ease(pick(k.ox, j, 0.0), pick(k.oy, j, 0.0), pick(k.ix, j, 1.0), pick(k.iy, j, 1.0), u)
+}
+
+priv const PATH_STEPS: u64 = 150
+
+/// The point a fraction `f` of the way along a curved motion path, by arc length.
+priv fn along(k: Key, f: f64) -> Vec<f64> {
+    let x0 = pick(k.s, 0, 0.0)
+    let y0 = pick(k.s, 1, 0.0)
+    let x3 = pick(k.e, 0, 0.0)
+    let y3 = pick(k.e, 1, 0.0)
+    let c = Cubic {
+        x0, y0, x3, y3,
+        x1: x0 + pick(k.to, 0, 0.0), y1: y0 + pick(k.to, 1, 0.0),
+        x2: x3 + pick(k.ti, 0, 0.0), y2: y3 + pick(k.ti, 1, 0.0),
+    }
+    let t = c.t_at_length(f * c.length(PATH_STEPS), PATH_STEPS)
+    let (x, y) = c.at(t)
+    [x, y]
+}
+
+/// The value of `p` at composition time `t`, in frames.
+pub fn Prop.at(p: Prop, t: f64) -> Vec<f64> {
+    let n = p.keys.len()
+    if n == 0 { return p.fixed.clone() }
+    if t <= p.keys[0].t || n == 1 { return p.keys[0].s.clone() }
+    if t >= p.keys[n - 1].t { return p.keys[n - 1].s.clone() }
+    let i: u64 = 0
+    while i + 2 < n && p.keys[i + 1].t <= t { i += 1 }
+    let k = p.keys[i]
+    if k.hold { return k.s.clone() }
+    let span = p.keys[i + 1].t - k.t
+    let u = if span > 0.0 { (t - k.t) / span } else { 1.0 }
+    if k.to.len() > 0 || k.ti.len() > 0 { return along(k, key_ease(k, 0, u)) }
+    let m = std.num.min<u64>(k.s.len(), k.e.len())
+    let out = Vec.with_capacity<f64>(m)
+    let shared = k.ox.len() <= 1 && k.ix.len() <= 1
+    let f0 = key_ease(k, 0, u)
+    for j in 0..m {
+        let f = if shared { f0 } else { key_ease(k, j, u) }
+        out.push(k.s[j] + (k.e[j] - k.s[j]) * f)
+    }
+    out
+}
+
+pub fn Prop.num(p: Prop, t: f64) -> f64 {
+    if p.keys.len() == 0 { return pick(p.fixed, 0, 0.0) }
+    let v = p.at(t)
+    pick(v, 0, 0.0)
+}
+
+pub fn Prop.xy(p: Prop, t: f64) -> (f64, f64) {
+    if p.keys.len() == 0 { return (pick(p.fixed, 0, 0.0), pick(p.fixed, 1, 0.0)) }
+    let v = p.at(t)
+    (pick(v, 0, 0.0), pick(v, 1, 0.0))
+}
+
+pub fn Xform.at(x: Xform, t: f64) -> svg.Transform {
+    let (ax, ay) = x.anchor.xy(t)
+    let (px, py) = if x.split { (x.px.num(t), x.py.num(t)) } else { x.pos.xy(t) }
+    let (sx, sy) = x.scale.xy(t)
+    let m = svg.tf_mul(svg.tf_scale(sx / 100.0, sy / 100.0), svg.tf_translate(-ax, -ay))
+    let skew = x.skew.num(t)
+    if skew != 0.0 {
+        let axis = x.skew_axis.num(t)
+        m = svg.tf_mul(svg.tf_rotate_deg(axis), m)
+        m = svg.tf_mul(svg.tf_skew_x_deg(-skew), m)
+        m = svg.tf_mul(svg.tf_rotate_deg(-axis), m)
+    }
+    m = svg.tf_mul(svg.tf_rotate_deg(x.rot.num(t)), m)
+    svg.tf_mul(svg.tf_translate(px, py), m)
+}

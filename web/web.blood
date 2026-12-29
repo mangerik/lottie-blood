@@ -1,0 +1,75 @@
+/// WebAssembly entry points. A player is an opaque handle, and 0 is never a valid one.
+namespace lottie_web
+
+priv struct Player {
+    doc: lottie.Doc,
+    renderer: lottie.Renderer,
+}
+
+/// Largest canvas side accepted, so a bad size cannot ask for gigabytes.
+priv const MAX_SIDE: u32 = 8192
+
+priv fn sized(w: u32, h: u32) -> bool { w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE }
+
+/// Parses `json` for drawing at `width` by `height`. A zero size means the file's own.
+@export("lottie_open")
+pub fn open(json: [u8], width: u32, height: u32) -> u64 {
+    let text = std.bytes.to_str(json) catch { _ => return 0 }
+    let doc = lottie.parse(text) catch { _ => return 0 }
+    let w = if width == 0 { doc.w.to_u32() } else { width }
+    let h = if height == 0 { doc.h.to_u32() } else { height }
+    if !sized(w, h) { return 0 }
+    let renderer = lottie.Renderer.new(w.to_u64(), h.to_u64())
+    match std.hot.try_box_new<Player>(Player { doc: move doc, renderer: move renderer }) {
+        .Ok(handle) => handle,
+        .Err(_) => 0,
+    }
+}
+
+@derive(std.Json)
+priv struct Info {
+    width: u64,
+    height: u64,
+    fps: f64,
+    frames: u64,
+    warnings: Vec<str>,
+}
+
+/// Writes the animation's facts as JSON and returns the byte count, or 0 when they don't fit.
+@export("lottie_info")
+pub fn info(player: u64, mut out: [u8]) -> u32 {
+    let text = std.hot.try_with_box<Player, str>(player) { p =>
+        std.json.encode(Info {
+            width: p.doc.w, height: p.doc.h, fps: p.doc.fps,
+            frames: p.doc.frames(), warnings: p.doc.warnings.clone(),
+        })
+    } ?? ""
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    if n > out.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut out[0..n], bytes)
+    n.to_u32()
+}
+
+/// Changes the size frames are drawn at.
+@export("lottie_resize")
+pub fn resize(player: u64, width: u32, height: u32) -> bool {
+    if !sized(width, height) { return false }
+    std.hot.try_with_box_mut<Player, bool>(player) { mut p =>
+        p.renderer = lottie.Renderer.new(width.to_u64(), height.to_u64())
+        true
+    } ?? false
+}
+
+/// Draws a frame, which may be fractional, into `out` as straight RGBA.
+@export("lottie_draw")
+pub fn draw(player: u64, frame: f64, mut out: [u8]) -> bool {
+    if !frame.is_finite() { return false }
+    let p = std.hot.try_box_take<Player>(player) ?? return false
+    let ok = p.renderer.draw_into(p.doc, frame, mut out) catch { _ => false }
+    let lost = std.hot.try_box_put<Player>(player, move p)
+    ok && lost is .None
+}
+
+@export("lottie_close")
+pub fn close(player: u64) -> bool { std.hot.try_box_drop<Player>(player) }

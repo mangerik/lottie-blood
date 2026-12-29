@@ -1,0 +1,307 @@
+/// Contours: building them from shapes, measuring, trimming and dashing.
+namespace lottie
+
+@derive(Copy)
+pub struct Cubic {
+    pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64,
+    pub x2: f64, pub y2: f64, pub x3: f64, pub y3: f64,
+}
+
+pub fn Cubic.at(c: Cubic, t: f64) -> (f64, f64) {
+    let u = 1.0 - t
+    let a = u * u * u
+    let b = 3.0 * u * u * t
+    let d = 3.0 * u * t * t
+    let e = t * t * t
+    (a * c.x0 + b * c.x1 + d * c.x2 + e * c.x3, a * c.y0 + b * c.y1 + d * c.y2 + e * c.y3)
+}
+
+priv fn dist(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    std.f64.sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay))
+}
+
+pub fn Cubic.length(c: Cubic, steps: u64) -> f64 {
+    let total: f64 = 0.0
+    let px = c.x0
+    let py = c.y0
+    for i in 1..=steps {
+        let (x, y) = c.at(i.to_f64() / steps.to_f64())
+        total += dist(px, py, x, y)
+        px = x
+        py = y
+    }
+    total
+}
+
+/// The curve parameter `want` units along the curve.
+pub fn Cubic.t_at_length(c: Cubic, want: f64, steps: u64) -> f64 {
+    if want <= 0.0 { return 0.0 }
+    let total: f64 = 0.0
+    let px = c.x0
+    let py = c.y0
+    let n = steps.to_f64()
+    for i in 1..=steps {
+        let (x, y) = c.at(i.to_f64() / n)
+        let d = dist(px, py, x, y)
+        if total + d >= want {
+            let part = if d > 0.0 { (want - total) / d } else { 0.0 }
+            return ((i - 1).to_f64() + part) / n
+        }
+        total += d
+        px = x
+        py = y
+    }
+    1.0
+}
+
+priv fn mix(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+/// The part of the curve between parameters `a` and `b`.
+pub fn Cubic.part(c: Cubic, a: f64, b: f64) -> Cubic {
+    let r = if b < 1.0 { c.head(b) } else { c }
+    if a <= 0.0 { return r }
+    let back = Cubic { x0: r.x3, y0: r.y3, x1: r.x2, y1: r.y2, x2: r.x1, y2: r.y1, x3: r.x0, y3: r.y0 }
+    let h = back.head(1.0 - a / b)
+    Cubic { x0: h.x3, y0: h.y3, x1: h.x2, y1: h.y2, x2: h.x1, y2: h.y1, x3: h.x0, y3: h.y0 }
+}
+
+priv fn Cubic.head(c: Cubic, t: f64) -> Cubic {
+    let ax = mix(c.x0, c.x1, t)
+    let ay = mix(c.y0, c.y1, t)
+    let bx = mix(c.x1, c.x2, t)
+    let by = mix(c.y1, c.y2, t)
+    let dx = mix(c.x2, c.x3, t)
+    let dy = mix(c.y2, c.y3, t)
+    let ex = mix(ax, bx, t)
+    let ey = mix(ay, by, t)
+    let fx = mix(bx, dx, t)
+    let fy = mix(by, dy, t)
+    Cubic { x0: c.x0, y0: c.y0, x1: ax, y1: ay, x2: ex, y2: ey, x3: mix(ex, fx, t), y3: mix(ey, fy, t) }
+}
+
+/// One run of connected curves.
+pub struct Contour {
+    pub segs: Vec<Cubic>,
+    pub closed: bool,
+}
+
+/// Builds a contour from Lottie vertices: x, y, in dx, in dy, out dx, out dy.
+pub fn Contour.from_vertices(v: [f64], closed: bool) -> Contour {
+    let n = v.len() / 6
+    let segs: Vec<Cubic> = []
+    if n == 0 { return Contour { segs: move segs, closed } }
+    let last = if closed { n } else { n - 1 }
+    for i in 0..last {
+        let a = i * 6
+        let b = ((i + 1) % n) * 6
+        segs.push(Cubic {
+            x0: v[a], y0: v[a + 1], x1: v[a] + v[a + 4], y1: v[a + 1] + v[a + 5],
+            x2: v[b] + v[b + 2], y2: v[b + 1] + v[b + 3], x3: v[b], y3: v[b + 1],
+        })
+    }
+    Contour { segs: move segs, closed }
+}
+
+priv const KAPPA: f64 = 0.5519
+
+priv fn vertex(mut v: Vec<f64>, x: f64, y: f64, ix: f64, iy: f64, ox: f64, oy: f64) {
+    v.push(x); v.push(y); v.push(ix); v.push(iy); v.push(ox); v.push(oy)
+}
+
+pub fn Contour.ellipse(cx: f64, cy: f64, w: f64, h: f64) -> Contour {
+    let rx = w / 2.0
+    let ry = h / 2.0
+    let kx = rx * KAPPA
+    let ky = ry * KAPPA
+    let v: Vec<f64> = []
+    vertex(mut v, cx, cy - ry, -kx, 0.0, kx, 0.0)
+    vertex(mut v, cx + rx, cy, 0.0, -ky, 0.0, ky)
+    vertex(mut v, cx, cy + ry, kx, 0.0, -kx, 0.0)
+    vertex(mut v, cx - rx, cy, 0.0, ky, 0.0, -ky)
+    Contour.from_vertices(v, true)
+}
+
+pub fn Contour.rect(cx: f64, cy: f64, w: f64, h: f64, round: f64) -> Contour {
+    let hw = w / 2.0
+    let hh = h / 2.0
+    let r = std.num.min<f64>(std.num.max<f64>(round, 0.0), std.num.min<f64>(std.f64.abs(hw), std.f64.abs(hh)))
+    let v: Vec<f64> = []
+    if r <= 0.0 {
+        vertex(mut v, cx + hw, cy - hh, 0.0, 0.0, 0.0, 0.0)
+        vertex(mut v, cx + hw, cy + hh, 0.0, 0.0, 0.0, 0.0)
+        vertex(mut v, cx - hw, cy + hh, 0.0, 0.0, 0.0, 0.0)
+        vertex(mut v, cx - hw, cy - hh, 0.0, 0.0, 0.0, 0.0)
+    } else {
+        let k = r * KAPPA
+        vertex(mut v, cx + hw, cy - hh + r, 0.0, -k, 0.0, 0.0)
+        vertex(mut v, cx + hw, cy + hh - r, 0.0, 0.0, 0.0, k)
+        vertex(mut v, cx + hw - r, cy + hh, k, 0.0, 0.0, 0.0)
+        vertex(mut v, cx - hw + r, cy + hh, 0.0, 0.0, -k, 0.0)
+        vertex(mut v, cx - hw, cy + hh - r, 0.0, k, 0.0, 0.0)
+        vertex(mut v, cx - hw, cy - hh + r, 0.0, 0.0, 0.0, -k)
+        vertex(mut v, cx - hw + r, cy - hh, -k, 0.0, 0.0, 0.0)
+        vertex(mut v, cx + hw - r, cy - hh, 0.0, 0.0, k, 0.0)
+    }
+    Contour.from_vertices(v, true)
+}
+
+pub fn Contour.star(it: Item, t: f64) -> Contour {
+    let (cx, cy) = it.pos.xy(t)
+    let points = std.f64.floor(it.points.num(t))
+    let v: Vec<f64> = []
+    if points < 2.0 { return Contour.from_vertices(v, true) }
+    let n = if it.polygon { points } else { points * 2.0 }
+    let outer = it.outer_r.num(t)
+    let inner = if it.polygon { outer } else { it.inner_r.num(t) }
+    let outer_round = it.round.num(t) / 100.0
+    let inner_round = if it.polygon { outer_round } else { it.inner_round.num(t) / 100.0 }
+    let dir: f64 = if it.reversed { -1.0 } else { 1.0 }
+    let step = 2.0 * std.f64.PI / n
+    // lottie-web spreads polygon handles over a quarter turn and star handles over a half.
+    let per = if it.polygon { 2.0 * std.f64.PI / (n * 4.0) } else { 2.0 * std.f64.PI / (n * 2.0) }
+    let ang = it.rot.num(t) * std.f64.PI / 180.0 - std.f64.PI / 2.0
+    for i in 0..n.to_u64() {
+        let long = it.polygon || i % 2 == 0
+        let r = if long { outer } else { inner }
+        let k = r * per * (if long { outer_round } else { inner_round }) * dir
+        let c = std.f64.cos(ang)
+        let s = std.f64.sin(ang)
+        vertex(mut v, cx + r * c, cy + r * s, s * k, -c * k, -s * k, c * k)
+        ang += step * dir
+    }
+    Contour.from_vertices(v, true)
+}
+
+pub fn Contour.transform(mut c: Contour, m: svg.Transform) {
+    for s in mut c.segs {
+        let a = m.apply(s.x0, s.y0)
+        let b = m.apply(s.x1, s.y1)
+        let d = m.apply(s.x2, s.y2)
+        let e = m.apply(s.x3, s.y3)
+        s = Cubic { x0: a.x, y0: a.y, x1: b.x, y1: b.y, x2: d.x, y2: d.y, x3: e.x, y3: e.y }
+    }
+}
+
+priv const LENGTH_STEPS: u64 = 40
+
+pub fn Contour.lengths(c: Contour) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(c.segs.len())
+    for s in c.segs { out.push(s.length(LENGTH_STEPS)) }
+    out
+}
+
+/// Appends the part between lengths `from` and `to` onto `out`.
+priv fn Contour.cut(c: Contour, lens: [f64], from: f64, to: f64, mut out: Vec<Cubic>) {
+    let pos: f64 = 0.0
+    for i in 0..c.segs.len() {
+        let len = lens[i]
+        let a = std.num.max<f64>(from - pos, 0.0)
+        let b = std.num.min<f64>(to - pos, len)
+        if len > 0.0 && b > a {
+            let s = c.segs[i]
+            let ta = if a <= 0.0 { 0.0 } else { s.t_at_length(a, LENGTH_STEPS) }
+            let tb = if b >= len { 1.0 } else { s.t_at_length(b, LENGTH_STEPS) }
+            if tb > ta { out.push(s.part(ta, tb)) }
+        }
+        pos += len
+    }
+}
+
+@derive(Copy)
+pub struct TrimRange {
+    pub from: f64,
+    pub to: f64,
+    pub sequential: bool,
+}
+
+/// Trim start, end and offset as a range that begins in `0..1` and may pass 1.
+pub fn trim_range(start: f64, end: f64, degrees: f64, sequential: bool) -> TrimRange {
+    let turn = degrees / 360.0
+    turn = turn - std.f64.floor(turn)
+    let a = std.num.clamp<f64>(start / 100.0, 0.0, 1.0) + turn
+    let b = std.num.clamp<f64>(end / 100.0, 0.0, 1.0) + turn
+    if a > b { let x = a; a = b; b = x }
+    if a >= 1.0 { a -= 1.0; b -= 1.0 }
+    TrimRange { from: a, to: b, sequential }
+}
+
+priv fn total_of(v: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for x in v { sum += x }
+    sum
+}
+
+/// Keeps `range` of the contours from index `first` on.
+pub fn trim(mut list: Vec<Contour>, first: u64, range: TrimRange) {
+    if range.to - range.from >= 1.0 { return }
+    let all: Vec<Vec<f64>> = []
+    let grand: f64 = 0.0
+    for i in first..list.len() {
+        let l = list[i].lengths()
+        grand += total_of(l)
+        all.push(move l)
+    }
+    let before: f64 = 0.0
+    for i in first..list.len() {
+        let len = total_of(all[i - first])
+        let segs: Vec<Cubic> = []
+        // Lengths along this contour. When sequential, the range covers all contours in a row.
+        let base = if range.sequential { before } else { 0.0 }
+        let whole = if range.sequential { grand } else { len }
+        list[i].cut(all[i - first], range.from * whole - base, std.num.min<f64>(range.to, 1.0) * whole - base, mut segs)
+        if range.to > 1.0 {
+            list[i].cut(all[i - first], -base, (range.to - 1.0) * whole - base, mut segs)
+        }
+        before += len
+        list[i] = Contour { segs: move segs, closed: false }
+    }
+}
+
+/// Splits contours into dashes. `pattern` alternates dash and gap lengths.
+pub fn dash(list: Vec<Contour>, pattern: [f64], offset: f64) -> Vec<Contour> {
+    let period = total_of(pattern)
+    if pattern.len() % 2 == 1 { period = period * 2.0 }
+    if period <= 0.01 { return list.clone() }
+    let out: Vec<Contour> = []
+    for c in list {
+        let lens = c.lengths()
+        let total = total_of(lens)
+        let pos = -(offset - std.f64.floor(offset / period) * period)
+        let i: u64 = 0
+        while pos < total && out.len() < 100000 {
+            let d = std.num.max<f64>(pattern[i % pattern.len()], 0.0)
+            if i % 2 == 0 && pos + d > 0.0 && d > 0.0 {
+                let segs: Vec<Cubic> = []
+                c.cut(lens, pos, pos + d, mut segs)
+                if segs.len() > 0 { out.push(Contour { segs: move segs, closed: false }) }
+            }
+            pos += d
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn same(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 1e-9 }
+
+pub fn to_path(list: [Contour], mut out: svg.PathBuf) {
+    out.clear()
+    for c in list {
+        if c.segs.len() == 0 { continue }
+        let px = c.segs[0].x0
+        let py = c.segs[0].y0
+        out.move_to(px, py)
+        for s in c.segs {
+            // Trims that wrap around an open path leave a gap.
+            if std.f64.abs(s.x0 - px) > 1e-4 || std.f64.abs(s.y0 - py) > 1e-4 { out.move_to(s.x0, s.y0) }
+            if same(s.x0, s.x1) && same(s.y0, s.y1) && same(s.x2, s.x3) && same(s.y2, s.y3) {
+                out.line_to(s.x3, s.y3)
+            } else {
+                out.cubic_to(s.x1, s.y1, s.x2, s.y2, s.x3, s.y3)
+            }
+            px = s.x3
+            py = s.y3
+        }
+        if c.closed { out.close() }
+    }
+}

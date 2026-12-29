@@ -1,0 +1,523 @@
+/// Draws one frame of a document onto a canvas.
+namespace lottie
+
+/// The pixels a canvas may have painted: `[x0, x1)` by `[y0, y1)`. Empty when `x1 <= x0`.
+@derive(Copy)
+priv struct Box { x0: u64, y0: u64, x1: u64, y1: u64 }
+
+priv fn Box.none() -> Box { Box { x0: 0, y0: 0, x1: 0, y1: 0 } }
+
+priv fn Box.join(a: Box, b: Box) -> Box {
+    if a.x1 <= a.x0 { return b }
+    if b.x1 <= b.x0 { return a }
+    Box {
+        x0: std.num.min<u64>(a.x0, b.x0), y0: std.num.min<u64>(a.y0, b.y0),
+        x1: std.num.max<u64>(a.x1, b.x1), y1: std.num.max<u64>(a.y1, b.y1),
+    }
+}
+
+/// A canvas and the part of it in use. Everything outside `used` is transparent.
+priv struct Sheet {
+    c: svg.Canvas,
+    used: Box,
+}
+
+/// Reusable buffers for drawing frames of one size.
+pub struct Renderer {
+    priv w: u64,
+    priv h: u64,
+    priv spare: Vec<Sheet>,
+    priv raster: svg.RasterScratch,
+    priv stroke: svg.StrokeScratch,
+    priv path: svg.PathBuf,
+    priv outline: svg.PathBuf,
+    priv straight: Vec<u8>,
+}
+
+pub fn Renderer.width(r: Renderer) -> u64 { r.w }
+pub fn Renderer.height(r: Renderer) -> u64 { r.h }
+
+/// Precomps nested deeper than this are not drawn, which also ends reference cycles.
+priv const MAX_DEPTH: u64 = 16
+priv const WHITE: u32 = 0xFFFF_FFFFu32
+
+pub fn Renderer.new(w: u64, h: u64) -> Renderer {
+    Renderer {
+        w, h, spare: [],
+        raster: svg.raster_scratch_new(w, h), stroke: svg.stroke_scratch_new(),
+        path: svg.path_buf_new(256), outline: svg.path_buf_new(256), straight: [],
+    }
+}
+
+/// A transparent sheet.
+priv fn Renderer.grab(mut r: Renderer) -> Sheet fails { svg.Error } {
+    if r.spare.len() > 0 {
+        let sheet = r.spare.pop() catch { _ => return Sheet { c: svg.canvas_try_new(r.w, r.h)?, used: Box.none() } }
+        fill_box(mut sheet.c.pixels, r.w, sheet.used, 0u32)
+        sheet.used = Box.none()
+        return sheet
+    }
+    Sheet { c: svg.canvas_try_new(r.w, r.h)?, used: Box.none() }
+}
+
+/// The pixels `path` can touch under `m`, with a margin for anti-aliasing.
+priv fn Renderer.reach(r: Renderer, path: svg.PathBuf, m: svg.Transform) -> Box {
+    let b = svg.path_bbox(path)
+    if !b.valid { return Box.none() }
+    let out = svg.bbox_empty()
+    for p in [m.apply(b.min_x, b.min_y), m.apply(b.max_x, b.min_y), m.apply(b.min_x, b.max_y), m.apply(b.max_x, b.max_y)] {
+        svg.bbox_include(mut out, p.x, p.y)
+    }
+    if !out.valid { return Box.none() }
+    let w = r.w.to_f64()
+    let h = r.h.to_f64()
+    let x0 = std.num.clamp<f64>(std.f64.floor(out.min_x) - 1.0, 0.0, w).to_u64()
+    let y0 = std.num.clamp<f64>(std.f64.floor(out.min_y) - 1.0, 0.0, h).to_u64()
+    let x1 = std.num.clamp<f64>(std.f64.floor(out.max_x) + 2.0, 0.0, w).to_u64()
+    let y1 = std.num.clamp<f64>(std.f64.floor(out.max_y) + 2.0, 0.0, h).to_u64()
+    if x1 <= x0 || y1 <= y0 { Box.none() } else { Box { x0, y0, x1, y1 } }
+}
+
+/// Fills the current path onto `out`.
+priv fn Renderer.fill(mut r: Renderer, m: svg.Transform, rule: svg.FillRule, color: u32, mut out: Sheet) {
+    let box = r.reach(r.path, m)
+    if box.x1 <= box.x0 { return }
+    out.used = out.used.join(box)
+    svg.raster_fill_solid(mut out.c, r.path, m, rule, color, mut r.raster)
+}
+
+/// Draws `frame`, counted from the start of the file's own range, over a transparent canvas.
+pub fn Renderer.draw(mut r: Renderer, doc: Doc, frame: f64) -> svg.Canvas fails { svg.Error } {
+    let out = r.grab()?
+    r.layers(doc, doc.layers, frame + doc.ip, r.fit(doc), 0, mut out)?
+    let Sheet { c, .. } = move out
+    c
+}
+
+/// The scale from the file's own size to this renderer's.
+priv fn Renderer.fit(r: Renderer, doc: Doc) -> svg.Transform {
+    svg.tf_scale(r.w.to_f64() / doc.w.to_f64(), r.h.to_f64() / doc.h.to_f64())
+}
+
+/// Draws `frame` into `out` as straight RGBA. False when `out` is not exactly one frame long.
+pub fn Renderer.draw_into(mut r: Renderer, doc: Doc, frame: f64, mut out: [u8]) -> bool fails { svg.Error } {
+    if out.len() != r.w * r.h * 4 { return false }
+    let sheet = r.grab()?
+    r.layers(doc, doc.layers, frame + doc.ip, r.fit(doc), 0, mut sheet)?
+    svg.canvas_to_rgba8(sheet.c, mut r.straight)
+    let _ = std.slice.copy_bytes(mut out, r.straight)
+    r.spare.push(move sheet)
+    true
+}
+
+priv fn Renderer.layers(mut r: Renderer, doc: Doc, list: [Layer], t: f64, m: svg.Transform, depth: u64, mut out: Sheet) fails { svg.Error } {
+    if depth > MAX_DEPTH { return }
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        if list[i].is_matte { continue }
+        r.layer(doc, list, i, t, m, depth, mut out)?
+    }
+}
+
+/// The transform of layer `i`, with its parents applied.
+priv fn world(list: [Layer], i: u64, t: f64) -> svg.Transform {
+    let m = list[i].tr.at(t)
+    let parent = list[i].parent
+    let hops: u64 = 0
+    while parent >= 0 && hops < 64 {
+        let found = false
+        for l in list {
+            if l.ind == parent {
+                m = svg.tf_mul(l.tr.at(t), m)
+                parent = l.parent
+                found = true
+                break
+            }
+        }
+        if !found { break }
+        hops += 1
+    }
+    m
+}
+
+priv fn Renderer.layer(mut r: Renderer, doc: Doc, list: [Layer], i: u64, t: f64, outer: svg.Transform, depth: u64, mut out: Sheet) fails { svg.Error } {
+    let l = list[i]
+    if l.hidden || t < l.ip || t >= l.op { return }
+    let drawable = l.ty == 0 || l.ty == 1 || l.ty == 4
+    if !drawable { return }
+    let opacity = std.num.clamp<f64>(l.tr.opacity.num(t) / 100.0, 0.0, 1.0)
+    if opacity <= 0.0 { return }
+    let m = svg.tf_mul(outer, world(list, i, t))
+    let clip = l.ty == 0 && !covers(m, l.w, l.h, r.w, r.h)
+    let masked = l.masks.any { k => k.mode != .Skip }
+    if opacity >= 1.0 && !clip && !masked && l.matte == 0 {
+        r.content(doc, l, t, m, depth, mut out)?
+        return
+    }
+    let own = r.grab()?
+    r.content(doc, l, t, m, depth, mut own)?
+    if clip {
+        let cover = r.grab()?
+        to_path([boxed(l.w, l.h, m)], mut r.path)
+        r.fill(svg.tf_identity(), .NonZero, WHITE, mut cover)
+        keep(mut own, cover, false)
+        r.spare.push(move cover)
+    }
+    if masked { r.mask(l, t, m, mut own)? }
+    if l.matte > 0 && i > 0 {
+        let source = r.grab()?
+        r.layer(doc, list, i - 1, t, outer, depth, mut source)?
+        if l.matte >= 3 { to_luma(mut source) }
+        keep(mut own, source, l.matte == 2 || l.matte == 4)
+        r.spare.push(move source)
+    }
+    over(mut out, own, opacity)
+    r.spare.push(move own)
+}
+
+/// Whether a `w` by `h` box under `m` covers the whole canvas, so clipping to it does nothing.
+priv fn covers(m: svg.Transform, w: f64, h: f64, cw: u64, ch: u64) -> bool {
+    let .Some(inv) = m.invert() else { return false }
+    let x = cw.to_f64()
+    let y = ch.to_f64()
+    for p in [inv.apply(0.0, 0.0), inv.apply(x, 0.0), inv.apply(0.0, y), inv.apply(x, y)] {
+        if p.x < -0.001 || p.y < -0.001 || p.x > w + 0.001 || p.y > h + 0.001 { return false }
+    }
+    true
+}
+
+priv fn boxed(w: f64, h: f64, m: svg.Transform) -> Contour {
+    let c = Contour.rect(w / 2.0, h / 2.0, w, h, 0.0)
+    c.transform(m)
+    c
+}
+
+priv fn Renderer.content(mut r: Renderer, doc: Doc, l: Layer, t: f64, m: svg.Transform, depth: u64, mut out: Sheet) fails { svg.Error } {
+    if l.ty == 4 {
+        r.items(l.items, t, m, [], mut out)?
+    } else if l.ty == 1 {
+        to_path([boxed(l.w, l.h, m)], mut r.path)
+        r.fill(svg.tf_identity(), .NonZero, premul(l.color, 0, 1.0), mut out)
+    } else {
+        let inner = if l.has_remap { l.remap.num(t) } else { (t - l.st) / l.stretch }
+        for a in doc.assets {
+            if a.id == l.asset { r.layers(doc, a.layers, inner, m, depth + 1, mut out)?; break }
+        }
+    }
+}
+
+priv fn to_byte(v: f64) -> u32 { (std.num.clamp<f64>(v, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+
+priv fn premul(c: [f64], at: u64, opacity: f64) -> u32 {
+    if c.len() < at + 3 { return 0 }
+    let a = std.num.clamp<f64>(opacity, 0.0, 1.0)
+    let red = std.num.clamp<f64>(c[at], 0.0, 1.0)
+    let green = std.num.clamp<f64>(c[at + 1], 0.0, 1.0)
+    let blue = std.num.clamp<f64>(c[at + 2], 0.0, 1.0)
+    to_byte(red * a) | (to_byte(green * a) << 8u32) | (to_byte(blue * a) << 16u32) | (to_byte(a) << 24u32)
+}
+
+/// Draws `items` bottom to top. `trims` come from the groups around them.
+priv fn Renderer.items(mut r: Renderer, items: [Item], t: f64, m: svg.Transform, trims: [TrimRange], mut out: Sheet) fails { svg.Error } {
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        let it = items[i]
+        if it.kind == .Group {
+            let opacity = std.num.clamp<f64>(it.tr.opacity.num(t) / 100.0, 0.0, 1.0)
+            if opacity <= 0.0 { continue }
+            let inner = svg.tf_mul(m, it.tr.at(t))
+            // Trims below this group in the list apply to it, and then those around it.
+            let all: Vec<TrimRange> = []
+            for k in i + 1..items.len() {
+                if items[k].kind == .Trim { all.push(items[k].range(t)) }
+            }
+            for x in trims { all.push(x) }
+            if opacity >= 1.0 {
+                r.items(it.kids, t, inner, all, mut out)?
+            } else {
+                let own = r.grab()?
+                r.items(it.kids, t, inner, all, mut own)?
+                over(mut out, own, opacity)
+                r.spare.push(move own)
+            }
+        } else if it.kind == .Fill || it.kind == .Stroke {
+            let shapes: Vec<Contour> = []
+            collect(items, i, t, mut shapes)
+            for x in trims { trim(mut shapes, 0, x) }
+            r.paint(it, shapes, t, m, mut out)?
+        }
+    }
+}
+
+priv fn Item.range(it: Item, t: f64) -> TrimRange {
+    trim_range(it.start.num(t), it.end.num(t), it.offset.num(t), it.sequential)
+}
+
+/// Gathers the contours of `items[0..upto]`, trimmed by every trim after them in the list.
+priv fn collect(items: [Item], upto: u64, t: f64, mut out: Vec<Contour>) {
+    let first = out.len()
+    for k in 0..items.len() {
+        let it = items[k]
+        if it.kind == .Trim { trim(mut out, first, it.range(t)) }
+        if k >= upto { continue }
+        match it.kind {
+            .Path => {
+                let v = it.path.at(t)
+                out.push(Contour.from_vertices(v, it.closed))
+            },
+            .Ellipse => {
+                let (x, y) = it.pos.xy(t)
+                let (w, h) = it.size.xy(t)
+                out.push(Contour.ellipse(x, y, w, h))
+            },
+            .Rect => {
+                let (x, y) = it.pos.xy(t)
+                let (w, h) = it.size.xy(t)
+                out.push(Contour.rect(x, y, w, h, it.round.num(t)))
+            },
+            .Star => out.push(Contour.star(it, t)),
+            .Group => {
+                let from = out.len()
+                collect(it.kids, it.kids.len(), t, mut out)
+                let m = it.tr.at(t)
+                for j in from..out.len() { out[j].transform(m) }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn Renderer.paint(mut r: Renderer, it: Item, shapes: Vec<Contour>, t: f64, m: svg.Transform, mut out: Sheet) fails { svg.Error } {
+    let opacity = std.num.clamp<f64>(it.opacity.num(t) / 100.0, 0.0, 1.0)
+    if opacity <= 0.0 { return }
+    let rule: svg.FillRule = if it.even_odd { .EvenOdd } else { .NonZero }
+    if it.kind == .Stroke {
+        let width = it.width.num(t)
+        if width <= 0.0 { return }
+        if it.dashes.len() > 0 {
+            let pattern: Vec<f64> = []
+            for d in it.dashes { pattern.push(d.num(t)) }
+            let cut = dash(shapes, pattern, it.dash_offset.num(t))
+            to_path(cut, mut r.outline)
+        } else {
+            to_path(shapes, mut r.outline)
+        }
+        let style = svg.StrokeStyle {
+            width,
+            cap: if it.cap == 2 { .Round } else if it.cap == 3 { .Square } else { .Butt },
+            join: if it.join == 2 { .Round } else if it.join == 3 { .Bevel } else { .Miter },
+            miter_limit: it.miter,
+        }
+        let scale = std.num.max<f64>(m.max_scale(), 0.0001)
+        svg.expand_stroke(r.outline, style, 0.1 / scale, mut r.stroke, mut r.path)
+        rule = .NonZero
+    } else {
+        to_path(shapes, mut r.path)
+    }
+    if it.gradient == 0 {
+        let c = it.color.at(t)
+        r.fill(m, rule, premul(c, 0, opacity), mut out)
+        return
+    }
+    let cover = r.grab()?
+    r.fill(m, rule, WHITE, mut cover)
+    let table = gradient_table(it.stops.at(t), it.stop_count, opacity)
+    let (x0, y0) = it.g_start.xy(t)
+    let (x1, y1) = it.g_end.xy(t)
+    if m.invert() is .Some(inv) {
+        out.used = out.used.join(cover.used)
+        shade(mut out.c.pixels, cover, inv, Axis { x0, y0, x1, y1, radial: it.gradient == 2 }, table)
+    }
+    r.spare.push(move cover)
+}
+
+@derive(Copy)
+priv struct Axis { x0: f64, y0: f64, x1: f64, y1: f64, radial: bool }
+
+/// 256 premultiplied colors. `v` holds offset and RGB per stop, then offset and alpha pairs.
+priv fn gradient_table(v: [f64], count: u64, opacity: f64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let colors = std.num.min<u64>(count, v.len() / 4)
+    for i in 0..256u64 {
+        let x = i.to_f64() / 255.0
+        let rgb: Vec<f64> = [stop_at(v, 0, colors, 4, 1, x), stop_at(v, 0, colors, 4, 2, x), stop_at(v, 0, colors, 4, 3, x)]
+        let alphas = (v.len() - colors * 4) / 2
+        let a = if alphas > 0 { stop_at(v, colors * 4, alphas, 2, 1, x) } else { 1.0 }
+        out.push(premul(rgb, 0, a * opacity))
+    }
+    out
+}
+
+priv fn stop_at(v: [f64], base: u64, count: u64, stride: u64, field: u64, x: f64) -> f64 {
+    if count == 0 { return 0.0 }
+    if x <= v[base] { return v[base + field] }
+    for i in 1..count {
+        let a = base + (i - 1) * stride
+        let b = base + i * stride
+        if x <= v[b] {
+            let span = v[b] - v[a]
+            let f = if span > 0.0 { (x - v[a]) / span } else { 1.0 }
+            return v[a + field] + (v[b + field] - v[a + field]) * f
+        }
+    }
+    v[base + (count - 1) * stride + field]
+}
+
+priv fn Renderer.mask(mut r: Renderer, l: Layer, t: f64, m: svg.Transform, mut own: Sheet) fails { svg.Error } {
+    // `kept` is how much of each pixel survives. Starting with a subtraction starts from everything.
+    let kept = r.grab()?
+    let started = false
+    let all = Box { x0: 0, y0: 0, x1: r.w, y1: r.h }
+    for k in l.masks {
+        if k.mode == .Skip { continue }
+        if !started && k.mode != .Add { kept.used = all; fill_box(mut kept.c.pixels, r.w, all, WHITE) }
+        started = true
+        let cover = r.grab()?
+        let v = k.path.at(t)
+        to_path([Contour.from_vertices(v, k.closed)], mut r.path)
+        r.fill(m, .NonZero, WHITE, mut cover)
+        if k.inverted { cover.used = all; flip(mut cover.c.pixels) }
+        let opacity = k.opacity.num(t) / 100.0
+        if k.mode == .Add {
+            over(mut kept, cover, opacity)
+        } else {
+            if opacity < 1.0 {
+                let soft = r.grab()?
+                over(mut soft, cover, opacity)
+                keep(mut kept, soft, k.mode == .Subtract)
+                r.spare.push(move soft)
+            } else {
+                keep(mut kept, cover, k.mode == .Subtract)
+            }
+        }
+        r.spare.push(move cover)
+    }
+    keep(mut own, kept, false)
+    r.spare.push(move kept)
+}
+
+// Pixel passes. Every buffer is premultiplied RGBA8 of the same size.
+
+@inline
+@overflow(wrap)
+priv fn scale_px(p: u32, a: u32) -> u32 {
+    // Two channels at a time: x * a / 255, rounded.
+    let rb = (p & 0x00FF_00FFu32) * a + 0x0080_0080u32
+    let ga = ((p >> 8u32) & 0x00FF_00FFu32) * a + 0x0080_0080u32
+    let rb2 = ((rb + ((rb >> 8u32) & 0x00FF_00FFu32)) >> 8u32) & 0x00FF_00FFu32
+    let ga2 = (ga + ((ga >> 8u32) & 0x00FF_00FFu32)) & 0xFF00_FF00u32
+    rb2 | ga2
+}
+
+@inline
+@overflow(wrap)
+priv fn over_px(under: u32, src: u32) -> u32 { src + scale_px(under, 255u32 - (src >> 24u32)) }
+
+priv fn fill_box(mut px: Vec<u8>, width: u64, b: Box, color: u32) {
+    for y in b.y0..b.y1 {
+        let row = px.slice_mut((y * width + b.x0) * 4, (y * width + b.x1) * 4)
+        let n = row.len()
+        let i: u64 = 0
+        while i + 4 <= n { std.bytes.store_u32_le_slice(mut row, i, color); i += 4 }
+    }
+}
+
+/// Draws `src` over `dst` with `opacity`.
+priv fn over(mut dst: Sheet, src: Sheet, opacity: f64) {
+    let b = src.used
+    let width = src.c.width
+    let a = to_byte(opacity)
+    dst.used = dst.used.join(b)
+    for y in b.y0..b.y1 {
+        let from = (y * width + b.x0) * 4
+        let to = (y * width + b.x1) * 4
+        let d = dst.c.pixels.slice_mut(from, to)
+        let s = src.c.pixels.view_of()[from..to]
+        let n = std.num.min<u64>(d.len(), s.len())
+        let i: u64 = 0
+        while i + 4 <= n {
+            let p = std.bytes.load_u32_le(s, i)
+            if p != 0u32 {
+                let q = if a == 255u32 { p } else { scale_px(p, a) }
+                std.bytes.store_u32_le_slice(mut d, i, if (q >> 24u32) == 255u32 { q } else { over_px(std.bytes.load_u32_le(d, i), q) })
+            }
+            i += 4
+        }
+    }
+}
+
+/// Multiplies `dst` by the alpha of `cover`, or by what is left of it when `invert`.
+priv fn keep(mut dst: Sheet, cover: Sheet, invert: bool) {
+    let b = dst.used
+    let width = dst.c.width
+    for y in b.y0..b.y1 {
+        let from = (y * width + b.x0) * 4
+        let to = (y * width + b.x1) * 4
+        let d = dst.c.pixels.slice_mut(from, to)
+        let s = cover.c.pixels.view_of()[from..to]
+        let n = std.num.min<u64>(d.len(), s.len())
+        let i: u64 = 0
+        while i + 4 <= n {
+            let p = std.bytes.load_u32_le(d, i)
+            if p != 0u32 {
+                let c = std.bytes.load_u32_le(s, i) >> 24u32
+                let a = if invert { 255u32 - c } else { c }
+                if a == 0u32 { std.bytes.store_u32_le_slice(mut d, i, 0u32) }
+                else if a < 255u32 { std.bytes.store_u32_le_slice(mut d, i, scale_px(p, a)) }
+            }
+            i += 4
+        }
+    }
+}
+
+priv fn flip(mut px: Vec<u8>) {
+    let n = px.len()
+    let d = px.slice_mut(0, n)
+    let i: u64 = 0
+    while i + 4 <= n {
+        std.bytes.store_u32_le_slice(mut d, i, std.bytes.load_u32_le(d, i) ^ WHITE)
+        i += 4
+    }
+}
+
+/// Replaces alpha with luminance. Colors are premultiplied, so transparent pixels count as black.
+priv fn to_luma(mut s: Sheet) {
+    let b = s.used
+    let width = s.c.width
+    for y in b.y0..b.y1 {
+        let d = s.c.pixels.slice_mut((y * width + b.x0) * 4, (y * width + b.x1) * 4)
+        let n = d.len()
+        let i: u64 = 0
+        while i + 4 <= n {
+            let p = std.bytes.load_u32_le(d, i)
+            let luma = ((p & 255u32) * 54u32 + ((p >> 8u32) & 255u32) * 183u32 + ((p >> 16u32) & 255u32) * 19u32 + 128u32) >> 8u32
+            std.bytes.store_u32_le_slice(mut d, i, luma << 24u32)
+            i += 4
+        }
+    }
+}
+
+/// Paints a gradient over `dst` wherever `cover` has alpha.
+priv fn shade(mut dst: Vec<u8>, cover: Sheet, inv: svg.Transform, g: Axis, table: [u32]) {
+    let b = cover.used
+    let width = cover.c.width
+    let dx = g.x1 - g.x0
+    let dy = g.y1 - g.y0
+    let len2 = std.num.max<f64>(dx * dx + dy * dy, 1e-9)
+    let d = dst.slice_mut(0, dst.len())
+    for y in b.y0..b.y1 {
+        for x in b.x0..b.x1 {
+            let i = (y * width + x) * 4
+            let c = std.bytes.load_u32_le(cover.c.pixels, i) >> 24u32
+            if c == 0u32 { continue }
+            let p = inv.apply(x.to_f64() + 0.5, y.to_f64() + 0.5)
+            let ex = p.x - g.x0
+            let ey = p.y - g.y0
+            let f = if g.radial { std.f64.sqrt((ex * ex + ey * ey) / len2) } else { (ex * dx + ey * dy) / len2 }
+            let s = scale_px(table[(std.num.clamp<f64>(f, 0.0, 1.0) * 255.0 + 0.5).to_u64()], c)
+            std.bytes.store_u32_le_slice(mut d, i, over_px(std.bytes.load_u32_le(d, i), s))
+        }
+    }
+}
