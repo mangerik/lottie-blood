@@ -10,6 +10,8 @@
 
 <img src="docs/preview.gif" alt="An animated HAPPY 2016 title, rendered from a Lottie file by Lottie Blood" width="720">
 
+**[Try the live demo](https://mangerik.github.io/lottie-blood/)**
+
 </div>
 
 Lottie Blood reads [Lottie](https://lottie.github.io) (Bodymovin) JSON and draws every frame itself, on the CPU. The command line tool needs no browser. The same code compiles to a WebAssembly module for the web.
@@ -57,6 +59,8 @@ WebM keeps transparency. MP4 and GIF are drawn on white.
 Images can be inside the JSON or beside it. Files are only read from the animation's own folder and the folders in it.
 
 ## Browser
+
+The [live demo](https://mangerik.github.io/lottie-blood/) runs entirely in your browser. Files you open in it are not uploaded. To build it yourself:
 
 ```sh
 tools/build_web.sh
