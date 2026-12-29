@@ -464,3 +464,105 @@ test "random values are the same every time" {
     assert v >= 20.0 && v < 30.0
     assert near(v, turned("seedRandom(4, true); random(20, 30)", 9.0)?)
 }
+
+// Merge paths.
+
+priv fn how_deep(list: Vec<Contour>, x: f64, y: f64) -> i64 {
+    let edges: Vec<Edge> = []
+    add_edges(list, false, 0.0, mut edges)
+    let sum: i64 = 0
+    for e in edges { sum += e.winding(x, y) }
+    sum
+}
+
+/// One of several kinds of shape in a 100 by 100 square, some with sides on a coarse grid so that
+/// they share corners and lie on each other.
+priv fn some_shape(seed: u64) -> Vec<Contour> {
+    let v: Vec<f64> = []
+    match seed % 5 {
+        0 => return [Contour.ellipse(20.0 + 60.0 * chance(seed, 1), 20.0 + 60.0 * chance(seed, 2), 10.0 + 60.0 * chance(seed, 3), 10.0 + 60.0 * chance(seed, 4))],
+        1 => return [Contour.rect(std.f64.floor(chance(seed, 1) * 8.0) * 10.0 + 10.0, std.f64.floor(chance(seed, 2) * 8.0) * 10.0 + 10.0, 20.0 + std.f64.floor(chance(seed, 3) * 5.0) * 10.0, 20.0 + std.f64.floor(chance(seed, 4) * 5.0) * 10.0, 0.0)],
+        2 => return [Contour.rect(50.0, 50.0, 60.0, 40.0, 12.0 * chance(seed, 1)), Contour.ellipse(50.0, 50.0, 30.0, 70.0)],
+        3 => { for i in 0..5u64 { vertex(mut v, 100.0 * chance(seed, i * 2), 100.0 * chance(seed, i * 2 + 1), 0.0, 0.0, 0.0, 0.0) } },
+        _ => { for i in 0..4u64 { vertex(mut v, 100.0 * chance(seed, i * 6), 100.0 * chance(seed, i * 6 + 1), 50.0 * chance(seed, i * 6 + 2) - 25.0, 50.0 * chance(seed, i * 6 + 3) - 25.0, 50.0 * chance(seed, i * 6 + 4) - 25.0, 50.0 * chance(seed, i * 6 + 5) - 25.0) } },
+    }
+    [Contour.from_vertices(v, true)]
+}
+
+test "merged shapes hold exactly the points they should" {
+    let wrong: u64 = 0
+    let open: u64 = 0
+    // The later ones once went wrong: near misses, tiny sides and almost parallel curves.
+    let seeds: Vec<u64> = [1158, 2709, 5329, 8139, 8848, 12164, 13579]
+    for seed in 0..300u64 { seeds.push(seed) }
+    for seed in seeds {
+        let a = some_shape(seed)
+        let b = some_shape(mix_bits(seed))
+        for mode in [MergeMode.Add, MergeMode.Subtract, MergeMode.Intersect, MergeMode.Exclude] {
+            let made = merge(many([a.clone(), b.clone()]), mode)
+            for c in made {
+                let last = c.segs[c.segs.len() - 1]
+                if dist(last.x3, last.y3, c.segs[0].x0, c.segs[0].y0) > 0.001 { open += 1 }
+            }
+            for k in 0..25u64 {
+                let x = 100.0 * chance(seed, 1000 + k)
+                let y = 100.0 * chance(seed, 2000 + k)
+                let p = how_deep(a, x, y) != 0
+                let q = how_deep(b, x, y) != 0
+                let want = match mode { .Add => p || q, .Subtract => p && !q, .Intersect => p && q, _ => p != q }
+                if (how_deep(made, x, y) != 0) != want { wrong += 1 }
+            }
+        }
+    }
+    assert wrong == 0
+    assert open == 0
+}
+
+priv fn many(list: Vec<Vec<Contour>>) -> Vec<Vec<Contour>> { list.clone() }
+
+test "merging shapes that match or miss each other" {
+    let a: Vec<Contour> = [Contour.rect(50.0, 50.0, 40.0, 40.0, 0.0)]
+    let far: Vec<Contour> = [Contour.ellipse(200.0, 50.0, 40.0, 40.0)]
+    assert merge(many([a.clone(), a.clone()]), .Subtract).len() == 0
+    assert merge(many([a.clone(), a.clone()]), .Exclude).len() == 0
+    assert merge(many([a.clone(), a.clone()]), .Intersect).len() == 1
+    assert merge(many([a.clone(), a.clone()]), .Add).len() == 1
+    assert merge(many([a.clone(), far.clone()]), .Intersect).len() == 0
+    assert merge(many([a.clone(), far.clone()]), .Add).len() == 2
+    // A hole is an outline of its own.
+    let hole = merge(many([a.clone(), [Contour.ellipse(50.0, 50.0, 20.0, 20.0)]]), .Subtract)
+    assert hole.len() == 2
+    assert how_deep(hole, 50.0, 50.0) == 0
+    // The first shape loses all the others.
+    let three = merge(many([a.clone(), [Contour.rect(35.0, 50.0, 20.0, 60.0, 0.0)], [Contour.rect(65.0, 50.0, 20.0, 60.0, 0.0)]]), .Subtract)
+    assert how_deep(three, 50.0, 50.0) != 0
+    assert how_deep(three, 34.0, 50.0) == 0
+    assert how_deep(three, 66.0, 50.0) == 0
+}
+
+test "an auto-oriented layer faces the way it moves" {
+    let x = Xform.identity()
+    x.follows = true
+    x.pos.keys = [Key { t: 0.0, s: [0.0, 0.0], e: [0.0, 10.0], ox: [0.0], oy: [0.0], ix: [1.0], iy: [1.0], to: [], ti: [], hold: false }, Key { t: 10.0, s: [0.0, 10.0], e: [0.0, 10.0], ox: [], oy: [], ix: [], iy: [], to: [], ti: [], hold: true }]
+    assert near(x.heading(5.0), 90.0)
+    assert near(x.heading(-5.0), 90.0)
+    assert near(x.heading(50.0), 90.0)
+}
+
+test "mask expansion moves the edge both ways" {
+    for (spread, inner, outer) in [(0.0f64, true, false), (3.0, true, true), (-3.0, false, false)] {
+        let c = first_frame(r##"{"v":"5.7.0","fr":30,"ip":0,"op":9,"w":30,"h":30,"layers":[{"ty":1,"ind":1,"sw":30,"sh":30,"sc":"#ff0000","ip":0,"op":9,"st":0,"hasMask":true,
+"masksProperties":[{"mode":"a","inv":false,"o":{"k":100},"x":{"k":SPREAD},"pt":{"k":{"i":[[0,0],[0,0],[0,0],[0,0]],"o":[[0,0],[0,0],[0,0],[0,0]],"v":[[10,10],[20,10],[20,20],[10,20]],"c":true}}}],"ks":{}}]}"##.replace("SPREAD", "$spread"), 0.0)?
+        assert (pixel(c, 11, 15) != 0u32) == inner
+        assert (pixel(c, 8, 15) != 0u32) == outer
+        assert (pixel(c, 15, 15) != 0u32)
+        assert pixel(c, 5, 15) == 0u32
+    }
+}
+
+test "a merge that would take too long leaves the shapes alone" {
+    let v: Vec<f64> = []
+    for i in 0..600u64 { vertex(mut v, chance(1, i), chance(2, i), 0.0, 0.0, 0.0, 0.0) }
+    let noise: Vec<Contour> = [Contour.from_vertices(v, true)]
+    assert merge(many([noise.clone(), noise.clone()]), .Intersect).len() == 2
+}

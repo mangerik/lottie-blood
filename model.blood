@@ -47,10 +47,12 @@ pub struct Xform {
     pub opacity: Prop,
     pub skew: Prop,
     pub skew_axis: Prop,
+    /// Whether the layer turns to face the way it moves.
+    pub follows: bool,
 }
 
 @derive(Copy, Eq)
-pub enum Kind { Group, Path, Ellipse, Rect, Star, Fill, Stroke, Trim, Round, Repeat, Other }
+pub enum Kind { Group, Path, Ellipse, Rect, Star, Fill, Stroke, Trim, Round, Repeat, Merge, Other }
 
 /// One entry of a shape layer. Which properties matter depends on `kind`.
 pub struct Item {
@@ -58,6 +60,8 @@ pub struct Item {
     /// The names expressions find it by. `mark` is the same in every language.
     pub name: str,
     pub mark: str,
+    /// How a `Merge` combines the shapes above it.
+    pub merge: MergeMode,
     pub kids: Vec<Item>,
     pub tr: Xform,
     /// Path vertices, six numbers each: x, y, in dx, in dy, out dx, out dy.
@@ -109,6 +113,8 @@ pub struct Mask {
     pub closed: bool,
     pub path: Prop,
     pub opacity: Prop,
+    /// How far the edge moves out, or in when it is negative.
+    pub spread: Prop,
 }
 
 pub struct Layer {
@@ -348,12 +354,12 @@ priv fn prop_at(o: std.json.Value, key: str, mut c: Ctx, move fallback: Prop) ->
     fallback
 }
 
-priv fn Xform.identity() -> Xform {
+pub fn Xform.identity() -> Xform {
     Xform {
         anchor: Prop.pair(0.0, 0.0), pos: Prop.pair(0.0, 0.0), split: false,
         px: Prop.of(0.0), py: Prop.of(0.0), pz: Prop.of(0.0), scale: Prop.pair(100.0, 100.0), rot: Prop.of(0.0),
         rot_x: Prop.of(0.0), rot_y: Prop.of(0.0), orient: Prop.of(0.0),
-        opacity: Prop.of(100.0), skew: Prop.of(0.0), skew_axis: Prop.of(0.0),
+        opacity: Prop.of(100.0), skew: Prop.of(0.0), skew_axis: Prop.of(0.0), follows: false,
     }
 }
 
@@ -387,7 +393,7 @@ priv fn parse_xform(o: std.json.Value, mut c: Ctx) -> Xform {
 
 priv fn Item.empty(kind: Kind) -> Item {
     Item {
-        kind, name: "", mark: "", kids: [], tr: Xform.identity(), path: Prop.none(), closed: false,
+        kind, name: "", mark: "", merge: .Join, kids: [], tr: Xform.identity(), path: Prop.none(), closed: false,
         pos: Prop.pair(0.0, 0.0), size: Prop.pair(0.0, 0.0), round: Prop.of(0.0),
         inner_r: Prop.of(0.0), inner_round: Prop.of(0.0), outer_r: Prop.of(0.0),
         points: Prop.of(5.0), rot: Prop.of(0.0), polygon: false, reversed: false,
@@ -454,15 +460,16 @@ priv fn parse_item(o: std.json.Value, mut c: Ctx) -> Item {
         else if ty == "tm" { .Trim }
         else if ty == "rd" { .Round }
         else if ty == "rp" { .Repeat }
+        else if ty == "mm" { .Merge }
         else { .Other }
     let it = Item.empty(kind)
-    // `mm` (merge paths) is ignored by the lottie-web SVG player too.
     if kind == .Other && ty != "tr" && !flag_of(o, "hd") {
-        warn(mut c, if ty == "mm" { "merge paths" } else { "shape type `$ty`" })
+        warn(mut c, "shape type `$ty`")
     }
     it.name = text_of(o, "nm")
     it.mark = text_of(o, "mn")
     it.reversed = int_of(o, "d", 1) == 3
+    it.merge = match int_of(o, "mm", 1) { 2 => .Add, 3 => .Subtract, 4 => .Intersect, 5 => .Exclude, _ => .Join }
     if kind == .Group {
         if o.get_view("it") is .Some(list) {
             for k in 0..list.len() {
@@ -656,7 +663,6 @@ priv fn parse_layer(o: std.json.Value, fps: f64, mut c: Ctx) -> Layer {
     let scripts_before = c.scripts.len()
     let ty = std.num.max<i64>(int_of(o, "ty", 3), 0).to_u64()
     if ty > 5 && ty != CAMERA { warn(mut c, "layer type $ty") }
-    if flag_of(o, "ao") { warn(mut c, "auto-orient") }
     let blend = std.num.max<i64>(int_of(o, "bm", 0), 0).to_u64()
     if blend > 16 { warn(mut c, "blend mode $blend") }
     let effects = parse_effects(o, mut c)
@@ -669,6 +675,8 @@ priv fn parse_layer(o: std.json.Value, fps: f64, mut c: Ctx) -> Layer {
                 let known: MaskMode = if mode == "a" { .Add } else if mode == "s" { .Subtract }
                     else if mode == "i" { .Intersect } else { .Skip }
                 if known == .Skip && mode != "n" { warn(mut c, "mask mode `$mode`") }
+                let feather = prop_at(m, "f", mut c, Prop.of(0.0))
+                if feather.keys.len() > 0 || feather.fixed.any({ v => v != 0.0 }) { warn(mut c, "mask feather") }
                 masks.push(Mask {
                     name: text_of(m, "nm"),
                     mode: known,
@@ -676,11 +684,13 @@ priv fn parse_layer(o: std.json.Value, fps: f64, mut c: Ctx) -> Layer {
                     closed: path_closed(m, "pt", true),
                     path: prop_at(m, "pt", mut c, Prop.none()),
                     opacity: prop_at(m, "o", mut c, Prop.of(100.0)),
+                    spread: prop_at(m, "x", mut c, Prop.of(0.0)),
                 })
             }
         }
     }
     let tr = if o.get_view("ks") is .Some(ks) { parse_xform(ks, mut c) } else { Xform.identity() }
+    tr.follows = flag_of(o, "ao")
     let has_remap = o.get_view("tm") is .Some(_)
     let remap = prop_at(o, "tm", mut c, Prop.of(0.0))
     // Time remapping is in seconds. The renderer works in frames.

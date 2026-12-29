@@ -18,7 +18,7 @@ Lottie Blood reads [Lottie](https://lottie.github.io) (Bodymovin) JSON and draws
 
 - **Video from the command line.** MP4, GIF, WebM with transparency, or single PNG frames.
 - **Video templates.** Swap text, pictures and colors, and make one video per row of a CSV file.
-- **Small on the web.** The module is about 265 KB gzipped and imports nothing.
+- **Small on the web.** The module is about 275 KB gzipped and imports nothing.
 - **Checked against lottie-web.** Frames are compared with the reference player, pixel by pixel.
 - **Honest about gaps.** The tool lists features a file uses that it cannot draw yet.
 
@@ -139,10 +139,10 @@ The player is an `EventTarget` that sends `frame` and `state` events.
 |---|---|---|
 | **Layers** | Shape, solid, null, precomp, text, camera, image (PNG, JPEG, WebP) | Audio |
 | **Text** | Embedded letters, TrueType fonts, text boxes, tracking, animators with range selectors | OpenType CFF fonts, text on a path, 3D letters |
-| **Shapes** | Path, rectangle, ellipse, star, polygon, group, repeater, rounded corners | Merge paths, other path modifiers |
+| **Shapes** | Path, rectangle, ellipse, star, polygon, group, repeater, rounded corners, merge paths | Other path modifiers |
 | **Paint** | Fill, stroke, dashes, linear and radial gradients | Gradient highlight |
-| **Animation** | Easing, hold, motion paths, trim paths, parenting, time remapping, [expressions](#expressions) | Auto-orient |
-| **Compositing** | Opacity, alpha and luma mattes, masks (add, subtract, intersect) | Mask expansion |
+| **Animation** | Easing, hold, motion paths, trim paths, parenting, time remapping, auto-orient, [expressions](#expressions) | |
+| **Compositing** | Opacity, alpha and luma mattes, masks (add, subtract, intersect) with expansion | Other mask modes, mask feather |
 | **Blend modes** | All 16 in the format | |
 | **Effects** | Gaussian blur, drop shadow, fill, tint, tritone | Others |
 | **3D** | Layers, rotation, orientation, parenting, cameras, depth order | Layers that cut through each other, 3D inside an uncollapsed precomp mixing with layers outside it, lights |
@@ -169,7 +169,6 @@ Three to ten frames of each sample are compared with lottie-web 5.12.2 in Chromi
 | Sample | Size | Lowest SSIM |
 |---|---|---|
 | `gatin` | 800×800 | 0.9997 |
-| `happy2027` | 1920×1080 | 0.9997 |
 | `adrock` | 690×913 | 0.9995 |
 | `images` | 600×600 | 0.9991 |
 | `text` | 600×600 | 0.9991 |
@@ -177,13 +176,16 @@ Three to ten frames of each sample are compared with lottie-web 5.12.2 in Chromi
 | `effects` | 600×600 | 0.9978 |
 | `space` | 640×480 | 0.9975 |
 | `expressions` | 600×600 | 0.9973 |
+| `happy2027` | 1920×1080 | 0.9928 |
 
 The picture above shows `features.json`, with one cell per feature. 23 of its 25 cells match. The other two are places where lottie-web itself is off:
 
 - **First cell of the fourth row:** an inverted mask, which lottie-web only applies right of and below the layer's origin.
 - **Last cell:** a repeater with a negative offset, where lottie-web draws two of the three copies on top of each other.
 
-Two more known differences: `valueAtTime` on another layer includes that layer's expression, as in After Effects, while lottie-web leaves it out. And lottie-web turns 3D orientations at an even speed, while Lottie Blood follows the easing in the file.
+**Merge paths** are why `happy2027` scores lowest: lottie-web leaves them out, so the dots in its digits spill over the outline instead of staying inside. Lottie Blood follows the file, and its merging is tested on random pairs of shapes instead. `shapes.json` shows every mode, along with auto-orient and mask expansion.
+
+Other known differences: `valueAtTime` on another layer includes that layer's expression, as in After Effects, while lottie-web leaves it out. A mask that expands gets round corners here and square ones there. And lottie-web turns 3D orientations at an even speed, while Lottie Blood follows the easing in the file.
 
 ## Speed
 
@@ -193,7 +195,7 @@ Measured on a laptop with an 8-thread Intel Tiger Lake processor. Browser times 
 |---|---|---|---|
 | `gatin` | 80 | 0.4 s | 5.5 ms |
 | `bodymovin` | 103 | 0.6 s | 4.8 ms |
-| `happy2027` | 99 | 1.7 s | 9.4 ms |
+| `happy2027` | 99 | 1.5 s | 10.6 ms |
 | `adrock` | 392 | 2.0 s | 2.6 ms |
 
 Drawing alone takes about as long as lottie-web's canvas player, so size and running without a browser are the reasons to use this today, not raw speed.
@@ -209,7 +211,7 @@ blood test
 |---|---|
 | `model.blood` | The animation model and the JSON parser |
 | `eval.blood` | Keyframes, easing and transforms |
-| `geom.blood` | Contours, trimming and dashes |
+| `geom.blood`, `merge.blood` | Contours, trimming and dashes, and merge paths |
 | `space.blood` | 3D layers, cameras and depth order |
 | `text.blood`, `font.blood` | Text layout and animators, and the TrueType reader |
 | `script.blood`, `expression.blood`, `host.blood` | The expression parser, its interpreter, and what scripts can see and call |

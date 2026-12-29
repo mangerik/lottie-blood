@@ -100,6 +100,7 @@ pub fn Run.resolve(mut r: Run, doc: Doc, comp: u64, mut list: Vec<Layer>, t: f64
         for k in 0..list[i].masks.len() {
             r.fix(doc, comp, i, mut list[i].masks[k].path, t)
             r.fix(doc, comp, i, mut list[i].masks[k].opacity, t)
+            r.fix(doc, comp, i, mut list[i].masks[k].spread, t)
         }
         for k in 0..list[i].effects.len() {
             for j in 0..list[i].effects[k].values.len() { r.fix(doc, comp, i, mut list[i].effects[k].values[j], t) }

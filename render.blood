@@ -444,9 +444,14 @@ priv fn Item.range(it: Item, t: f64) -> TrimRange {
     trim_range(it.start.num(t), it.end.num(t), it.offset.num(t), it.sequential)
 }
 
+/// Whether an item adds outlines to its list.
+priv fn Kind.is_shape(k: Kind) -> bool { k == .Path || k == .Ellipse || k == .Rect || k == .Star || k == .Group }
+
 /// Gathers the contours of `items[0..upto]`, changed by every trim, rounding and repeater below them.
 priv fn collect(items: [Item], upto: u64, t: f64, mut out: Vec<Contour>) {
     let first = out.len()
+    // Where each shape begins, for merging them.
+    let starts: Vec<u64> = []
     for k in 0..items.len() {
         let it = items[k]
         if it.mod_at(t) is .Some(x) { change(mut out, first, x) }
@@ -457,8 +462,22 @@ priv fn collect(items: [Item], upto: u64, t: f64, mut out: Vec<Contour>) {
                 let m = it.copy_at(j, t)
                 for c in made { let d = c.clone(); d.transform(m); out.push(move d) }
             }
+            if starts.len() > 0 { starts = [first] }
         }
         if k >= upto { continue }
+        if it.kind == .Merge && it.merge != .Join {
+            if starts.len() < 2 { continue }
+            let operands: Vec<Vec<Contour>> = []
+            for i in 0..starts.len() {
+                let end = if i + 1 < starts.len() { starts[i + 1] } else { out.len() }
+                operands.push([c.clone() for c in out.view_of()[starts[i]..end]])
+            }
+            out.truncate(first)
+            for c in merge(operands, it.merge) { out.push(c.clone()) }
+            starts = [first]
+            continue
+        }
+        if it.kind.is_shape() { starts.push(out.len()) }
         match it.kind {
             .Path => {
                 let v = it.path.at(t)
@@ -574,8 +593,20 @@ priv fn Renderer.mask(mut r: Renderer, l: Layer, t: f64, m: svg.Transform, mut o
         started = true
         let cover = r.grab()?
         let v = k.path.at(t)
-        to_path([Contour.from_vertices(v, k.closed)], mut r.path)
+        let shape = [Contour.from_vertices(v, k.closed)]
+        to_path(shape, mut r.path)
         r.fill(m, .NonZero, WHITE, mut cover)
+        let spread = k.spread.num(t)
+        if spread != 0.0 {
+            // A round line along the edge covers what the mask gains or loses.
+            let edge = r.grab()?
+            to_path(shape, mut r.outline)
+            let style = svg.StrokeStyle { width: std.f64.abs(spread) * 2.0, cap: .Round, join: .Round, miter_limit: 4.0 }
+            svg.expand_stroke(r.outline, style, 0.1 / std.num.max<f64>(r.zoom(m), 0.0001), mut r.stroke, mut r.path)
+            r.fill(m, .NonZero, WHITE, mut edge)
+            if spread > 0.0 { over(mut cover, edge, 1.0) } else { keep(mut cover, edge, true) }
+            r.spare.push(move edge)
+        }
         if k.inverted { cover.used = all; flip(mut cover.c.pixels) }
         let opacity = k.opacity.num(t) / 100.0
         if k.mode == .Add {

@@ -1,0 +1,522 @@
+/// Merge paths: adding, subtracting and intersecting filled shapes.
+///
+/// Every curve is cut where it meets another one. A piece belongs to the outline of the result
+/// when exactly one of its sides is inside the result. Curves stay curves, so edges stay sharp.
+namespace lottie
+
+@derive(Copy, Eq)
+pub enum MergeMode { Join, Add, Subtract, Intersect, Exclude }
+
+pub struct Edge {
+    c: Cubic,
+    from_b: bool,
+    straight: bool,
+    /// The box around the curve and its handles.
+    x0: f64, y0: f64, x1: f64, y1: f64,
+    /// Where it is cut: a curve parameter, and the node at that place.
+    cuts: Vec<(f64, u64)>,
+}
+
+/// A part of an edge between two nodes.
+@derive(Copy)
+priv struct Piece { c: Cubic, from: u64, to: u64, used: bool }
+
+/// Points where pieces meet. Points closer together than `near` are the same.
+priv struct Nodes { x: Vec<f64>, y: Vec<f64>, near: f64 }
+
+priv fn Nodes.of(mut n: Nodes, x: f64, y: f64) -> u64 {
+    for i in 0..n.x.len() {
+        if std.f64.abs(n.x[i] - x) <= n.near && std.f64.abs(n.y[i] - y) <= n.near { return i }
+    }
+    n.x.push(x)
+    n.y.push(y)
+    n.x.len() - 1
+}
+
+/// How much one merge may do. Far above any drawing, but a file full of noise must not stop the
+/// player. Counted in comparisons of two curves.
+priv const MAX_WORK: u64 = 60_000_000
+
+/// Combines operands in order. Each is a run of contours that counts as one filled shape.
+/// Shapes that would take too long are left as they are.
+pub fn merge(operands: Vec<Vec<Contour>>, mode: MergeMode) -> Vec<Contour> {
+    let out: Vec<Contour> = []
+    let work = MAX_WORK
+    for i in 0..operands.len() {
+        if i == 0 || mode == .Join || work == 0 { for c in operands[i] { out.push(c.clone()) }; continue }
+        let made = combine(out, operands[i], mode, mut work)
+        if work > 0 { out = move made } else { return merge(operands, .Join) }
+    }
+    out
+}
+
+/// How far to move the second shape when the first try leaves an outline open.
+priv const NUDGES: [f64; 4] = [0.0, 0.000013, -0.000029, 0.000071]
+
+priv fn combine(a: Vec<Contour>, b: Vec<Contour>, mode: MergeMode, mut work: u64) -> Vec<Contour> {
+    let best: Vec<Contour> = []
+    for k in 0..4u64 {
+        let edges: Vec<Edge> = []
+        add_edges(a, false, 0.0, mut edges)
+        let count = edges.len()
+        let size = extent(edges)
+        add_edges(b, true, 0.0, mut edges)
+        if edges.len() == count { return if mode == .Intersect { [] } else { a.clone() } }
+        if count == 0 { return if mode == .Add || mode == .Exclude { b.clone() } else { [] } }
+        size = std.num.max<f64>(size, extent(edges))
+        if size <= 0.0 { return [] }
+        if apart(edges) {
+            if mode == .Intersect { return [] }
+            if mode == .Subtract { return a.clone() }
+        }
+        if NUDGES[k] != 0.0 {
+            edges.truncate(count)
+            add_edges(b, true, NUDGES[k] * size, mut edges)
+        }
+        let whole = true
+        let made = outline(mut edges, mode, size, mut whole, mut work)
+        if work == 0 { return [] }
+        if whole { return made }
+        if k == 0 { best = move made }
+    }
+    best
+}
+
+priv fn add_edges(list: Vec<Contour>, from_b: bool, shift: f64, mut out: Vec<Edge>) {
+    for c in list {
+        let n = c.segs.len()
+        if n == 0 { continue }
+        for s in c.segs { add_edge(s, from_b, shift, mut out) }
+        // An open path is filled as if it were closed.
+        let x = c.segs[n - 1].x3
+        let y = c.segs[n - 1].y3
+        let f = c.segs[0]
+        if !same(x, f.x0) || !same(y, f.y0) { add_edge(line_of(x, y, f.x0, f.y0), from_b, shift, mut out) }
+    }
+}
+
+priv fn line_of(x0: f64, y0: f64, x1: f64, y1: f64) -> Cubic {
+    Cubic {
+        x0, y0, x1: mix(x0, x1, 1.0 / 3.0), y1: mix(y0, y1, 1.0 / 3.0),
+        x2: mix(x0, x1, 2.0 / 3.0), y2: mix(y0, y1, 2.0 / 3.0), x3: x1, y3: y1,
+    }
+}
+
+priv fn add_edge(s: Cubic, from_b: bool, shift: f64, mut out: Vec<Edge>) {
+    let straight = is_straight(s)
+    if straight && same(s.x0, s.x3) && same(s.y0, s.y3) { return }
+    if straight { return push_edge(line_of(s.x0, s.y0, s.x3, s.y3), from_b, true, shift, mut out) }
+    // Between the places where it turns back, a curve cannot meet itself.
+    let (a, b) = turns(s.x0, s.x1, s.x2, s.x3)
+    let (c, d) = turns(s.y0, s.y1, s.y2, s.y3)
+    let at = [a, b, c, d, 1.0]
+    at.sort_by_key({ t => t })
+    let from: f64 = 0.0
+    for t in at {
+        if t <= from + 1e-9 || t > 1.0 { continue }
+        if t < 1.0 && t > 1.0 - 1e-9 { continue }
+        push_edge(s.part(from, t), from_b, false, shift, mut out)
+        from = t
+    }
+}
+
+/// Where a coordinate of a curve stops growing or shrinking. A place that is not there is 2.
+priv fn turns(p0: f64, p1: f64, p2: f64, p3: f64) -> (f64, f64) {
+    let a = p3 - 3.0 * p2 + 3.0 * p1 - p0
+    let b = 2.0 * (p2 - 2.0 * p1 + p0)
+    let c = p1 - p0
+    if std.f64.abs(a) < 1e-12 * (std.f64.abs(b) + std.f64.abs(c)) { return (if b != 0.0 { -c / b } else { 2.0 }, 2.0) }
+    let disc = b * b - 4.0 * a * c
+    if disc <= 0.0 { return (2.0, 2.0) }
+    // Written so that nearly equal numbers are never subtracted.
+    let q = -0.5 * (b + (if b < 0.0 { -1.0 } else { 1.0 }) * std.f64.sqrt(disc))
+    (q / a, if q != 0.0 { c / q } else { 2.0 })
+}
+
+priv fn push_edge(s: Cubic, from_b: bool, straight: bool, shift: f64, mut out: Vec<Edge>) {
+    let c = s
+    if shift != 0.0 {
+        // Not the same both ways, so that sides that lay on each other come apart.
+        let dy = shift * 0.7
+        c = Cubic { x0: c.x0 + shift, y0: c.y0 + dy, x1: c.x1 + shift, y1: c.y1 + dy, x2: c.x2 + shift, y2: c.y2 + dy, x3: c.x3 + shift, y3: c.y3 + dy }
+    }
+    out.push(Edge {
+        c, from_b, straight, cuts: [],
+        x0: least(c.x0, c.x1, c.x2, c.x3), y0: least(c.y0, c.y1, c.y2, c.y3),
+        x1: -least(-c.x0, -c.x1, -c.x2, -c.x3), y1: -least(-c.y0, -c.y1, -c.y2, -c.y3),
+    })
+}
+
+priv fn least(a: f64, b: f64, c: f64, d: f64) -> f64 { std.num.min<f64>(std.num.min<f64>(a, b), std.num.min<f64>(c, d)) }
+
+/// Whether both handles lie on the line between the ends.
+priv fn is_straight(c: Cubic) -> bool {
+    let dx = c.x3 - c.x0
+    let dy = c.y3 - c.y0
+    let long = std.f64.sqrt(dx * dx + dy * dy)
+    if long < 1e-9 { return same(c.x1, c.x0) && same(c.y1, c.y0) && same(c.x2, c.x0) && same(c.y2, c.y0) }
+    let ax = c.x1 - c.x0
+    let ay = c.y1 - c.y0
+    let bx = c.x2 - c.x0
+    let by = c.y2 - c.y0
+    let off = 1e-7 * long
+    if std.f64.abs(ax * dy - ay * dx) > off * long || std.f64.abs(bx * dy - by * dx) > off * long { return false }
+    let u = (ax * dx + ay * dy) / (long * long)
+    let v = (bx * dx + by * dy) / (long * long)
+    u >= -1e-9 && u <= 1.000000001 && v >= -1e-9 && v <= 1.000000001
+}
+
+priv fn extent(edges: Vec<Edge>) -> f64 {
+    if edges.len() == 0 { return 0.0 }
+    let x0 = edges[0].x0
+    let y0 = edges[0].y0
+    let x1 = edges[0].x1
+    let y1 = edges[0].y1
+    for e in edges {
+        x0 = std.num.min<f64>(x0, e.x0)
+        y0 = std.num.min<f64>(y0, e.y0)
+        x1 = std.num.max<f64>(x1, e.x1)
+        y1 = std.num.max<f64>(y1, e.y1)
+    }
+    std.num.max<f64>(x1 - x0, y1 - y0)
+}
+
+/// Whether the two shapes cannot touch.
+priv fn apart(edges: Vec<Edge>) -> bool {
+    let lo = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+    let hi = [-std.f64.INFINITY, -std.f64.INFINITY, -std.f64.INFINITY, -std.f64.INFINITY]
+    for e in edges {
+        let k: u64 = if e.from_b { 2 } else { 0 }
+        lo[k] = std.num.min<f64>(lo[k], e.x0)
+        lo[k + 1] = std.num.min<f64>(lo[k + 1], e.y0)
+        hi[k] = std.num.max<f64>(hi[k], e.x1)
+        hi[k + 1] = std.num.max<f64>(hi[k + 1], e.y1)
+    }
+    lo[0] > hi[2] || lo[2] > hi[0] || lo[1] > hi[3] || lo[3] > hi[1]
+}
+
+// Cutting.
+
+/// How many places on a curve are tried when looking for the one closest to a point.
+priv const CHORDS: u64 = 16
+
+priv fn outline(mut edges: Vec<Edge>, mode: MergeMode, size: f64, mut whole: bool, mut work: u64) -> Vec<Contour> {
+    let nodes = Nodes { x: [], y: [], near: size * 1e-7 }
+    for i in 0..edges.len() {
+        let c = edges[i].c
+        let from = nodes.of(c.x0, c.y0)
+        let to = nodes.of(c.x3, c.y3)
+        edges[i].cuts.push((0.0, from))
+        edges[i].cuts.push((1.0, to))
+    }
+    for i in 0..edges.len() {
+        let before = nodes.x.len()
+        for j in i + 1..edges.len() {
+            if edges[i].x0 > edges[j].x1 + nodes.near || edges[j].x0 > edges[i].x1 + nodes.near { continue }
+            if edges[i].y0 > edges[j].y1 + nodes.near || edges[j].y0 > edges[i].y1 + nodes.near { continue }
+            cross(mut edges, i, j, mut nodes)
+        }
+        if !spend(mut work, edges.len() - i + (nodes.x.len() - before + 1) * nodes.x.len()) { return [] }
+    }
+    let pieces: Vec<Piece> = []
+    let count: u64 = 0
+    for e in edges { count += e.cuts.len() - 1 }
+    if !spend(mut work, count * (edges.len() + count)) { return [] }
+    for e in mut edges {
+        e.cuts.sort_by_key({ c => c.0 })
+        for k in 1..e.cuts.len() {
+            let (t0, from) = e.cuts[k - 1]
+            let (t1, to) = e.cuts[k]
+            if t1 - t0 < 1e-12 { continue }
+            let c = e.c.part(t0, t1)
+            if from == to && c.length(4) <= nodes.near * 8.0 { continue }
+            // Pieces that meet end at exactly the same point.
+            let ax = nodes.x[from] - c.x0
+            let ay = nodes.y[from] - c.y0
+            let bx = nodes.x[to] - c.x3
+            let by = nodes.y[to] - c.y3
+            c = Cubic { x0: c.x0 + ax, y0: c.y0 + ay, x1: c.x1 + ax, y1: c.y1 + ay, x2: c.x2 + bx, y2: c.y2 + by, x3: c.x3 + bx, y3: c.y3 + by }
+            if !repeats(pieces, c, from, to, nodes.near * 8.0) { pieces.push(Piece { c, from, to, used: false }) }
+        }
+    }
+    let kept: Vec<Piece> = []
+    for p in pieces {
+        let (x, y) = p.c.at(0.5)
+        let (x0, y0) = p.c.at(0.49)
+        let (x1, y1) = p.c.at(0.51)
+        let long = dist(x0, y0, x1, y1)
+        if long <= 0.0 { continue }
+        // Close enough that nothing else fits in between, also next to a very short piece.
+        let off = std.num.clamp<f64>(long, size * 1e-10, size * 2e-6)
+        let nx = -(y1 - y0) / long * off
+        let ny = (x1 - x0) / long * off
+        let left = inside(edges, x + nx, y + ny, mode)
+        let right = inside(edges, x - nx, y - ny, mode)
+        if left == right { continue }
+        // The inside is always on the same hand, so holes run the other way.
+        if left { kept.push(p) } else { kept.push(Piece { c: p.c.reversed(), from: p.to, to: p.from, used: false }) }
+    }
+    link(mut kept, size * 0.002, mut whole)
+}
+
+priv fn Cubic.reversed(c: Cubic) -> Cubic { Cubic { x0: c.x3, y0: c.y3, x1: c.x2, y1: c.y2, x2: c.x1, y2: c.y1, x3: c.x0, y3: c.y0 } }
+
+/// Takes from what is left. False when that is not enough.
+priv fn spend(mut work: u64, cost: u64) -> bool {
+    work = if cost < work { work - cost } else { 0 }
+    work > 0
+}
+
+/// Whether the same piece is there already, in either direction.
+priv fn repeats(pieces: Vec<Piece>, c: Cubic, from: u64, to: u64, near: f64) -> bool {
+    let (x, y) = c.at(0.5)
+    for p in pieces {
+        if !((p.from == from && p.to == to) || (p.from == to && p.to == from)) { continue }
+        let (u, v) = p.c.at(0.5)
+        if std.f64.abs(u - x) <= near && std.f64.abs(v - y) <= near { return true }
+    }
+    false
+}
+
+/// Cuts edges `i` and `j` wherever they meet.
+priv fn cross(mut edges: Vec<Edge>, i: u64, j: u64, mut nodes: Nodes) {
+    let budget: u64 = 3000
+    let a = Span { c: edges[i].c, from: 0.0, to: 1.0, straight: edges[i].straight }
+    let b = Span { c: edges[j].c, from: 0.0, to: 1.0, straight: edges[j].straight }
+    search(mut edges, i, j, a, b, 0, mut budget, mut nodes)
+    // Sides that lie on each other have no crossing, but one ends somewhere along the other.
+    for (at, other) in [(i, j), (j, i)] {
+        for n in [edges[at].cuts[0].1, edges[at].cuts[1].1] {
+            if edges[other].cuts.any({ c => c.1 == n }) { continue }
+            if edges[other].c.nearest(nodes.x[n], nodes.y[n], edges[other].straight, nodes.near * 4.0) is .Some(t) { edges[other].cuts.push((t, n)) }
+        }
+    }
+}
+
+/// The part of an edge between two parameters.
+@derive(Copy)
+priv struct Span { c: Cubic, from: f64, to: f64, straight: bool }
+
+priv fn Span.halves(s: Span) -> (Span, Span) {
+    let mid = (s.from + s.to) / 2.0
+    (Span { c: s.c.part(0.0, 0.5), from: s.from, to: mid, straight: s.straight }, Span { c: s.c.part(0.5, 1.0), from: mid, to: s.to, straight: s.straight })
+}
+
+/// Halves both spans until their directions differ all along, when they can meet only once.
+priv fn search(mut edges: Vec<Edge>, i: u64, j: u64, a: Span, b: Span, depth: u64, mut budget: u64, mut nodes: Nodes) {
+    if budget == 0 { return }
+    budget -= 1
+    let near = nodes.near
+    // An edge only ever goes one way, so the box between its ends holds all of it.
+    let wide = std.num.min<f64>(std.num.max<f64>(a.c.x0, a.c.x3), std.num.max<f64>(b.c.x0, b.c.x3)) - std.num.max<f64>(std.num.min<f64>(a.c.x0, a.c.x3), std.num.min<f64>(b.c.x0, b.c.x3))
+    let high = std.num.min<f64>(std.num.max<f64>(a.c.y0, a.c.y3), std.num.max<f64>(b.c.y0, b.c.y3)) - std.num.max<f64>(std.num.min<f64>(a.c.y0, a.c.y3), std.num.min<f64>(b.c.y0, b.c.y3))
+    if wide < -near || high < -near { return }
+    // Neighbors meet where one ends and the other begins, which is no news.
+    if wide <= near && high <= near && edges[i].cuts[0..2].any({ p => edges[j].cuts[0..2].any({ q => p.1 == q.1 }) }) { return }
+    if a.c.misses(b.c, near) || b.c.misses(a.c, near) { return }
+    let ux = a.c.x3 - a.c.x0
+    let uy = a.c.y3 - a.c.y0
+    let vx = b.c.x3 - b.c.x0
+    let vy = b.c.y3 - b.c.y0
+    let det = ux * vy - uy * vx
+    let size = std.f64.sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy))
+    let bend = (if a.straight { 0.0 } else { a.c.bend() }) + (if b.straight { 0.0 } else { b.c.bend() })
+    if size > 0.0 && std.f64.abs(det) > size * (bend + 1e-9) {
+        let s = ((b.c.x0 - a.c.x0) * vy - (b.c.y0 - a.c.y0) * vx) / det
+        let t = ((b.c.x0 - a.c.x0) * uy - (b.c.y0 - a.c.y0) * ux) / det
+        let slack = if a.straight && b.straight { 1e-9 } else { 0.25 }
+        if s >= -slack && s <= 1.0 + slack && t >= -slack && t <= 1.0 + slack {
+            // Too far from the crossing the refining can run off, and then a shorter span helps.
+            if meet(mut edges, i, j, a, b, s, t, mut nodes) { return }
+        }
+    }
+    if (a.straight && b.straight) || depth >= 24 { return }
+    let (a0, a1) = a.halves()
+    let (b0, b1) = b.halves()
+    search(mut edges, i, j, a0, b0, depth + 1, mut budget, mut nodes)
+    search(mut edges, i, j, a0, b1, depth + 1, mut budget, mut nodes)
+    search(mut edges, i, j, a1, b0, depth + 1, mut budget, mut nodes)
+    search(mut edges, i, j, a1, b1, depth + 1, mut budget, mut nodes)
+}
+
+/// Whether `other` stays clear of the strip along the chord of `c` that holds all of `c`.
+priv fn Cubic.misses(c: Cubic, other: Cubic, near: f64) -> bool {
+    let dx = c.x3 - c.x0
+    let dy = c.y3 - c.y0
+    let long = std.f64.sqrt(dx * dx + dy * dy)
+    if long <= near { return false }
+    let nx = -dy / long
+    let ny = dx / long
+    // The four points of a curve hold all of it between them.
+    let p = (c.x1 - c.x0) * nx + (c.y1 - c.y0) * ny
+    let q = (c.x2 - c.x0) * nx + (c.y2 - c.y0) * ny
+    let lo = least(p, q, 0.0, 0.0) - near
+    let hi = -least(-p, -q, 0.0, 0.0) + near
+    let a = (other.x0 - c.x0) * nx + (other.y0 - c.y0) * ny
+    let b = (other.x1 - c.x0) * nx + (other.y1 - c.y0) * ny
+    let d = (other.x2 - c.x0) * nx + (other.y2 - c.y0) * ny
+    let e = (other.x3 - c.x0) * nx + (other.y3 - c.y0) * ny
+    least(a, b, d, e) > hi || -least(-a, -b, -d, -e) < lo
+}
+
+/// How far the direction of the curve strays from its chord, as a sine. At least 1 means anything.
+priv fn Cubic.bend(c: Cubic) -> f64 {
+    let dx = c.x3 - c.x0
+    let dy = c.y3 - c.y0
+    let long = std.f64.sqrt(dx * dx + dy * dy)
+    if long <= 0.0 { return 1.0 }
+    let most: f64 = 0.0
+    for (x, y) in [(c.x1 - c.x0, c.y1 - c.y0), (c.x2 - c.x1, c.y2 - c.y1), (c.x3 - c.x2, c.y3 - c.y2)] {
+        let len = std.f64.sqrt(x * x + y * y)
+        if len <= 1e-12 * long { continue }
+        if x * dx + y * dy <= 0.0 { return 1.0 }
+        most = std.num.max<f64>(most, std.f64.abs(x * dy - y * dx) / (len * long))
+    }
+    // Sines of the two curves add up to at most the sine of the sum, with a little to spare.
+    most * 1.1
+}
+
+/// Refines a crossing and records it on both edges. False when there is none after all.
+priv fn meet(mut edges: Vec<Edge>, i: u64, j: u64, span: Span, other: Span, part_s: f64, part_t: f64, mut nodes: Nodes) -> bool {
+    let s = mix(span.from, span.to, part_s)
+    let t = mix(other.from, other.to, part_t)
+    let a = edges[i].c
+    let b = edges[j].c
+    for _ in 0..12u64 {
+        let (px, py) = a.at(s)
+        let (qx, qy) = b.at(t)
+        let ex = qx - px
+        let ey = qy - py
+        let (ux, uy) = a.slope(s)
+        let (vx, vy) = b.slope(t)
+        let det = ux * vy - uy * vx
+        if std.f64.abs(det) < 1e-14 * (std.f64.abs(ux) + std.f64.abs(uy)) * (std.f64.abs(vx) + std.f64.abs(vy)) { break }
+        let ds = (ex * vy - ey * vx) / det
+        let dt = (ex * uy - ey * ux) / det
+        s += ds
+        t += dt
+        if std.f64.abs(ds) + std.f64.abs(dt) < 1e-14 { break }
+        if s < -0.5 || s > 1.5 || t < -0.5 || t > 1.5 { return false }
+    }
+    // Another crossing than the one looked for belongs to another span.
+    if s < span.from - 1e-7 || s > span.to + 1e-7 || t < other.from - 1e-7 || t > other.to + 1e-7 { return false }
+    s = std.num.clamp<f64>(s, 0.0, 1.0)
+    t = std.num.clamp<f64>(t, 0.0, 1.0)
+    let (px, py) = a.at(s)
+    let (qx, qy) = b.at(t)
+    if std.f64.abs(px - qx) > nodes.near || std.f64.abs(py - qy) > nodes.near { return false }
+    let n = nodes.of((px + qx) / 2.0, (py + qy) / 2.0)
+    add_cut(mut edges[i], s, n)
+    add_cut(mut edges[j], t, n)
+    true
+}
+
+priv fn add_cut(mut e: Edge, t: f64, n: u64) {
+    // A curve can pass one point twice, but not at almost the same parameter.
+    if !e.cuts.any({ c => c.1 == n && std.f64.abs(c.0 - t) < 1e-3 }) { e.cuts.push((t, n)) }
+}
+
+pub fn Cubic.slope(c: Cubic, t: f64) -> (f64, f64) {
+    let u = 1.0 - t
+    let a = 3.0 * u * u
+    let b = 6.0 * u * t
+    let d = 3.0 * t * t
+    (a * (c.x1 - c.x0) + b * (c.x2 - c.x1) + d * (c.x3 - c.x2), a * (c.y1 - c.y0) + b * (c.y2 - c.y1) + d * (c.y3 - c.y2))
+}
+
+/// The parameter where the curve passes within `near` of a point, away from its ends.
+priv fn Cubic.nearest(c: Cubic, x: f64, y: f64, straight: bool, near: f64) -> Option<f64> {
+    let best: f64 = 0.0
+    if straight {
+        let dx = c.x3 - c.x0
+        let dy = c.y3 - c.y0
+        best = ((x - c.x0) * dx + (y - c.y0) * dy) / (dx * dx + dy * dy)
+    } else {
+        let least = std.f64.INFINITY
+        for i in 0..CHORDS + 1 {
+            let t = i.to_f64() / CHORDS.to_f64()
+            let (px, py) = c.at(t)
+            let d = dist(px, py, x, y)
+            if d < least { least = d; best = t }
+        }
+        for _ in 0..8u64 {
+            let (px, py) = c.at(best)
+            let (ux, uy) = c.slope(best)
+            let long = ux * ux + uy * uy
+            if long <= 0.0 { break }
+            best = std.num.clamp<f64>(best + ((x - px) * ux + (y - py) * uy) / long, 0.0, 1.0)
+        }
+    }
+    if best <= 1e-9 || best >= 1.0 - 1e-9 { return .None }
+    let (px, py) = c.at(best)
+    if dist(px, py, x, y) <= near { .Some(best) } else { .None }
+}
+
+// Inside or outside.
+
+priv fn inside(edges: Vec<Edge>, x: f64, y: f64, mode: MergeMode) -> bool {
+    let a: i64 = 0
+    let b: i64 = 0
+    for e in edges {
+        if y < e.y0 || y > e.y1 || x > e.x1 { continue }
+        let w = e.winding(x, y)
+        if e.from_b { b += w } else { a += w }
+    }
+    match mode {
+        .Subtract => a != 0 && b == 0,
+        .Intersect => a != 0 && b != 0,
+        .Exclude => (a != 0) != (b != 0),
+        _ => a != 0 || b != 0,
+    }
+}
+
+/// How often the edge crosses the line from a point to the right, counting downward as 1. An edge
+/// only goes up or only goes down, so once at most.
+pub fn Edge.winding(e: Edge, x: f64, y: f64) -> i64 {
+    let c = e.c
+    if (c.y0 <= y) == (c.y3 <= y) { return 0 }
+    let down = c.y3 > c.y0
+    if x < e.x0 { return if down { 1 } else { -1 } }
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    for _ in 0..50u64 {
+        let mid = (lo + hi) / 2.0
+        if (c.at(mid).1 <= y) == down { lo = mid } else { hi = mid }
+    }
+    if c.at((lo + hi) / 2.0).0 <= x { 0 } else if down { 1 } else { -1 }
+}
+
+/// Joins pieces end to end into closed outlines. A gap up to `gap` wide is bridged: rounding can
+/// lose a piece too short to see.
+priv fn link(mut pieces: Vec<Piece>, gap: f64, mut whole: bool) -> Vec<Contour> {
+    let out: Vec<Contour> = []
+    for i in 0..pieces.len() {
+        if pieces[i].used { continue }
+        pieces[i].used = true
+        let segs: Vec<Cubic> = [pieces[i].c]
+        let start = pieces[i].from
+        let at = pieces[i].to
+        while at != start {
+            let next = pieces.len()
+            for k in 0..pieces.len() { if !pieces[k].used && pieces[k].from == at { next = k; break } }
+            if next == pieces.len() {
+                let end = segs[segs.len() - 1]
+                let least = dist(end.x3, end.y3, segs[0].x0, segs[0].y0)
+                for k in 0..pieces.len() {
+                    if pieces[k].used { continue }
+                    let d = dist(end.x3, end.y3, pieces[k].c.x0, pieces[k].c.y0)
+                    if d < least { least = d; next = k }
+                }
+                if least > gap { whole = false; break }
+                if next == pieces.len() { segs.push(line_of(end.x3, end.y3, segs[0].x0, segs[0].y0)); break }
+                let to = pieces[next].c
+                segs.push(line_of(end.x3, end.y3, to.x0, to.y0))
+            }
+            pieces[next].used = true
+            segs.push(pieces[next].c)
+            at = pieces[next].to
+        }
+        out.push(Contour { segs: move segs, closed: true })
+    }
+    out
+}

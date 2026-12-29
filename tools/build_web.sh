@@ -14,7 +14,7 @@ def sample(name):
             kind = "jpeg" if a["p"].endswith("jpg") else a["p"].rsplit(".", 1)[1]
             a.update(p=f"data:image/{kind};base64," + base64.b64encode(open("samples/" + a["u"] + a["p"], "rb").read()).decode(), u="", e=1)
     return json.dumps(d, ensure_ascii=False, separators=(",", ":"))
-names = {"Promo": "promo", "Ninja": "adrock", "Happy 2027": "happy2027", "Gatin": "gatin", "Features": "features", "Images": "images", "Text": "text", "Effects": "effects", "Space": "space", "Expressions": "expressions"}
+names = {"Promo": "promo", "Ninja": "adrock", "Happy 2027": "happy2027", "Gatin": "gatin", "Features": "features", "Images": "images", "Text": "text", "Effects": "effects", "Space": "space", "Expressions": "expressions", "Shapes": "shapes"}
 data = json.dumps({k: sample(v) for k, v in names.items()}, ensure_ascii=False).replace("<", "\\u003c")
 page = read("web/demo.html").replace("@PLAYER@", read("web/player.js").replace("export class", "class"))
 page = page.replace("@WASM@", base64.b64encode(open("build/lottie.wasm", "rb").read()).decode()).replace("@SAMPLES@", data)

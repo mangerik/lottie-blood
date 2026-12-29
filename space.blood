@@ -58,6 +58,7 @@ priv fn Plane.place(mut p: Plane, x: Xform, t: f64) {
     p.turn_z(o[2])
     p.turn_y(-o[1])
     p.turn_x(-o[0])
+    p.turn_z(x.heading(t))
     let at = x.place(t)
     p.shift(at[0], at[1], -at[2])
 }
