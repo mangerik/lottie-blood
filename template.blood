@@ -67,7 +67,7 @@ pub fn Doc.fields(d: Doc) -> Vec<Field> {
 priv fn room_for(l: Layer, align: u64, w: f64) -> f64 {
     let (scale, _) = l.tr.scale.xy(l.op)
     if scale <= 0.0 { return 0.0 }
-    let (px, _) = if l.tr.split { (l.tr.px.num(l.op), 0.0) } else { l.tr.pos.xy(l.op) }
+    let px = if l.tr.split { l.tr.px.num(l.op) } else { l.tr.pos.num(l.op) }
     let x = px - l.tr.anchor.num(l.op) * scale / 100.0
     let edge = w / 10.0
     let left = std.num.clamp<f64>(x, 0.0, w)
@@ -82,13 +82,13 @@ priv fn room_for(l: Layer, align: u64, w: f64) -> f64 {
 
 priv fn text_in(mut list: Vec<Layer>, name: str, text: str, room: f64) -> bool {
     let hit = false
-    for l in mut list {
-        if l.ty != 5 || l.name != name { continue }
-        let limits: Vec<f64> = [room_for(l, s.align, room) for s in l.text.styles]
-        for i in 0..limits.len() {
-            l.text.styles[i].text = text.clone()
-            l.text.styles[i].fit = true
-            l.text.styles[i].max_width = limits[i]
+    for i in 0..list.len() {
+        if list[i].ty != 5 || list[i].name != name { continue }
+        for k in 0..list[i].text.styles.len() {
+            let limit = room_for(list[i], list[i].text.styles[k].align, room)
+            list[i].text.styles[k].text = text.clone()
+            list[i].text.styles[k].fit = true
+            list[i].text.styles[k].max_width = limit
             hit = true
         }
     }

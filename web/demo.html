@@ -157,7 +157,8 @@ addEventListener("keydown", e => {
   if (e.key === " ") { e.preventDefault(); $("play").click(); }
   if (e.key === "ArrowRight" || e.key === "ArrowLeft") { player.pause(); player.seek(Math.floor(player.frame) + (e.key === "ArrowRight" ? 1 : -1)); }
 });
-const fit = new ResizeObserver(() => { if (player) player.resize(...size(player.info)); });
+// Resizing inside the observer would change the layout it is still reporting on.
+const fit = new ResizeObserver(() => requestAnimationFrame(() => { if (player) player.resize(...size(player.info)); }));
 fit.observe($("stage"));
 open(Object.keys(samples)[0], samples[Object.keys(samples)[0]]);
 </script></body></html>
