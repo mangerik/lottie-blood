@@ -29,8 +29,13 @@ pub struct Xform {
     pub split: bool,
     pub px: Prop,
     pub py: Prop,
+    pub pz: Prop,
     pub scale: Prop,
+    /// Around z. The other two and `orient`, all three at once, are for 3D layers.
     pub rot: Prop,
+    pub rot_x: Prop,
+    pub rot_y: Prop,
+    pub orient: Prop,
     pub opacity: Prop,
     pub skew: Prop,
     pub skew_axis: Prop,
@@ -118,7 +123,16 @@ pub struct Layer {
     pub text: Text,
     pub blend: u64,
     pub effects: Vec<Effect>,
+    pub is_3d: bool,
+    /// For cameras: the distance at which things have their own size, and whether the anchor is
+    /// a point to look at.
+    pub zoom: Prop,
+    pub aims: bool,
 }
+
+pub const CAMERA: u64 = 13
+
+pub fn Layer.is_drawn(l: Layer) -> bool { l.ty == 0 || l.ty == 1 || l.ty == 2 || l.ty == 4 || l.ty == 5 }
 
 /// A precomp when it has layers, or else an image.
 pub struct Asset {
@@ -290,7 +304,8 @@ priv fn prop_at(o: std.json.Value, key: str, mut c: Ctx, move fallback: Prop) ->
 priv fn Xform.identity() -> Xform {
     Xform {
         anchor: Prop.pair(0.0, 0.0), pos: Prop.pair(0.0, 0.0), split: false,
-        px: Prop.of(0.0), py: Prop.of(0.0), scale: Prop.pair(100.0, 100.0), rot: Prop.of(0.0),
+        px: Prop.of(0.0), py: Prop.of(0.0), pz: Prop.of(0.0), scale: Prop.pair(100.0, 100.0), rot: Prop.of(0.0),
+        rot_x: Prop.of(0.0), rot_y: Prop.of(0.0), orient: Prop.of(0.0),
         opacity: Prop.of(100.0), skew: Prop.of(0.0), skew_axis: Prop.of(0.0),
     }
 }
@@ -303,14 +318,17 @@ priv fn parse_xform(o: std.json.Value, mut c: Ctx) -> Xform {
             x.split = true
             x.px = prop_at(p, "x", mut c, Prop.of(0.0))
             x.py = prop_at(p, "y", mut c, Prop.of(0.0))
+            x.pz = prop_at(p, "z", mut c, Prop.of(0.0))
         } else {
             x.pos = prop_at(o, "p", mut c, Prop.pair(0.0, 0.0))
         }
     }
     x.scale = prop_at(o, "s", mut c, Prop.pair(100.0, 100.0))
     if o.get_view("rz") is .Some(_) {
-        warn(mut c, "3D layers (drawn flat)")
         x.rot = prop_at(o, "rz", mut c, Prop.of(0.0))
+        x.rot_x = prop_at(o, "rx", mut c, Prop.of(0.0))
+        x.rot_y = prop_at(o, "ry", mut c, Prop.of(0.0))
+        x.orient = prop_at(o, "or", mut c, Prop.of(0.0))
     } else {
         x.rot = prop_at(o, "r", mut c, Prop.of(0.0))
     }
@@ -581,7 +599,7 @@ priv fn parse_effects(o: std.json.Value, mut c: Ctx) -> Vec<Effect> {
 
 priv fn parse_layer(o: std.json.Value, fps: f64, mut c: Ctx) -> Layer {
     let ty = std.num.max<i64>(int_of(o, "ty", 3), 0).to_u64()
-    if ty > 5 { warn(mut c, "layer type $ty") }
+    if ty > 5 && ty != CAMERA { warn(mut c, "layer type $ty") }
     if flag_of(o, "ao") { warn(mut c, "auto-orient") }
     let blend = std.num.max<i64>(int_of(o, "bm", 0), 0).to_u64()
     if blend > 16 { warn(mut c, "blend mode $blend") }
@@ -630,6 +648,9 @@ priv fn parse_layer(o: std.json.Value, fps: f64, mut c: Ctx) -> Layer {
         color: hex_color(text_of(o, "sc")),
         has_remap, remap: move remap,
         blend, effects: move effects,
+        is_3d: flag_of(o, "ddd") && ty != CAMERA,
+        zoom: prop_at(o, "pe", mut c, Prop.of(0.0)),
+        aims: if o.get_view("ks") is .Some(ks) { ks.get_view("a") is .Some(_) } else { false },
         text: if ty == 5 { parse_text(o, mut c) } else { Text.none() },
     }
 }

@@ -48,9 +48,35 @@ priv fn along(k: Key, f: f64) -> Vec<f64> {
         x1: x0 + pick(k.to, 0, 0.0), y1: y0 + pick(k.to, 1, 0.0),
         x2: x3 + pick(k.ti, 0, 0.0), y2: y3 + pick(k.ti, 1, 0.0),
     }
-    let t = c.t_at_length(f * c.length(PATH_STEPS), PATH_STEPS)
-    let (x, y) = c.at(t)
-    [x, y]
+    if k.s.len() < 3 || k.e.len() < 3 {
+        let (x, y) = c.at(c.t_at_length(f * c.length(PATH_STEPS), PATH_STEPS))
+        return [x, y]
+    }
+    // With depth, the length counts all three axes.
+    let z = Cubic {
+        x0: k.s[2], y0: 0.0, x1: k.s[2] + (if k.to.len() > 2 { k.to[2] } else { 0.0 }), y1: 0.0,
+        x2: k.e[2] + (if k.ti.len() > 2 { k.ti[2] } else { 0.0 }), y2: 0.0, x3: k.e[2], y3: 0.0,
+    }
+    let far: Vec<f64> = [0.0]
+    let (px, py) = c.at(0.0)
+    let (pz, _) = z.at(0.0)
+    for i in 1..=PATH_STEPS {
+        let s = i.to_f64() / PATH_STEPS.to_f64()
+        let (x, y) = c.at(s)
+        let (w, _) = z.at(s)
+        far.push(far[i - 1] + std.f64.sqrt((x - px) * (x - px) + (y - py) * (y - py) + (w - pz) * (w - pz)))
+        px = x
+        py = y
+        pz = w
+    }
+    let want = f * far[PATH_STEPS]
+    let i: u64 = 1
+    while i < PATH_STEPS && far[i] < want { i += 1 }
+    let step = far[i] - far[i - 1]
+    let s = ((i - 1).to_f64() + (if step > 0.0 { (want - far[i - 1]) / step } else { 0.0 })) / PATH_STEPS.to_f64()
+    let (x, y) = c.at(s)
+    let (w, _) = z.at(s)
+    [x, y, w]
 }
 
 /// The value of `p` at composition time `t`, in frames.

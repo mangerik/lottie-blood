@@ -94,6 +94,23 @@ priv fn blend_px(p: u32, q: u32, f: u32) -> u32 {
     (rb & 0x00FF_00FFu32) | (ga & 0xFF00_FF00u32)
 }
 
+/// The color at `(u, v)`, mixed from the four pixels around it. The point must be inside.
+@inline
+priv fn sample(s: [u8], w: u64, h: u64, u: f64, v: f64) -> u32 {
+    let iu = u.to_u64()
+    let iv = v.to_u64()
+    let fu = ((u - iu.to_f64()) * 256.0).to_u32()
+    let fv = ((v - iv.to_f64()) * 256.0).to_u32()
+    let a = (iv * w + iu) * 4
+    let p = std.bytes.load_u32_le(s, a)
+    if fu == 0u32 && fv == 0u32 { return p }
+    let step: u64 = if iu + 1 < w { 4 } else { 0 }
+    let below = if iv + 1 < h { a + w * 4 } else { a }
+    blend_px(
+        blend_px(p, std.bytes.load_u32_le(s, a + step), fu),
+        blend_px(std.bytes.load_u32_le(s, below), std.bytes.load_u32_le(s, below + step), fu), fv)
+}
+
 /// Paints an image over `dst` wherever `cover` has alpha. `inv` maps canvas to full-size image pixels.
 priv fn texture(mut dst: Vec<u8>, cover: Sheet, inv: svg.Transform, mips: [Mip]) {
     let o = inv.apply(0.0, 0.0)
@@ -124,19 +141,7 @@ priv fn texture(mut dst: Vec<u8>, cover: Sheet, inv: svg.Transform, mips: [Mip])
             let along = (x - b.x0).to_f64()
             let u = std.num.clamp<f64>(u0 + dx * along, 0.0, right)
             let v = std.num.clamp<f64>(v0 + dy * along, 0.0, bottom)
-            let iu = u.to_u64()
-            let iv = v.to_u64()
-            let fu = ((u - iu.to_f64()) * 256.0).to_u32()
-            let fv = ((v - iv.to_f64()) * 256.0).to_u32()
-            let a = (iv * mip.w + iu) * 4
-            let p = std.bytes.load_u32_le(s, a)
-            if fu != 0u32 || fv != 0u32 {
-                let step: u64 = if iu + 1 < mip.w { 4 } else { 0 }
-                let below = if iv + 1 < mip.h { a + mip.w * 4 } else { a }
-                p = blend_px(
-                    blend_px(p, std.bytes.load_u32_le(s, a + step), fu),
-                    blend_px(std.bytes.load_u32_le(s, below), std.bytes.load_u32_le(s, below + step), fu), fv)
-            }
+            let p = sample(s, mip.w, mip.h, u, v)
             let q = if c == 255u32 { p } else { scale_px(p, c) }
             std.bytes.store_u32_le_slice(mut d, i, if (q >> 24u32) == 255u32 { q } else { over_px(std.bytes.load_u32_le(d, i), q) })
         }

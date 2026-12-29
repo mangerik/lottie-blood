@@ -17,7 +17,8 @@
 Lottie Blood reads [Lottie](https://lottie.github.io) (Bodymovin) JSON and draws every frame itself, on the CPU. The command line tool needs no browser. The same code compiles to a WebAssembly module for the web.
 
 - **Video from the command line.** MP4, GIF, WebM with transparency, or single PNG frames.
-- **Small on the web.** The module is about 140 KB gzipped and imports nothing.
+- **Video templates.** Swap text, pictures and colors, and make one video per row of a CSV file.
+- **Small on the web.** The module is about 195 KB gzipped and imports nothing.
 - **Checked against lottie-web.** Frames are compared with the reference player, pixel by pixel.
 - **Honest about gaps.** The tool lists features a file uses that it cannot draw yet.
 
@@ -26,7 +27,7 @@ Lottie Blood reads [Lottie](https://lottie.github.io) (Bodymovin) JSON and draws
 
 ## Contents
 
-[Getting started](#getting-started) · [Command line](#command-line) · [Browser](#browser) · [Feature support](#feature-support) · [Accuracy](#accuracy) · [Speed](#speed) · [Development](#development) · [License](#license)
+[Getting started](#getting-started) · [Command line](#command-line) · [Templates](#templates) · [Browser](#browser) · [Feature support](#feature-support) · [Accuracy](#accuracy) · [Speed](#speed) · [Development](#development) · [License](#license)
 
 ## Getting started
 
@@ -53,10 +54,47 @@ It has been built and tested on Linux x86-64.
 | `lottie info FILE.json` | Prints size, frame rate and length, and any unsupported features |
 | `lottie frame FILE.json N OUT.png` | Saves frame `N`, counted from 0, with transparency |
 | `lottie render FILE.json OUT` | Writes the whole animation as `.mp4`, `.webm` or `.gif` |
+| `lottie fields FILE.json` | Lists the text, pictures and colors that can be replaced |
+| `lottie batch FILE.json DATA OUT` | Writes one video per row of a `.csv` or `.json` file |
+
+| Option | What it does |
+|---|---|
+| `--set NAME=VALUE` | Replaces the text, picture or color of the layer called `NAME` |
+| `--font NAME=FILE.ttf` | Uses a font file for the font called `NAME` in the animation |
 
 WebM keeps transparency. MP4 and GIF are drawn on white.
 
 Images can be inside the JSON or beside it. Files are only read from the animation's own folder and the folders in it.
+
+Text is drawn from the letter shapes in the JSON when the file has them. Otherwise it needs a TrueType font, from `--font` or, failing that, the closest one installed on the system.
+
+## Templates
+
+Any layer with a name can be filled in. `fields` shows what a file offers:
+
+```console
+$ lottie fields samples/promo.json
+text	Price	Rp 0
+color	Accent	#cc401f
+text	Tagline	Tagline
+text	Product	Product name
+image	Photo	
+color	Paper	#fffaf2
+```
+
+Set values one at a time:
+
+```sh
+lottie render samples/promo.json lamp.mp4 --set "Product=Desk lamp" --set "Accent=#0d5c63"
+```
+
+Or give a table whose columns are named after the layers. `{Product}` in the output name takes the value from that column, and `{#}` is the row number:
+
+```sh
+lottie batch samples/promo.json samples/promo/products.csv "{#}-{Product}.mp4"
+```
+
+Text that is too long shrinks to fit.
 
 ## Browser
 
@@ -87,8 +125,10 @@ player.play();
 | `resize(width, height)` | Redraw at a new pixel size, so shapes stay sharp |
 | `loadImages(base)` | Load images inside the file and, given a `base` URL, ones beside it. Resolves to the ids that failed |
 | `setImage(id, blob)` | Supply one image yourself |
+| `set(name, value)` | Replace the text or color of a layer |
+| `setFont(name, bytes)` | Supply a TrueType font |
 | `speed`, `loop` | Playback rate, and whether to repeat |
-| `info` | Size, frame rate, frame count, warnings and images still to load |
+| `info` | Size, frame rate, frame count, warnings, replaceable fields, and the images and fonts still to load |
 | `close()` | Free the animation's memory |
 
 The player is an `EventTarget` that sends `frame` and `state` events.
@@ -97,18 +137,21 @@ The player is an `EventTarget` that sends `frame` and `state` events.
 
 | Area | Supported | Not yet |
 |---|---|---|
-| **Layers** | Shape, solid, null, precomp, image (PNG, JPEG, WebP) | Text, audio, camera |
+| **Layers** | Shape, solid, null, precomp, text, camera, image (PNG, JPEG, WebP) | Audio |
+| **Text** | Embedded letters, TrueType fonts, text boxes, tracking, animators with range selectors | OpenType CFF fonts, text on a path, 3D letters |
 | **Shapes** | Path, rectangle, ellipse, star, polygon, group, repeater, rounded corners | Merge paths, other path modifiers |
 | **Paint** | Fill, stroke, dashes, linear and radial gradients | Gradient highlight |
 | **Animation** | Easing, hold, motion paths, trim paths, parenting, time remapping | Expressions, auto-orient |
-| **Compositing** | Opacity, alpha and luma mattes, masks (add, subtract, intersect) | Blend modes, layer effects, mask expansion |
-| **Transform** | Position, scale, rotation, anchor, skew | 3D |
+| **Compositing** | Opacity, alpha and luma mattes, masks (add, subtract, intersect) | Mask expansion |
+| **Blend modes** | All 16 in the format | |
+| **Effects** | Gaussian blur, drop shadow, fill, tint, tritone | Others |
+| **3D** | Layers, rotation, orientation, parenting, cameras, depth order | Layers that cut through each other, 3D inside an uncollapsed precomp mixing with layers outside it, lights |
 
 ## Accuracy
 
 <img src="docs/comparison.png" alt="The same 25 test cells drawn by Lottie Blood and by lottie-web" width="100%">
 
-Three to six frames of each sample are compared with the SVG player of lottie-web 5.12.2 in Chromium. SSIM is 1 when two images are identical.
+Three to six frames of each sample are compared with lottie-web 5.12.2 in Chromium: with its HTML player for `space`, which has a camera, and with its SVG player for the rest. SSIM is 1 when two images are identical.
 
 | Sample | Size | Lowest SSIM |
 |---|---|---|
@@ -116,12 +159,17 @@ Three to six frames of each sample are compared with the SVG player of lottie-we
 | `happy2016` | 1920×1080 | 0.9997 |
 | `adrock` | 690×913 | 0.9995 |
 | `images` | 600×600 | 0.9991 |
+| `text` | 600×600 | 0.9991 |
 | `bodymovin` | 1820×275 | 0.9983 |
+| `effects` | 600×600 | 0.9978 |
+| `space` | 640×480 | 0.9975 |
 
 The picture above shows `features.json`, with one cell per feature. 23 of its 25 cells match. The other two are places where lottie-web itself is off:
 
 - **First cell of the fourth row:** an inverted mask, which lottie-web only applies right of and below the layer's origin.
 - **Last cell:** a repeater with a negative offset, where lottie-web draws two of the three copies on top of each other.
+
+One more known difference: lottie-web turns 3D orientations at an even speed, while Lottie Blood follows the easing in the file.
 
 ## Speed
 
@@ -129,10 +177,10 @@ Measured on a laptop with an 8-thread Intel Tiger Lake processor. Browser times 
 
 | Sample | Frames | To MP4, with encoding | In the browser, per frame |
 |---|---|---|---|
-| `gatin` | 80 | 0.6 s | 4.7 ms |
-| `bodymovin` | 103 | 0.9 s | 4.0 ms |
-| `happy2016` | 99 | 2.2 s | 9.8 ms |
-| `adrock` | 392 | 2.6 s | 2.5 ms |
+| `gatin` | 80 | 0.5 s | 4.3 ms |
+| `bodymovin` | 103 | 0.8 s | 3.9 ms |
+| `happy2016` | 99 | 1.7 s | 9.3 ms |
+| `adrock` | 392 | 2.5 s | 2.7 ms |
 
 Drawing alone takes about as long as lottie-web's canvas player, so size and running without a browser are the reasons to use this today, not raw speed.
 
@@ -148,6 +196,10 @@ blood test
 | `model.blood` | The animation model and the JSON parser |
 | `eval.blood` | Keyframes, easing and transforms |
 | `geom.blood` | Contours, trimming and dashes |
+| `space.blood` | 3D layers, cameras and depth order |
+| `text.blood`, `font.blood` | Text layout and animators, and the TrueType reader |
+| `effects.blood` | Blend modes and layer effects |
+| `template.blood` | Replacing text, pictures and colors |
 | `picture.blood` | Image loading, scaling and sampling |
 | `render.blood` | Layers, masks, mattes and painting |
 | `main.blood` | The command line |
@@ -158,6 +210,7 @@ To repeat the accuracy check, draw reference frames with `tools/reference.py`, w
 
 ```sh
 export CHROME=/path/to/chromium LOTTIE_JS=/path/to/lottie_svg.min.js
+export LOTTIE_HTML_JS=/path/to/lottie_html.min.js   # for files with a camera
 tools/reference.py samples/gatin.json ref/out/gatin 0,30,60
 tools/check.sh "$PWD/ref"
 ```

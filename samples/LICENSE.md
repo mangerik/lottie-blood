@@ -22,5 +22,5 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-The letters in `text.json` are outlines from Liberation Sans, Copyright (c) 2012 Red Hat, Inc., with
+The letters in `text.json` and `promo.json` are outlines from Liberation Sans, Copyright (c) 2012 Red Hat, Inc., with
 Reserved Font Name Liberation, under the [SIL Open Font License 1.1](https://openfontlicense.org).

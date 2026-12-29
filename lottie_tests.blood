@@ -302,3 +302,52 @@ test "a fill effect recolors and a disabled one does not" {
     assert pixel(first_frame(file(RED_BOX, paint), 0.0)?, 10, 10) == 0xFFFF0000u32
     assert pixel(first_frame(file(RED_BOX, paint.replace("\"en\":1", "\"en\":0")), 0.0)?, 10, 10) == 0xFF0000FFu32
 }
+
+/// A 20 by 20 file with a camera 20 away from the plane z = 0, over red (bottom) and blue solids.
+priv fn space_file(red: str, blue: str) -> str {
+    let solid = r#"{"ty":1,"ddd":1,"ip":0,"op":10,"st":0,"sw":20,"sh":20,"sc":"@C","ks":{"a":{"k":[10,10,0]},"p":{"k":[P]},"rx":{"k":0},"ry":{"k":R},"rz":{"k":0},"or":{"k":[0,0,0]}}}"#
+    let a = place_solid(solid, "0000ff", blue)
+    let b = place_solid(solid, "ff0000", red)
+    r#"{"v":"5.7.0","w":20,"h":20,"fr":10,"ip":0,"op":10,"layers":[{"ty":13,"ddd":1,"ip":0,"op":10,"st":0,"pe":{"k":20},"ks":{"p":{"k":[10,10,-20]},"rx":{"k":0},"ry":{"k":0},"rz":{"k":0},"or":{"k":[0,0,0]}}},NEAR,FAR]}"#.replace("NEAR", a).replace("FAR", b)
+}
+
+priv fn place_solid(solid: str, color: str, at: str) -> str {
+    let parts = at.split_once("/") catch { _ => return solid.replace("@C", "#$color").replace("P", at).replace("R", "0") }
+    solid.replace("@C", "#$color").replace("P", parts.before).replace("R", parts.after)
+}
+
+test "a camera makes far things smaller" {
+    // At twice the distance, 20 wide becomes 10 wide.
+    let c = first_frame(space_file("10,10,20", "10,10,-30"), 0.0)?
+    assert pixel(c, 10, 10) == 0xFF0000FFu32
+    assert pixel(c, 6, 10) == 0xFF0000FFu32
+    assert pixel(c, 3, 10) == 0u32
+    // The blue one is behind the camera and must not show up at all.
+    assert pixel(c, 1, 1) == 0u32
+}
+
+test "the nearer 3D layer covers the farther one" {
+    assert pixel(first_frame(space_file("10,10,5", "10,10,0"), 0.0)?, 10, 10) == 0xFFFF0000u32
+    assert pixel(first_frame(space_file("10,10,0", "10,10,5"), 0.0)?, 10, 10) == 0xFF0000FFu32
+}
+
+test "a turned 3D layer narrows more on its far side" {
+    let c = first_frame(space_file("10,10,0/60", "10,10,-30"), 0.0)?
+    let left: u64 = 0
+    let right: u64 = 0
+    for y in 0..20u64 {
+        if pixel(c, 7, y) != 0u32 { left += 1 }
+        if pixel(c, 12, y) != 0u32 { right += 1 }
+    }
+    assert left != right
+    assert pixel(c, 0, 10) == 0u32 || pixel(c, 19, 10) == 0u32
+}
+
+test "a lens and its inverse cancel out" {
+    let l = Lens { x: [1.0, 0.2, 3.0], y: [0.1, 0.9, -2.0], w: [0.01, 0.002, 1.0] }
+    let back = l.invert() ?? l
+    let (x, y, w) = l.at(5.0, 7.0)
+    let (u, v, k) = back.at(x / w, y / w)
+    assert near(u / k, 5.0)
+    assert near(v / k, 7.0)
+}

@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""reference.py SAMPLE.json OUT_DIR FRAME,FRAME,...: draws frames with lottie-web's SVG player.
+"""reference.py SAMPLE.json OUT_DIR FRAME,FRAME,...: draws frames with lottie-web.
+
+Files with a camera need its HTML player, which has to be photographed one frame at a time.
+Everything else uses the SVG player.
 
 Set CHROME to a Chrome or Chromium binary (headless shell works) and LOTTIE_JS to
-lottie_svg.min.js from lottie-web 5.12.2. CHROME_FLAGS adds browser flags.
+lottie_svg.min.js from lottie-web 5.12.2, or LOTTIE_HTML_JS to lottie_html.min.js for cameras.
+CHROME_FLAGS adds browser flags.
 """
 import base64, json, os, re, subprocess, sys
 
@@ -10,6 +14,27 @@ source, out, frames = sys.argv[1:4]
 frames = [int(f) for f in frames.split(",")]
 data = json.load(open(source))
 os.makedirs(out, exist_ok=True)
+chrome = [os.environ["CHROME"], "--headless", "--disable-gpu", *os.environ.get("CHROME_FLAGS", "").split()]
+
+if any(layer["ty"] == 13 for part in [data, *data.get("assets", [])] for layer in part.get("layers", [])):
+    def shoot(frame):
+        path = os.path.abspath(os.path.join(out, f"reference-{frame}.html"))
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("""<!doctype html><body style="margin:0;overflow:hidden"><div id="box" style="width:%dpx;height:%dpx"></div>
+<script>%s</script><script>lottie.loadAnimation({container: document.getElementById('box'), renderer: 'html', loop: false,
+autoplay: false, animationData: %s}).goToAndStop(%d, true)</script>""" % (data["w"], data["h"],
+                open(os.environ["LOTTIE_HTML_JS"], encoding="utf-8").read(), json.dumps(data).replace("<", "\\u003c"), frame))
+        png = os.path.abspath(os.path.join(out, f"{frame}.png"))
+        try:
+            subprocess.run([*chrome, "--default-background-color=00000000", "--hide-scrollbars", f"--window-size={data['w']},{data['h']}",
+                            f"--screenshot={png}", "--virtual-time-budget=1000", "file://" + path], capture_output=True, timeout=30, check=True)
+        finally:
+            os.remove(path)
+    for frame in frames:
+        shoot(frame)
+    print(f"{os.path.basename(source)}: {len(frames)} frames")
+    sys.exit()
+
 page = """<!doctype html><body style="margin:0"><div id="box" style="width:%dpx;height:%dpx"></div>
 <script>%s</script><script>
 onload = async () => {
@@ -36,8 +61,7 @@ onload = async () => {
 path = os.path.abspath(os.path.join(out, "reference.html"))
 open(path, "w", encoding="utf-8").write(page)
 try:
-    run = subprocess.run([os.environ["CHROME"], "--headless", "--disable-gpu", *os.environ.get("CHROME_FLAGS", "").split(),
-                          "--virtual-time-budget=20000", "--dump-dom", "file://" + path],
+    run = subprocess.run([*chrome, "--virtual-time-budget=20000", "--dump-dom", "file://" + path],
                          capture_output=True, text=True, timeout=60)
 finally:
     os.remove(path)

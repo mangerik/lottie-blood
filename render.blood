@@ -32,6 +32,10 @@ pub struct Renderer {
     priv path: svg.PathBuf,
     priv outline: svg.PathBuf,
     priv straight: Vec<u8>,
+    /// What is left to do to every point after its own transform, inside a layer seen in
+    /// perspective, and the flat map closest to it.
+    priv lens: Option<Lens>,
+    priv near: svg.Transform,
 }
 
 pub fn Renderer.width(r: Renderer) -> u64 { r.w }
@@ -46,6 +50,7 @@ pub fn Renderer.new(w: u64, h: u64) -> Renderer {
         w, h, spare: [],
         raster: svg.raster_scratch_new(w, h), stroke: svg.stroke_scratch_new(),
         path: svg.path_buf_new(256), outline: svg.path_buf_new(256), straight: [],
+        lens: .None, near: svg.tf_identity(),
     }
 }
 
@@ -80,18 +85,39 @@ priv fn Renderer.reach(r: Renderer, path: svg.PathBuf, m: svg.Transform) -> Box 
 
 /// Fills the current path onto `out`.
 pub fn Renderer.fill(mut r: Renderer, m: svg.Transform, rule: svg.FillRule, color: u32, mut out: Sheet) {
-    let box = r.reach(r.path, m)
+    let place = m
+    if r.lens is .Some(l) {
+        project(r.path, m, l, r.w.to_f64(), r.h.to_f64(), mut r.outline)
+        std.mem.swap(mut r.path, mut r.outline)
+        place = svg.tf_identity()
+    }
+    let box = r.reach(r.path, place)
     if box.x1 <= box.x0 { return }
     out.used = out.used.join(box)
-    svg.raster_fill_solid(mut out.c, r.path, m, rule, color, mut r.raster)
+    svg.raster_fill_solid(mut out.c, r.path, place, rule, color, mut r.raster)
 }
+
+/// How much bigger things get on the canvas under `m`.
+pub fn Renderer.zoom(r: Renderer, m: svg.Transform) -> f64 { svg.tf_mul(r.near, m).max_scale() }
 
 /// Draws `frame`, counted from the start of the file's own range, over a transparent canvas.
 pub fn Renderer.draw(mut r: Renderer, doc: Doc, frame: f64) -> svg.Canvas fails { svg.Error } {
     let out = r.grab()?
-    r.layers(doc, doc.layers, frame + doc.ip, r.fit(doc), 0, mut out)?
+    r.frame(doc, frame, mut out)?
     let Sheet { c, .. } = move out
     c
+}
+
+priv fn Renderer.frame(mut r: Renderer, doc: Doc, frame: f64, mut out: Sheet) fails { svg.Error } {
+    r.look(.None, 0.0, 0.0)
+    let at = Comp { m: r.fit(doc), lens: .None, near: svg.tf_identity(), w: doc.w.to_f64(), h: doc.h.to_f64(), depth: 0 }
+    r.layers(doc, doc.layers, frame + doc.ip, at, mut out)?
+}
+
+/// Draws through `lens` from here on. `(x, y)` is a point that sizes are taken at.
+priv fn Renderer.look(mut r: Renderer, lens: Option<Lens>, x: f64, y: f64) {
+    r.lens = lens
+    r.near = if lens is .Some(l) { l.near(x, y) } else { svg.tf_identity() }
 }
 
 /// The scale from the file's own size to this renderer's.
@@ -103,21 +129,20 @@ priv fn Renderer.fit(r: Renderer, doc: Doc) -> svg.Transform {
 pub fn Renderer.draw_into(mut r: Renderer, doc: Doc, frame: f64, mut out: [u8]) -> bool fails { svg.Error } {
     if out.len() != r.w * r.h * 4 { return false }
     let sheet = r.grab()?
-    r.layers(doc, doc.layers, frame + doc.ip, r.fit(doc), 0, mut sheet)?
+    r.frame(doc, frame, mut sheet)?
     svg.canvas_to_rgba8(sheet.c, mut r.straight)
     let _ = std.slice.copy_bytes(mut out, r.straight)
     r.spare.push(move sheet)
     true
 }
 
-priv fn Renderer.layers(mut r: Renderer, doc: Doc, list: [Layer], t: f64, m: svg.Transform, depth: u64, mut out: Sheet) fails { svg.Error } {
-    if depth > MAX_DEPTH { return }
-    let i = list.len()
-    while i > 0 {
-        i -= 1
-        if list[i].is_matte { continue }
-        r.layer(doc, list, i, t, m, depth, mut out)?
-    }
+/// The composition around a layer: its place on the canvas, its size, and how deep it is nested.
+@derive(Copy)
+priv struct Comp { m: svg.Transform, lens: Option<Lens>, near: svg.Transform, w: f64, h: f64, depth: u64 }
+
+priv fn Renderer.layers(mut r: Renderer, doc: Doc, list: [Layer], t: f64, at: Comp, mut out: Sheet) fails { svg.Error } {
+    if at.depth > MAX_DEPTH { return }
+    for i in order_of(doc, list, t) { r.layer(doc, list, i, t, at, mut out)? }
 }
 
 /// The transform of layer `i`, with its parents applied.
@@ -141,23 +166,44 @@ priv fn world(list: [Layer], i: u64, t: f64) -> svg.Transform {
     m
 }
 
-priv fn Renderer.layer(mut r: Renderer, doc: Doc, list: [Layer], i: u64, t: f64, outer: svg.Transform, depth: u64, mut out: Sheet) fails { svg.Error } {
+priv fn Renderer.layer(mut r: Renderer, doc: Doc, list: [Layer], i: u64, t: f64, at: Comp, mut out: Sheet) fails { svg.Error } {
     let l = list[i]
     if l.hidden || t < l.ip || t >= l.op { return }
-    let drawable = l.ty == 0 || l.ty == 1 || l.ty == 2 || l.ty == 4 || l.ty == 5
-    if !drawable { return }
+    if !l.is_drawn() { return }
     let opacity = std.num.clamp<f64>(l.tr.opacity.num(t) / 100.0, 0.0, 1.0)
     if opacity <= 0.0 { return }
-    let m = svg.tf_mul(outer, world(list, i, t))
-    let clip = l.ty == 0 && !covers(m, l.w, l.h, r.w, r.h)
+    let m = at.m
+    if in_space(list, i) {
+        let lens = Lens.of(at.m).mul(lens_of(list, i, t, at.w, at.h))
+        if at.lens is .Some(b) { lens = b.mul(lens) }
+        if lens.as_flat() is .Some(flat) {
+            r.look(.None, 0.0, 0.0)
+            m = flat
+        } else {
+            let (x, y) = l.middle(doc, t)
+            r.look(.Some(lens), x, y)
+            m = svg.tf_identity()
+        }
+    } else {
+        m = svg.tf_mul(at.m, world(list, i, t))
+    }
+    r.composite(doc, list, i, t, m, opacity, at, mut out)?
+    r.lens = at.lens
+    r.near = at.near
+}
+
+/// Draws layer `i` placed by `m`, with everything that needs a sheet of its own.
+priv fn Renderer.composite(mut r: Renderer, doc: Doc, list: [Layer], i: u64, t: f64, m: svg.Transform, opacity: f64, at: Comp, mut out: Sheet) fails { svg.Error } {
+    let l = list[i]
+    let clip = l.ty == 0 && (r.lens is .Some(_) || !covers(m, l.w, l.h, r.w, r.h))
     let masked = l.masks.any { k => k.mode != .Skip }
     let plain = l.blend == 0 || l.blend > 16
     if opacity >= 1.0 && !clip && !masked && l.matte == 0 && plain && l.effects.len() == 0 {
-        r.content(doc, l, t, m, depth, mut out)?
+        r.content(doc, l, t, m, at.depth, mut out)?
         return
     }
     let own = r.grab()?
-    r.content(doc, l, t, m, depth, mut own)?
+    r.content(doc, l, t, m, at.depth, mut own)?
     if clip {
         let cover = r.grab()?
         to_path([boxed(l.w, l.h, m)], mut r.path)
@@ -166,10 +212,12 @@ priv fn Renderer.layer(mut r: Renderer, doc: Doc, list: [Layer], i: u64, t: f64,
         r.spare.push(move cover)
     }
     if masked { r.mask(l, t, m, mut own)? }
-    for e in l.effects { r.effect(e, t, m, mut own)? }
+    for e in l.effects { r.effect(e, t, svg.tf_mul(r.near, m), mut own)? }
     if l.matte > 0 && i > 0 {
         let source = r.grab()?
-        r.layer(doc, list, i - 1, t, outer, depth, mut source)?
+        r.lens = at.lens
+        r.near = at.near
+        r.layer(doc, list, i - 1, t, at, mut source)?
         if l.matte >= 3 { to_luma(mut source) }
         keep(mut own, source, l.matte == 2 || l.matte == 4)
         r.spare.push(move source)
@@ -210,7 +258,10 @@ priv fn Renderer.content(mut r: Renderer, doc: Doc, l: Layer, t: f64, m: svg.Tra
     } else {
         let inner = if l.has_remap { l.remap.num(t) } else { (t - l.st) / l.stretch }
         for a in doc.assets {
-            if a.id == l.asset { r.layers(doc, a.layers, inner, m, depth + 1, mut out)?; break }
+            if a.id != l.asset { continue }
+            let at = Comp { m, lens: r.lens, near: r.near, w: l.w, h: l.h, depth: depth + 1 }
+            r.layers(doc, a.layers, inner, at, mut out)?
+            break
         }
     }
 }
@@ -224,12 +275,17 @@ priv fn Renderer.picture(mut r: Renderer, a: Asset, m: svg.Transform, mut out: S
     let h = if a.h > 0.0 { a.h } else { ih }
     let s = std.num.max<f64>(w / iw, h / ih)
     let place = svg.tf_mul(svg.tf_translate((w - iw * s) / 2.0, (h - ih * s) / 2.0), svg.tf_scale(s, s))
-    let .Some(inv) = svg.tf_mul(m, place).invert() else { return }
+    let full = svg.tf_mul(m, place)
+    let .Some(inv) = full.invert() else { return }
     let cover = r.grab()?
     to_path([boxed(w, h, m)], mut r.path)
     r.fill(svg.tf_identity(), .NonZero, WHITE, mut cover)
     out.used = out.used.join(cover.used)
-    texture(mut out.c.pixels, cover, inv, a.mips)
+    if r.lens is .Some(l) {
+        if l.mul(Lens.of(full)).invert() is .Some(back) { texture_through(mut out.c.pixels, cover, back, a.mips) }
+    } else {
+        texture(mut out.c.pixels, cover, inv, a.mips)
+    }
     r.spare.push(move cover)
 }
 
@@ -432,7 +488,7 @@ priv fn Renderer.paint(mut r: Renderer, it: Item, shapes: Vec<Contour>, t: f64, 
             join: if it.join == 2 { .Round } else if it.join == 3 { .Bevel } else { .Miter },
             miter_limit: it.miter,
         }
-        let scale = std.num.max<f64>(m.max_scale(), 0.0001)
+        let scale = std.num.max<f64>(r.zoom(m), 0.0001)
         svg.expand_stroke(r.outline, style, 0.1 / scale, mut r.stroke, mut r.path)
         rule = .NonZero
     } else {
@@ -450,7 +506,8 @@ priv fn Renderer.paint(mut r: Renderer, it: Item, shapes: Vec<Contour>, t: f64, 
     let (x1, y1) = it.g_end.xy(t)
     if m.invert() is .Some(inv) {
         out.used = out.used.join(cover.used)
-        shade(mut out.c.pixels, cover, inv, Axis { x0, y0, x1, y1, radial: it.gradient == 2 }, table)
+        let back: Option<Lens> = if r.lens is .Some(l) { l.mul(Lens.of(m)).invert() } else { .None }
+        shade(mut out.c.pixels, cover, inv, back, Axis { x0, y0, x1, y1, radial: it.gradient == 2 }, table)
     }
     r.spare.push(move cover)
 }
@@ -622,7 +679,7 @@ priv fn to_luma(mut s: Sheet) {
 }
 
 /// Paints a gradient over `dst` wherever `cover` has alpha.
-priv fn shade(mut dst: Vec<u8>, cover: Sheet, inv: svg.Transform, g: Axis, table: [u32]) {
+priv fn shade(mut dst: Vec<u8>, cover: Sheet, inv: svg.Transform, back: Option<Lens>, g: Axis, table: [u32]) {
     let b = cover.used
     let width = cover.c.width
     let dx = g.x1 - g.x0
@@ -635,6 +692,10 @@ priv fn shade(mut dst: Vec<u8>, cover: Sheet, inv: svg.Transform, g: Axis, table
             let c = std.bytes.load_u32_le(cover.c.pixels, i) >> 24u32
             if c == 0u32 { continue }
             let p = inv.apply(x.to_f64() + 0.5, y.to_f64() + 0.5)
+            if back is .Some(l) {
+                let (px, py, pw) = l.at(x.to_f64() + 0.5, y.to_f64() + 0.5)
+                p = svg.Pt { x: px / pw, y: py / pw }
+            }
             let ex = p.x - g.x0
             let ey = p.y - g.y0
             let f = if g.radial { std.f64.sqrt((ex * ex + ey * ey) / len2) } else { (ex * dx + ey * dy) / len2 }

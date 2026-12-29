@@ -432,7 +432,7 @@ priv fn Renderer.letter_paint(mut r: Renderer, shapes: [Contour], m: svg.Transfo
     if stroke.len() >= 3 {
         to_path(shapes, mut r.outline)
         let style = svg.StrokeStyle { width, cap: .Butt, join: .Round, miter_limit: 4.0 }
-        svg.expand_stroke(r.outline, style, 0.1 / std.num.max<f64>(m.max_scale(), 0.0001), mut r.stroke, mut r.path)
+        svg.expand_stroke(r.outline, style, 0.1 / std.num.max<f64>(r.zoom(m), 0.0001), mut r.stroke, mut r.path)
         r.fill(m, .NonZero, premul(stroke, 0, opacity), mut out)
     }
 }

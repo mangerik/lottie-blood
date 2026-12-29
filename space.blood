@@ -1,0 +1,529 @@
+/// 3D layers: placing a flat layer in space and seeing it through a camera.
+///
+/// Every layer is a plane, so what a camera does to it is a 3 by 3 projective matrix, a `Lens`.
+/// Outlines go through it point by point, which keeps edges sharp at any angle.
+namespace lottie
+
+/// A plane in space: columns are its x axis, y axis, normal and origin. Like CSS, x goes right,
+/// y goes down and z comes toward the viewer.
+@derive(Copy)
+priv struct Plane { x: [f64; 4], y: [f64; 4], z: [f64; 4] }
+
+priv fn Plane.flat() -> Plane { Plane { x: [1.0, 0.0, 0.0, 0.0], y: [0.0, 1.0, 0.0, 0.0], z: [0.0, 0.0, 1.0, 0.0] } }
+
+priv fn Plane.shift(mut p: Plane, x: f64, y: f64, z: f64) {
+    p.x[3] += x
+    p.y[3] += y
+    p.z[3] += z
+}
+
+priv fn Plane.scale(mut p: Plane, x: f64, y: f64, z: f64) {
+    for i in 0..4u64 { p.x[i] *= x; p.y[i] *= y; p.z[i] *= z }
+}
+
+priv fn spin(mut a: [f64; 4], mut b: [f64; 4], degrees: f64) {
+    if degrees == 0.0 { return }
+    let c = std.f64.cos(degrees * std.f64.PI / 180.0)
+    let s = std.f64.sin(degrees * std.f64.PI / 180.0)
+    for i in 0..4u64 {
+        let u = a[i]
+        let v = b[i]
+        a[i] = u * c - v * s
+        b[i] = u * s + v * c
+    }
+}
+
+priv fn Plane.turn_x(mut p: Plane, degrees: f64) { spin(mut p.y, mut p.z, degrees) }
+priv fn Plane.turn_y(mut p: Plane, degrees: f64) { spin(mut p.z, mut p.x, degrees) }
+priv fn Plane.turn_z(mut p: Plane, degrees: f64) { spin(mut p.x, mut p.y, degrees) }
+
+/// Moves the plane by a layer's transform. After Effects counts z away from the viewer.
+priv fn Plane.place(mut p: Plane, x: Xform, t: f64) {
+    let a = x.anchor.at(t)
+    let s = x.scale.at(t)
+    p.shift(-pick(a, 0, 0.0), -pick(a, 1, 0.0), depth_of(a))
+    p.scale(pick(s, 0, 100.0) / 100.0, pick(s, 1, 100.0) / 100.0, if s.len() > 2 { s[2] / 100.0 } else { 1.0 })
+    let skew = x.skew.num(t)
+    if skew != 0.0 {
+        let axis = x.skew_axis.num(t)
+        let lean = std.f64.tan(-skew * std.f64.PI / 180.0)
+        p.turn_z(axis)
+        for i in 0..4u64 { p.x[i] += p.y[i] * lean }
+        p.turn_z(-axis)
+    }
+    p.turn_z(x.rot.num(t))
+    p.turn_y(-x.rot_y.num(t))
+    p.turn_x(-x.rot_x.num(t))
+    let o = x.orient.angles(t)
+    p.turn_z(o[2])
+    p.turn_y(-o[1])
+    p.turn_x(-o[0])
+    let at = x.place(t)
+    p.shift(at[0], at[1], -at[2])
+}
+
+/// Moves the plane into the view of a camera, or undoes the transform of the camera's parent.
+priv fn Plane.unplace(mut p: Plane, x: Xform, t: f64, aims: bool, parent: bool) {
+    let at = x.place(t)
+    p.shift(-at[0], -at[1], at[2])
+    if aims {
+        let a = x.anchor.at(t)
+        let dx = at[0] - pick(a, 0, 0.0)
+        let dy = at[1] - pick(a, 1, 0.0)
+        let dz = at[2] - depth_of(a)
+        if dx != 0.0 || dy != 0.0 || dz != 0.0 {
+            p.turn_y(-std.f64.atan2(dx, -dz) * 180.0 / std.f64.PI)
+            p.turn_x(std.f64.atan2(dy, std.f64.sqrt(dx * dx + dz * dz)) * 180.0 / std.f64.PI)
+        }
+    }
+    let o = x.orient.angles(t)
+    if parent {
+        p.turn_x(o[0])
+        p.turn_y(o[1])
+        p.turn_z(-o[2])
+    }
+    p.turn_x(x.rot_x.num(t))
+    p.turn_y(x.rot_y.num(t))
+    p.turn_z(-x.rot.num(t))
+    if !parent {
+        p.turn_x(o[0])
+        p.turn_y(o[1])
+        p.turn_z(-o[2])
+        return
+    }
+    let s = x.scale.at(t)
+    p.scale(undo(pick(s, 0, 100.0)), undo(pick(s, 1, 100.0)), if s.len() > 2 { undo(s[2]) } else { 1.0 })
+    let a = x.anchor.at(t)
+    p.shift(pick(a, 0, 0.0), pick(a, 1, 0.0), depth_of(a))
+}
+
+priv fn undo(percent: f64) -> f64 { if percent == 0.0 { 0.0 } else { 100.0 / percent } }
+
+priv fn depth_of(v: [f64]) -> f64 { if v.len() > 2 { v[2] } else { 0.0 } }
+
+/// Position with depth.
+priv fn Xform.place(x: Xform, t: f64) -> [f64; 3] {
+    if x.split { return [x.px.num(t), x.py.num(t), x.pz.num(t)] }
+    let v = x.pos.at(t)
+    [pick(v, 0, 0.0), pick(v, 1, 0.0), depth_of(v)]
+}
+
+/// An orientation in degrees. It turns the short way between keyframes, not axis by axis.
+priv fn Prop.angles(p: Prop, t: f64) -> [f64; 3] {
+    let n = p.keys.len()
+    let from = 0u64
+    while from + 2 < n && p.keys[from + 1].t <= t { from += 1 }
+    if n < 2 || t <= p.keys[0].t || t >= p.keys[n - 1].t || p.keys[from].hold {
+        let v = p.at(t)
+        return [pick(v, 0, 0.0), if v.len() > 1 { v[1] } else { 0.0 }, depth_of(v)]
+    }
+    let k = p.keys[from]
+    let f = key_ease(k, 0, (t - k.t) / std.num.max<f64>(p.keys[from + 1].t - k.t, 1e-9))
+    let a = quaternion(k.s)
+    let b = quaternion(k.e)
+    let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+    let sign = if dot < 0.0 { -1.0 } else { 1.0 }
+    let angle = std.f64.acos(std.num.min<f64>(dot * sign, 1.0))
+    let wide = std.f64.sin(angle)
+    let ka = if wide > 1e-4 { std.f64.sin((1.0 - f) * angle) / wide } else { 1.0 - f }
+    let kb = sign * (if wide > 1e-4 { std.f64.sin(f * angle) / wide } else { f })
+    let x = a[0] * ka + b[0] * kb
+    let y = a[1] * ka + b[1] * kb
+    let z = a[2] * ka + b[2] * kb
+    let w = a[3] * ka + b[3] * kb
+    let deg = 180.0 / std.f64.PI
+    [std.f64.atan2(2.0 * y * w - 2.0 * x * z, 1.0 - 2.0 * y * y - 2.0 * z * z) * deg,
+        std.f64.asin(std.num.clamp<f64>(2.0 * x * y + 2.0 * z * w, -1.0, 1.0)) * deg,
+        std.f64.atan2(2.0 * x * w - 2.0 * y * z, 1.0 - 2.0 * x * x - 2.0 * z * z) * deg]
+}
+
+priv fn quaternion(v: [f64]) -> [f64; 4] {
+    let half = std.f64.PI / 360.0
+    let a = pick(v, 0, 0.0) * half
+    let b = if v.len() > 1 { v[1] * half } else { 0.0 }
+    let c = depth_of(v) * half
+    let c1 = std.f64.cos(a)
+    let c2 = std.f64.cos(b)
+    let c3 = std.f64.cos(c)
+    let s1 = std.f64.sin(a)
+    let s2 = std.f64.sin(b)
+    let s3 = std.f64.sin(c)
+    [s1 * s2 * c3 + c1 * c2 * s3, s1 * c2 * c3 + c1 * s2 * s3, c1 * s2 * c3 - s1 * c2 * s3, c1 * c2 * c3 - s1 * s2 * s3]
+}
+
+/// The layer `ind` in `list`, if there is one.
+priv fn index_of(list: [Layer], ind: i64) -> Option<u64> {
+    if ind < 0 { return .None }
+    for i in 0..list.len() { if list[i].ind == ind { return .Some(i) } }
+    .None
+}
+
+/// Whether layer `i` or one of its parents is a 3D layer.
+priv fn in_space(list: [Layer], i: u64) -> bool {
+    let at = i
+    for _ in 0..64u64 {
+        if list[at].is_3d { return true }
+        at = index_of(list, list[at].parent) ?? return false
+    }
+    false
+}
+
+/// The camera to use at `t`: the topmost one that is on.
+priv fn camera_of(list: [Layer], t: f64) -> Option<u64> {
+    for i in 0..list.len() {
+        if list[i].ty == CAMERA && !list[i].hidden && t >= list[i].ip && t < list[i].op { return .Some(i) }
+    }
+    .None
+}
+
+/// Layer `i` as the camera sees it, with the camera at the origin looking along negative z.
+priv fn seen(list: [Layer], i: u64, t: f64, camera: Option<u64>) -> Plane {
+    let p = Plane.flat()
+    let at = i
+    for _ in 0..64u64 {
+        p.place(list[at].tr, t)
+        at = index_of(list, list[at].parent) ?? break
+    }
+    let .Some(c) = camera else { return p }
+    // Outermost parent first.
+    let chain: Vec<u64> = []
+    let up = c
+    for _ in 0..64u64 {
+        up = index_of(list, list[up].parent) ?? break
+        chain.push(up)
+    }
+    let k = chain.len()
+    while k > 0 { k -= 1; p.unplace(list[chain[k]].tr, t, false, true) }
+    p.unplace(list[c].tr, t, list[c].aims, false)
+    p
+}
+
+/// A projective map between planes: `(x, y)` goes to `(X / W, Y / W)`.
+@derive(Copy)
+pub struct Lens { x: [f64; 3], y: [f64; 3], w: [f64; 3] }
+
+pub fn Lens.of(m: svg.Transform) -> Lens { Lens { x: [m.a, m.c, m.e], y: [m.b, m.d, m.f], w: [0.0, 0.0, 1.0] } }
+
+/// First `b`, then `a`.
+pub fn Lens.mul(a: Lens, b: Lens) -> Lens {
+    Lens { x: b.row(a.x), y: b.row(a.y), w: b.row(a.w) }
+}
+
+pub fn Lens.row(b: Lens, r: [f64; 3]) -> [f64; 3] {
+    [r[0] * b.x[0] + r[1] * b.y[0] + r[2] * b.w[0], r[0] * b.x[1] + r[1] * b.y[1] + r[2] * b.w[1], r[0] * b.x[2] + r[1] * b.y[2] + r[2] * b.w[2]]
+}
+
+pub fn Lens.at(l: Lens, x: f64, y: f64) -> (f64, f64, f64) {
+    (l.x[0] * x + l.x[1] * y + l.x[2], l.y[0] * x + l.y[1] * y + l.y[2], l.w[0] * x + l.w[1] * y + l.w[2])
+}
+
+pub fn Lens.det(l: Lens) -> f64 {
+    l.x[0] * (l.y[1] * l.w[2] - l.y[2] * l.w[1]) - l.x[1] * (l.y[0] * l.w[2] - l.y[2] * l.w[0]) + l.x[2] * (l.y[0] * l.w[1] - l.y[1] * l.w[0])
+}
+
+pub fn Lens.invert(l: Lens) -> Option<Lens> {
+    let d = l.det()
+    if !d.is_finite() || std.f64.abs(d) < 1e-12 { return .None }
+    let k = 1.0 / d
+    let x = l.x
+    let y = l.y
+    let w = l.w
+    .Some(Lens {
+        x: [(y[1] * w[2] - y[2] * w[1]) * k, (x[2] * w[1] - x[1] * w[2]) * k, (x[1] * y[2] - x[2] * y[1]) * k],
+        y: [(y[2] * w[0] - y[0] * w[2]) * k, (x[0] * w[2] - x[2] * w[0]) * k, (x[2] * y[0] - x[0] * y[2]) * k],
+        w: [(y[0] * w[1] - y[1] * w[0]) * k, (x[1] * w[0] - x[0] * w[1]) * k, (x[0] * y[1] - x[1] * y[0]) * k],
+    })
+}
+
+/// The same map without perspective, when it has none.
+pub fn Lens.as_flat(l: Lens) -> Option<svg.Transform> {
+    if l.w[2] <= 0.0 || std.f64.abs(l.w[0]) + std.f64.abs(l.w[1]) > l.w[2] * 1e-9 { return .None }
+    .Some(l.near(0.0, 0.0))
+}
+
+/// The flat map closest to `l` around a point.
+pub fn Lens.near(l: Lens, x: f64, y: f64) -> svg.Transform {
+    let (px, py, pw) = l.at(x, y)
+    if pw <= 1e-6 { return svg.tf_identity() }
+    let u = px / pw
+    let v = py / pw
+    let a = (l.x[0] - u * l.w[0]) / pw
+    let b = (l.y[0] - v * l.w[0]) / pw
+    let c = (l.x[1] - u * l.w[1]) / pw
+    let d = (l.y[1] - v * l.w[1]) / pw
+    svg.Transform { a, b, c, d, e: u - a * x - c * y, f: v - b * x - d * y }
+}
+
+/// How layer `i` lands on its composition, which is `w` by `h`.
+priv fn lens_of(list: [Layer], i: u64, t: f64, w: f64, h: f64) -> Lens {
+    // A camera sees 3D layers only.
+    let camera: Option<u64> = if list[i].is_3d { camera_of(list, t) } else { .None }
+    let p = seen(list, i, t, camera)
+    let .Some(c) = camera else {
+        return Lens { x: [p.x[0], p.x[1], p.x[3]], y: [p.y[0], p.y[1], p.y[3]], w: [0.0, 0.0, 1.0] }
+    }
+    let zoom = list[c].zoom.num(t)
+    if zoom <= 0.0 { return Lens { x: [0.0, 0.0, 0.0], y: [0.0, 0.0, 0.0], w: [0.0, 0.0, 0.0] } }
+    let k = -1.0 / zoom
+    let away: [f64; 3] = [p.z[0] * k, p.z[1] * k, p.z[3] * k]
+    let cx = w / 2.0
+    let cy = h / 2.0
+    Lens {
+        x: [p.x[0] + away[0] * cx, p.x[1] + away[1] * cx, p.x[3] + away[2] * cx],
+        y: [p.y[0] + away[0] * cy, p.y[1] + away[1] * cy, p.y[3] + away[2] * cy],
+        w: away,
+    }
+}
+
+/// A 3D layer while its place in the order is worked out: its corners as the camera sees them.
+priv struct Card { layer: u64, corners: Vec<[f64; 3]>, normal: [f64; 3], middle: f64 }
+
+/// Above this many neighbouring 3D layers, only their middles are compared.
+priv const MAX_COMPARED: u64 = 128
+
+/// The order to draw layers in, first the ones behind. Only neighbouring 3D layers change places.
+/// Layers that cut through each other are not split.
+priv fn order_of(doc: Doc, list: [Layer], t: f64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let run: Vec<Card> = []
+    let camera = camera_of(list, t)
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        let l = list[i]
+        if l.is_matte || !l.is_drawn() || l.hidden || t < l.ip || t >= l.op { continue }
+        if l.is_3d {
+            run.push(card_of(doc, list, i, t, camera))
+        } else {
+            settle(mut run, camera is .Some(_), mut out)
+            out.push(i)
+        }
+    }
+    settle(mut run, camera is .Some(_), mut out)
+    out
+}
+
+priv fn card_of(doc: Doc, list: [Layer], i: u64, t: f64, camera: Option<u64>) -> Card {
+    let p = seen(list, i, t, camera)
+    let (x0, y0, x1, y1) = list[i].bounds(doc, t)
+    let points: Vec<(f64, f64)> = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    let corners: Vec<[f64; 3]> = []
+    for (x, y) in points {
+        corners.push([p.x[0] * x + p.x[1] * y + p.x[3], p.y[0] * x + p.y[1] * y + p.y[3], p.z[0] * x + p.z[1] * y + p.z[3]])
+    }
+    let n: [f64; 3] = [p.y[0] * p.z[1] - p.z[0] * p.y[1], p.z[0] * p.x[1] - p.x[0] * p.z[1], p.x[0] * p.y[1] - p.y[0] * p.x[1]]
+    let long = std.f64.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+    if long > 1e-9 { for k in 0..3u64 { n[k] /= long } }
+    let middle = (corners[0][2] + corners[2][2]) / 2.0
+    Card { layer: i, corners: move corners, normal: n, middle }
+}
+
+/// On which side of `c` all of `other` lies: 1 toward the eye, -1 away from it, 0 for neither.
+priv fn side(c: Card, other: Card, has_camera: bool) -> i64 {
+    let n = c.normal
+    let o = c.corners[0]
+    // The camera sits at the origin. Without one, everything is seen from straight ahead.
+    let eye = if has_camera { -(n[0] * o[0] + n[1] * o[1] + n[2] * o[2]) } else { n[2] }
+    if std.f64.abs(eye) < 1e-6 { return 0 }
+    let front = true
+    let back = true
+    for q in other.corners {
+        let d = (n[0] * (q[0] - o[0]) + n[1] * (q[1] - o[1]) + n[2] * (q[2] - o[2])) * (if eye < 0.0 { -1.0 } else { 1.0 })
+        if d < -0.01 { front = false }
+        if d > 0.01 { back = false }
+    }
+    if front == back { 0 } else if front { 1 } else { -1 }
+}
+
+/// Whether `a` has to be drawn before `b`, which is above it in the layer list.
+priv fn goes_first(a: Card, b: Card, has_camera: bool) -> bool {
+    let b_side = side(a, b, has_camera)
+    if b_side != 0 { return b_side > 0 }
+    let a_side = side(b, a, has_camera)
+    if a_side != 0 { return a_side < 0 }
+    a.middle <= b.middle + 0.01
+}
+
+/// Moves `run`, given in list order, into `out` with the farthest layers first.
+priv fn settle(mut run: Vec<Card>, has_camera: bool, mut out: Vec<u64>) {
+    let n = run.len()
+    if n > MAX_COMPARED {
+        run.sort_by_key({ c => (c.middle * 100.0).to_i64() })
+        for c in run { out.push(c.layer) }
+        run.clear()
+        return
+    }
+    // `waits[b]` counts the layers that must come before `b`.
+    let before: Vec<bool> = [false for _ in 0..n * n]
+    let waits: Vec<u64> = [0u64 for _ in 0..n]
+    for a in 0..n {
+        for b in a + 1..n {
+            if goes_first(run[a], run[b], has_camera) { before[a * n + b] = true; waits[b] += 1 }
+            else { before[b * n + a] = true; waits[a] += 1 }
+        }
+    }
+    let done: Vec<bool> = [false for _ in 0..n]
+    for _ in 0..n {
+        // The one with the least to wait for. Only a ring of overlapping layers leaves more than none.
+        let best = n
+        for k in 0..n {
+            if done[k] { continue }
+            if best == n || waits[k] < waits[best] || (waits[k] == waits[best] && run[k].middle < run[best].middle) { best = k }
+        }
+        done[best] = true
+        out.push(run[best].layer)
+        for k in 0..n { if before[best * n + k] && !done[k] { waits[k] -= 1 } }
+    }
+    run.clear()
+}
+
+/// The part of its own plane that a layer covers, without stroke widths: left, top, right, bottom.
+pub fn Layer.bounds(l: Layer, doc: Doc, t: f64) -> (f64, f64, f64, f64) {
+    if l.ty == 0 || l.ty == 1 { return (0.0, 0.0, l.w, l.h) }
+    if l.ty == 2 {
+        for a in doc.assets { if a.id == l.asset { return (0.0, 0.0, a.w, a.h) } }
+    }
+    let (ax, ay) = l.tr.anchor.xy(t)
+    if l.ty != 4 { return (ax, ay, ax, ay) }
+    let shapes: Vec<Contour> = []
+    collect(l.items, l.items.len(), t, mut shapes)
+    let b = svg.bbox_empty()
+    for c in shapes { for s in c.segs { svg.bbox_include(mut b, s.x0, s.y0); svg.bbox_include(mut b, s.x3, s.y3) } }
+    if b.valid { (b.min_x, b.min_y, b.max_x, b.max_y) } else { (ax, ay, ax, ay) }
+}
+
+pub fn Layer.middle(l: Layer, doc: Doc, t: f64) -> (f64, f64) {
+    let (x0, y0, x1, y1) = l.bounds(doc, t)
+    ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+}
+
+/// Farthest that outlines may reach, in canvas sizes, before they are cut.
+priv const MARGIN: f64 = 4.0
+/// Closest something may come to the camera, as a share of its zoom.
+priv const NEAR: f64 = 0.001
+
+/// `src` under `m` and then `l`, as straight lines, without what is behind the camera.
+priv fn project(src: svg.PathBuf, m: svg.Transform, l: Lens, w: f64, h: f64, mut out: svg.PathBuf) {
+    out.clear()
+    let whole = l.mul(Lens.of(m))
+    let poly: Vec<f64> = []
+    let spare: Vec<f64> = []
+    let sx = 0.0
+    let sy = 0.0
+    let px = 0.0
+    let py = 0.0
+    for cmd in src.cmds {
+        match cmd {
+            .Move { x, y } => {
+                cut_and_draw(mut poly, mut spare, w, h, mut out)
+                sx = x; sy = y; px = x; py = y
+                add_point(whole, x, y, mut poly)
+            },
+            .Line { x, y } => { add_point(whole, x, y, mut poly); px = x; py = y },
+            .Quad { cx, cy, x, y } => {
+                let c = Cubic { x0: px, y0: py, x1: px + (cx - px) * 2.0 / 3.0, y1: py + (cy - py) * 2.0 / 3.0, x2: x + (cx - x) * 2.0 / 3.0, y2: y + (cy - y) * 2.0 / 3.0, x3: x, y3: y }
+                add_curve(whole, c, mut poly)
+                px = x; py = y
+            },
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                add_curve(whole, Cubic { x0: px, y0: py, x1: c1x, y1: c1y, x2: c2x, y2: c2y, x3: x, y3: y }, mut poly)
+                px = x; py = y
+            },
+            .Close => {
+                cut_and_draw(mut poly, mut spare, w, h, mut out)
+                px = sx; py = sy
+                add_point(whole, sx, sy, mut poly)
+            },
+        }
+    }
+    cut_and_draw(mut poly, mut spare, w, h, mut out)
+}
+
+priv fn add_point(l: Lens, x: f64, y: f64, mut poly: Vec<f64>) {
+    let (a, b, c) = l.at(x, y)
+    poly.push(a)
+    poly.push(b)
+    poly.push(c)
+}
+
+/// Adds a curve as enough lines to stay within a twentieth of a pixel.
+priv fn add_curve(l: Lens, c: Cubic, mut poly: Vec<f64>) {
+    let bend = std.num.max<f64>(dist(c.x0 + c.x2, c.y0 + c.y2, 2.0 * c.x1, 2.0 * c.y1), dist(c.x1 + c.x3, c.y1 + c.y3, 2.0 * c.x2, 2.0 * c.y2))
+    let scale = std.num.max<f64>(l.near(c.x0, c.y0).max_scale(), l.near(c.x3, c.y3).max_scale())
+    let steps = std.num.clamp<f64>(std.f64.ceil(std.f64.sqrt(bend * scale * 15.0)), 1.0, 100.0).to_u64()
+    for i in 1..=steps {
+        let (x, y) = c.at(i.to_f64() / steps.to_f64())
+        add_point(l, x, y, mut poly)
+    }
+}
+
+/// Cuts a closed outline of `X, Y, W` points to what is in front of the camera and near the canvas.
+priv fn cut_and_draw(mut poly: Vec<f64>, mut spare: Vec<f64>, w: f64, h: f64, mut out: svg.PathBuf) {
+    if poly.len() >= 9 {
+        let sides: Vec<[f64; 4]> = [
+            [0.0, 0.0, 1.0, -NEAR],
+            [1.0, 0.0, w * MARGIN, 0.0], [-1.0, 0.0, w * (MARGIN + 1.0), 0.0],
+            [0.0, 1.0, h * MARGIN, 0.0], [0.0, -1.0, h * (MARGIN + 1.0), 0.0],
+        ]
+        for s in sides {
+            let n = poly.len()
+            if n == 0 { break }
+            spare.clear()
+            let from = n - 3
+            let a = poly[from] * s[0] + poly[from + 1] * s[1] + poly[from + 2] * s[2] + s[3]
+            for k in 0..n / 3 {
+                let to = k * 3
+                let b = poly[to] * s[0] + poly[to + 1] * s[1] + poly[to + 2] * s[2] + s[3]
+                if (a >= 0.0) != (b >= 0.0) {
+                    let f = a / (a - b)
+                    for j in 0..3u64 { spare.push(mix(poly[from + j], poly[to + j], f)) }
+                }
+                if b >= 0.0 { for j in 0..3u64 { spare.push(poly[to + j]) } }
+                from = to
+                a = b
+            }
+            std.mem.swap(mut poly, mut spare)
+        }
+        for k in 0..poly.len() / 3 {
+            let x = poly[k * 3] / poly[k * 3 + 2]
+            let y = poly[k * 3 + 1] / poly[k * 3 + 2]
+            if k == 0 { out.move_to(x, y) } else { out.line_to(x, y) }
+        }
+        if poly.len() > 0 { out.close() }
+    }
+    poly.clear()
+}
+
+priv fn read(m: Mip, x: f64, y: f64) -> u32 {
+    sample(m.px, m.w, m.h, std.num.clamp<f64>(x - 0.5, 0.0, (m.w - 1).to_f64()), std.num.clamp<f64>(y - 0.5, 0.0, (m.h - 1).to_f64()))
+}
+
+/// Like `texture`, through a lens. `back` maps canvas points to full-size image pixels.
+priv fn texture_through(mut dst: Vec<u8>, cover: Sheet, back: Lens, mips: [Mip]) {
+    let det = std.f64.abs(back.det())
+    let b = cover.used
+    let width = cover.c.width
+    let d = dst.slice_mut(0, dst.len())
+    let last = mips.len() - 1
+    for y in b.y0..b.y1 {
+        for x in b.x0..b.x1 {
+            let i = (y * width + x) * 4
+            let c = std.bytes.load_u32_le(cover.c.pixels, i) >> 24u32
+            if c == 0u32 { continue }
+            let (px, py, pw) = back.at(x.to_f64() + 0.5, y.to_f64() + 0.5)
+            if pw == 0.0 { continue }
+            // Image pixels under this canvas pixel. Each smaller copy covers four times the area.
+            let area = std.f64.abs(det / (pw * pw * pw))
+            let level: u64 = 0
+            let shrink: f64 = 1.0
+            while level < last && area > shrink * shrink * 4.0 { level += 1; shrink = shrink * 2.0 }
+            let p = read(mips[level], px / pw / shrink, py / pw / shrink)
+            if level < last && area > shrink * shrink {
+                let part = std.num.clamp<f64>((area / (shrink * shrink) - 1.0) / 3.0, 0.0, 1.0)
+                p = blend_px(p, read(mips[level + 1], px / pw / shrink / 2.0, py / pw / shrink / 2.0), (part * 256.0).to_u32())
+            }
+            let q = if c == 255u32 { p } else { scale_px(p, c) }
+            std.bytes.store_u32_le_slice(mut d, i, if (q >> 24u32) == 255u32 { q } else { over_px(std.bytes.load_u32_le(d, i), q) })
+        }
+    }
+}
