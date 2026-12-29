@@ -1,0 +1,180 @@
+/// Templates: replacing text, pictures and colors by layer name.
+namespace lottie
+
+/// A named layer that `Doc.set_text`, `Doc.replace_image` or `Doc.set_color` can change.
+pub struct Field {
+    pub name: str,
+    pub kind: FieldKind,
+    /// The text or the color now. Empty for an image.
+    pub text: str,
+}
+
+@derive(Copy, Eq)
+pub enum FieldKind { Text, Image, Color }
+
+pub fn FieldKind.label(k: FieldKind) -> str {
+    match k { .Text => "text", .Image => "image", .Color => "color" }
+}
+
+priv fn kind_of(l: Layer) -> Option<FieldKind> {
+    if l.name == "" { return .None }
+    if l.ty == 5 { .Some(.Text) } else if l.ty == 2 { .Some(.Image) } else if l.ty == 1 || l.ty == 4 { .Some(.Color) } else { .None }
+}
+
+priv fn content_of(l: Layer, kind: FieldKind) -> str {
+    if kind == .Text && l.text.styles.len() > 0 { return l.text.styles[0].text.clone() }
+    if kind != .Color { return "" }
+    if l.ty == 1 { hex_of(l.color) } else { first_fill(l.items) ?? "" }
+}
+
+priv fn first_fill(items: [Item]) -> Option<str> {
+    for it in items {
+        if it.kind == .Fill && it.gradient == 0 { return .Some(hex_of(it.color.at(0.0))) }
+        if first_fill(it.kids) is .Some(s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn hex_of(c: [f64]) -> str {
+    let out = "#"
+    let digits = "0123456789abcdef"
+    for i in 0..3u64 {
+        let v = to_byte(if i < c.len() { c[i] } else { 0.0 }).to_u64()
+        out.push(digits[v / 16..v / 16 + 1])
+        out.push(digits[v % 16..v % 16 + 1])
+    }
+    out
+}
+
+priv fn add_fields(list: [Layer], mut out: Vec<Field>) {
+    for l in list {
+        let .Some(kind) = kind_of(l) else { continue }
+        if out.any({ f => f.name == l.name && f.kind == kind }) { continue }
+        out.push(Field { name: l.name.clone(), kind, text: content_of(l, kind) })
+    }
+}
+
+/// Everything that can be replaced, in layer order and without repeats.
+pub fn Doc.fields(d: Doc) -> Vec<Field> {
+    let out: Vec<Field> = []
+    add_fields(d.layers, mut out)
+    for a in d.assets { add_fields(a.layers, mut out) }
+    out
+}
+
+/// How wide text in `l` may get on a canvas `w` wide, before the layer's own scale. It keeps the
+/// margin the text already has, up to a tenth of the canvas.
+priv fn room_for(l: Layer, align: u64, w: f64) -> f64 {
+    let (scale, _) = l.tr.scale.xy(l.op)
+    if scale <= 0.0 { return 0.0 }
+    let (px, _) = if l.tr.split { (l.tr.px.num(l.op), 0.0) } else { l.tr.pos.xy(l.op) }
+    let x = px - l.tr.anchor.num(l.op) * scale / 100.0
+    let edge = w / 10.0
+    let left = std.num.clamp<f64>(x, 0.0, w)
+    let right = w - left
+    let room = if align == 1 { left - std.num.min<f64>(right, edge) }
+        else if align == 2 { 2.0 * std.num.min<f64>(left, right) - edge }
+        else { right - std.num.min<f64>(left, edge) }
+    // A parent moves the layer somewhere this does not follow.
+    if l.parent >= 0 || room < edge { room = w - edge }
+    room * 100.0 / scale
+}
+
+priv fn text_in(mut list: Vec<Layer>, name: str, text: str, room: f64) -> bool {
+    let hit = false
+    for l in mut list {
+        if l.ty != 5 || l.name != name { continue }
+        let limits: Vec<f64> = [room_for(l, s.align, room) for s in l.text.styles]
+        for i in 0..limits.len() {
+            l.text.styles[i].text = text.clone()
+            l.text.styles[i].fit = true
+            l.text.styles[i].max_width = limits[i]
+            hit = true
+        }
+    }
+    hit
+}
+
+/// Replaces the text of every text layer called `name`. Text that is too long shrinks to fit its
+/// box, or the canvas without one. False when there is no such layer.
+pub fn Doc.set_text(mut d: Doc, name: str, text: str) -> bool {
+    let room = d.w.to_f64()
+    let hit = text_in(mut d.layers, name, text, room)
+    for a in mut d.assets {
+        let wide = if a.w > 0.0 { a.w } else { room }
+        if text_in(mut a.layers, name, text, wide) { hit = true }
+    }
+    hit
+}
+
+priv fn color_in(mut list: Vec<Layer>, name: str, color: [f64]) -> bool {
+    let hit = false
+    for l in mut list {
+        if l.name != name || (l.ty != 1 && l.ty != 4) { continue }
+        l.color = [color[0], color[1], color[2]]
+        color_items(mut l.items, color)
+        hit = true
+    }
+    hit
+}
+
+priv fn color_items(mut items: Vec<Item>, color: [f64]) {
+    for it in mut items {
+        if it.kind == .Fill && it.gradient == 0 { it.color = Prop { keys: [], fixed: [color[0], color[1], color[2]] } }
+        color_items(mut it.kids, color)
+    }
+}
+
+/// Reads `#rrggbb`.
+pub fn parse_color(s: str) -> Option<Vec<f64>> {
+    if s.len() != 7 || s.byte(0) != '#' { return .None }
+    for i in 1..7u64 {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return .None }
+    }
+    .Some(hex_color(s))
+}
+
+/// Recolors the plain fills of every shape or solid layer called `name`.
+pub fn Doc.set_color(mut d: Doc, name: str, color: [f64]) -> bool {
+    if color.len() < 3 { return false }
+    let hit = color_in(mut d.layers, name, color)
+    for a in mut d.assets { if color_in(mut a.layers, name, color) { hit = true } }
+    hit
+}
+
+priv fn image_in(mut list: Vec<Layer>, name: str, id: str, mut shape: (f64, f64), assets: [(str, f64, f64)]) -> bool {
+    let hit = false
+    for l in mut list {
+        if l.ty != 2 || l.name != name { continue }
+        for a in assets { if a.0 == l.asset { shape = (a.1, a.2) } }
+        l.asset = id.clone()
+        hit = true
+    }
+    hit
+}
+
+/// Gives every image layer called `name` a new picture, cropped to the old one's size. Other layers
+/// that share the old picture keep it. `problem` says why it failed.
+pub fn Doc.replace_image(mut d: Doc, name: str, bytes: [u8]) -> Option<str> {
+    let sizes: Vec<(str, f64, f64)> = [(a.id.clone(), a.w, a.h) for a in d.assets]
+    let id = "replaced:$name"
+    let fresh = Asset { id: id.clone(), layers: [], w: 0.0, h: 0.0, path: "", mips: [] }
+    if !fresh.load(bytes) { return .Some("is not a PNG, JPEG or WebP image") }
+    let shape: (f64, f64) = (0.0, 0.0)
+    let hit = image_in(mut d.layers, name, id, mut shape, sizes)
+    for a in mut d.assets { if image_in(mut a.layers, name, id, mut shape, sizes) { hit = true } }
+    if !hit { return .Some("has no layer to go in") }
+    fresh.w = shape.0
+    fresh.h = shape.1
+    d.assets.push(move fresh)
+    .None
+}
+
+priv fn hide_in(mut list: Vec<Layer>, name: str) { for l in mut list { if l.ty == 2 && l.name == name { l.hidden = true } } }
+
+/// Hides the image layers called `name`.
+pub fn Doc.hide_image(mut d: Doc, name: str) {
+    hide_in(mut d.layers, name)
+    for a in mut d.assets { hide_in(mut a.layers, name) }
+}

@@ -167,6 +167,57 @@ test "image paths cannot leave the animation's folder" {
     assert !stays_inside("file:///a.png")
 }
 
+test "templates replace text, color and pictures by layer name" {
+    let doc = parse(PICTURE.replace("\"ty\":2", "\"nm\":\"Photo\",\"ty\":2"))?
+    assert doc.fields().len() == 1
+    assert doc.replace_image("Photo", [1, 2]) is .Some(_)
+    assert doc.replace_image("Nobody", tiny_png()?) is .Some(_)
+    assert doc.replace_image("Photo", tiny_png()?) is .None
+    let r = Renderer.new(20, 10)
+    let c = r.draw(doc, 0.0)?
+    assert pixel(c, 1, 5) == 0xFF0000FFu32
+
+    let shape = parse(file(RED_BOX, "").replace("\"ty\":4", "\"nm\":\"Box\",\"ty\":4"))?
+    assert shape.fields()[0].text == "#ff0000"
+    let blue = parse_color("#0000ff") ?? []
+    assert shape.set_color("Box", blue)
+    assert !shape.set_color("Nobody", blue)
+    let q = Renderer.new(20, 20)
+    let d = q.draw(shape, 0.0)?
+    assert pixel(d, 10, 10) == 0xFFFF0000u32
+    assert parse_color("blue") is .None
+    assert parse_color("#12345g") is .None
+}
+
+test "replaced text shrinks to fit" {
+    let doc = parse(text_file(r#""t":"a","j":0"#, "").replace("\"ty\":5", "\"nm\":\"Title\",\"ty\":5"))?
+    assert !doc.set_text("Nobody", "b")
+    assert doc.set_text("Title", "abababab")
+    let n = lay_out(doc, doc.fonts[0], doc.layers[0].text, doc.layers[0].text.styles[0])
+    assert near(n.width, 40.0)
+    // Text that starts 4 in keeps 4 free at the other side too.
+    let inset = parse(text_file(r#""t":"a","j":0"#, "").replace("\"ty\":5", "\"nm\":\"Title\",\"ty\":5").replace("[0,20]", "[4,20]"))?
+    assert inset.set_text("Title", "abababab")
+    assert near(lay_out(inset, inset.fonts[0], inset.layers[0].text, inset.layers[0].text.styles[0]).width, 32.0)
+}
+
+test "data cannot write outside the chosen folder" {
+    let row = Record { cells: [("name", "../../etc/x"), ("dot", ".."), ("ok", "Kopi Gayo")] }
+    assert name_for("out/{name}.mp4", row, 1) == "out/-..-..-etc-x.mp4"
+    assert name_for("out/{dot}/a.mp4", row, 1) == "out/-../a.mp4"
+    assert name_for("out/{#}-{ok}.mp4", row, 7) == "out/7-Kopi Gayo.mp4"
+}
+
+test "data files are read as rows" {
+    let rows = read_csv("name,price\n\"a, b\",5\nc,\n") catch { _ => [] }
+    assert rows.len() == 2
+    assert rows[0].cells[0].1 == "a, b"
+    assert (try read_csv("a,b\n1\n")) is .Err
+    let list = read_json("[{\"name\":\"x\",\"n\":5}]") catch { _ => [] }
+    assert list[0].cells.len() == 2
+    assert (try read_json("{}")) is .Err
+}
+
 /// Two square letters, `a` and `b`, 100 wide with a 50 wide box, plus one text layer.
 priv fn text_file(style: str, animators: str) -> str {
     let letter = r#"{"ch":"@","size":100,"style":"R","w":100,"fFamily":"F","data":{"shapes":[{"ty":"gr","it":[{"ty":"sh","ks":{"k":{"c":true,"v":[[0,0],[50,0],[50,-50],[0,-50]],"i":[[0,0],[0,0],[0,0],[0,0]],"o":[[0,0],[0,0],[0,0],[0,0]]}}}]}]}}"#

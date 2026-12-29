@@ -5,34 +5,12 @@ The letters are stored as shapes, taken from a TrueType font (default: Liberatio
 SIL Open Font License). Needs fontTools. Usage: make_text.py [FONT.ttf]
 """
 import json, os, sys
-from fontTools.ttLib import TTFont
-from fontTools.pens.recordingPen import DecomposingRecordingPen
-from fontTools.pens.basePen import decomposeQuadraticSegment
+from glyphs import chars
 
 path = sys.argv[1] if len(sys.argv) > 1 else "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"
-font = TTFont(path); glyphs, cmap, upem = font.getGlyphSet(), font.getBestCmap(), font["head"].unitsPerEm
 k = lambda v: {"a": 0, "k": v}
 def an(*ks):
     return {"a": 1, "k": [{"t": t, "s": v if isinstance(v, list) else [v], "o": {"x": [.4], "y": [0]}, "i": {"x": [.6], "y": [1]}} for t, v in ks]}
-
-def char(c):
-    pen = DecomposingRecordingPen(glyphs); g = glyphs[cmap[ord(c)]]; g.draw(pen)
-    e = lambda p: (p[0] * 100 / upem, -p[1] * 100 / upem)
-    paths, at = [], None
-    def line(p): paths[-1]["v"].append(p); paths[-1]["i"].append((0, 0)); paths[-1]["o"].append((0, 0))
-    def curve(q, p):
-        s = paths[-1]; a = s["v"][-1]
-        s["o"][-1] = ((q[0] - a[0]) * 2 / 3, (q[1] - a[1]) * 2 / 3)
-        s["v"].append(p); s["i"].append(((q[0] - p[0]) * 2 / 3, (q[1] - p[1]) * 2 / 3)); s["o"].append((0, 0))
-    for op, args in pen.value:
-        if op == "moveTo": paths.append({"v": [], "i": [], "o": [], "c": True}); line(e(args[0]))
-        elif op == "lineTo": line(e(args[0]))
-        elif op == "qCurveTo":
-            for q, p in decomposeQuadraticSegment(args): curve(e(q), e(p))
-    r = lambda ps: [[round(x, 3), round(y, 3)] for x, y in ps]
-    shapes = [{"ty": "sh", "ks": k({**s, "v": r(s["v"]), "i": r(s["i"]), "o": r(s["o"])})} for s in paths]
-    return {"ch": c, "size": 100, "style": "Bold", "w": round(g.width * 100 / upem, 3), "fFamily": "Liberation Sans",
-            "data": {"shapes": [{"ty": "gr", "it": shapes}]} if shapes else {}}
 
 red, blue, ink = [.9, .2, .2], [.1, .3, .8], [.1, .1, .15]
 def style(text, size=30, **o):
@@ -59,5 +37,5 @@ layers = [
 for i, l in enumerate(layers): l.update(ind=i + 1, nm=l["t"]["d"]["k"][0]["s"]["t"].split("\r")[0])
 used = sorted({c for l in layers for q in l["t"]["d"]["k"] for c in q["s"]["t"] if c != "\r"})
 fonts = {"list": [{"fName": "LiberationSans-Bold", "fFamily": "Liberation Sans", "fStyle": "Bold", "ascent": 72.9, "origin": 0}]}
-json.dump({"v": "5.7.0", "fr": 30, "ip": 0, "op": 60, "w": 600, "h": 600, "nm": "text", "ddd": 0, "assets": [], "fonts": fonts, "chars": [char(c) for c in used], "layers": layers},
+json.dump({"v": "5.7.0", "fr": 30, "ip": 0, "op": 60, "w": 600, "h": 600, "nm": "text", "ddd": 0, "assets": [], "fonts": fonts, "chars": chars(path, "Liberation Sans", "Bold", used), "layers": layers},
           open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../samples/text.json"), "w"), separators=(",", ":"))

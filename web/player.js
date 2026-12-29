@@ -76,6 +76,16 @@ export class LottiePlayer extends EventTarget {
     return ok;
   }
 
+  /**
+   * Replaces the text of the layers called `name`, or the color of shapes, as "#rrggbb". `info.fields`
+   * lists the names. Returns whether there was such a layer.
+   */
+  set(name, value) {
+    const ok = this.#give(name, new TextEncoder().encode(value), (at, n, data, size) => this.#m.e.lottie_set(this.#handle, at, n, data, size));
+    if (ok) this.draw();
+    return ok;
+  }
+
   #give(name, data, call) {
     const key = new TextEncoder().encode(name), size = key.length + data.length, at = this.#m.alloc(size);
     let ok;

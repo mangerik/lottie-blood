@@ -1,13 +1,17 @@
-/// The command line: `info`, `frame` and `render`.
+/// The command line.
 namespace lottie
 
-priv const USAGE: str = "usage:
+priv const USAGE: str = r"usage:
   lottie info FILE.json
   lottie frame FILE.json N OUT.png
   lottie render FILE.json OUT.mp4|OUT.webm|OUT.gif
+  lottie fields FILE.json                     list what a template lets you replace
+  lottie batch FILE.json DATA.csv|DATA.json OUT_{column}.mp4
+                                              one video per row, {#} is the row number
 options:
-  --font NAME=FILE.ttf   use this file for the font called NAME in the animation
-WebM keeps transparency. MP4 and GIF are drawn on white. render needs ffmpeg.
+  --set NAME=VALUE      replace the text, picture or #rrggbb color of the layer called NAME
+  --font NAME=FILE.ttf  use this file for the font called NAME in the animation
+WebM keeps transparency. MP4 and GIF are drawn on white. Videos need ffmpeg.
 "
 
 /// Why a command stopped.
@@ -34,9 +38,6 @@ priv fn pixels_of(doc: Doc, frame: u64, opaque: bool) -> Result<Vec<u8>, svg.Err
     }
 }
 
-/// A font given on the command line.
-pub struct FontFile { name: str, path: str }
-
 /// Asks fontconfig for the installed font closest to `f`: its file and its real name.
 priv fn installed(f: FontRef) -> Option<(str, str)> needs { std.sys.Process } {
     let c = std.sys.command("fc-match")
@@ -50,11 +51,12 @@ priv fn installed(f: FontRef) -> Option<(str, str)> needs { std.sys.Process } {
 }
 
 /// Finds a file for every font the text needs: one that was given, else the closest installed one.
-priv fn load_fonts(mut doc: Doc, given: [FontFile]) needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+priv fn load_fonts(mut doc: Doc, given: [(str, str)]) needs { std.sys.Fs, std.sys.Process } fails { Stop } {
     for g in given {
-        let bytes = std.sys.Fs.read(g.path) catch { _ => fail Stop { message: "cannot read ${g.path}" } }
-        if doc.font_index(g.name) is .None { fail Stop { message: "the animation has no font called ${g.name}" } }
-        if !doc.set_font(g.name, move bytes) { fail Stop { message: "${g.path} is not a TrueType font" } }
+        let (name, path) = g
+        let bytes = std.sys.Fs.read(path) catch { _ => fail Stop { message: "cannot read $path" } }
+        if doc.font_index(name) is .None { fail Stop { message: "the animation has no font called $name" } }
+        if !doc.set_font(name, move bytes) { fail Stop { message: "$path is not a TrueType font" } }
     }
     for name in doc.missing_fonts() {
         let found: Option<(str, str)> = if doc.font_index(name) is .Some(i) { installed(doc.fonts[i]) } else { .None }
@@ -71,13 +73,13 @@ priv fn load_fonts(mut doc: Doc, given: [FontFile]) needs { std.sys.Fs, std.sys.
     }
 }
 
-priv fn load(path: str, given: [FontFile]) -> Doc needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+priv fn load(path: str) -> Doc needs { std.sys.Fs } fails { Stop } {
     let text = std.sys.Fs.read_text(path) catch { e => fail Stop { message: "cannot read $path" } }
     let doc = parse(text) catch {
         Error.BadJson => fail Stop { message: "$path is not valid JSON" },
         Error.NotLottie => fail Stop { message: "$path is not a Lottie animation" },
     }
-    let folder = if path.contains("/") { path[0..(path.rfind("/") ?? 0) + 1] } else { "" }
+    let folder = folder_of(path)
     doc.load_embedded()
     for name in doc.missing() {
         // A downloaded animation must not be able to pull in files from elsewhere on the disk.
@@ -85,7 +87,6 @@ priv fn load(path: str, given: [FontFile]) -> Doc needs { std.sys.Fs, std.sys.Pr
         let bytes = std.sys.Fs.read("$folder$name") catch { _ => { doc.warnings.push("image $name, which cannot be read"); continue } }
         if !doc.set_image(name, bytes) { doc.warnings.push("image $name, which cannot be decoded") }
     }
-    load_fonts(mut doc, given)?
     doc
 }
 
@@ -152,45 +153,168 @@ priv fn warn_all(doc: Doc) needs { std.sys.Stdio } {
 }
 
 /// Splits `NAME=VALUE`.
-priv fn pair_of(text: str, option: str) -> FontFile fails { Stop } {
+priv fn pair_of(text: str, option: str) -> (str, str) fails { Stop } {
     let p = text.split_once("=") catch { _ => fail Stop { message: "$option needs NAME=VALUE" } }
-    FontFile { name: p.before.clone(), path: p.after.clone() }
+    (p.before.clone(), p.after.clone())
+}
+
+/// One set of values for a template: field names and what to put there.
+pub struct Record { cells: Vec<(str, str)> }
+
+priv fn folder_of(path: str) -> str { if path.contains("/") { path[0..(path.rfind("/") ?? 0) + 1].clone() } else { "" } }
+
+/// Puts `row` into `doc`. Pictures are read relative to `folder`. Columns that match no layer are
+/// skipped, unless `strict`.
+priv fn apply(mut doc: Doc, row: Record, folder: str, strict: bool) needs { std.sys.Fs } fails { Stop } {
+    let fields = doc.fields()
+    for cell in row.cells {
+        let (name, value) = cell
+        let known = false
+        for f in fields {
+            if f.name != name { continue }
+            known = true
+            if f.kind == .Text {
+                let _ = doc.set_text(name, value)
+            } else if f.kind == .Color {
+                let color = parse_color(value) ?? fail Stop { message: "$name needs a color such as #ff8800, not `$value`" }
+                let _ = doc.set_color(name, color)
+            } else if value == "" {
+                doc.hide_image(name)
+            } else {
+                let path = if value.starts_with("/") { value.clone() } else { "$folder$value" }
+                let bytes = std.sys.Fs.read(path) catch { _ => fail Stop { message: "cannot read $path" } }
+                if doc.replace_image(name, bytes) is .Some(why) { fail Stop { message: "$path $why" } }
+            }
+        }
+        if !known && strict { fail Stop { message: "no layer called `$name` can be replaced. See: lottie fields" } }
+    }
+}
+
+priv fn read_csv(text: str) -> Vec<Record> fails { Stop } {
+    let data = std.bytes.of_str(text)
+    let cursor = csv.Cursor.new(csv.bom_len(data), 1)
+    let rec = csv.OwnedRecord.new()
+    let names: Vec<str> = []
+    let out: Vec<Record> = []
+    loop {
+        let more = cursor.next_record(data, csv.Options.rfc4180(), mut rec) catch { _ => fail Stop { message: "the data is not valid CSV" } }
+        if more is .None { break }
+        let row: Vec<str> = [std.text.from_utf8_lossy(rec.field(i)) for i in 0..rec.len()]
+        if names.len() == 0 { names = move row; continue }
+        if row.len() == 1 && row[0] == "" { continue }
+        if row.len() != names.len() { fail Stop { message: "data row ${out.len() + 1} has ${row.len()} cells, but there are ${names.len()} columns" } }
+        out.push(Record { cells: [(names[i].clone(), row[i].clone()) for i in 0..names.len()] })
+    }
+    out
+}
+
+priv fn read_json(text: str) -> Vec<Record> fails { Stop } {
+    let root = std.json.Value.parse(text) catch { _ => fail Stop { message: "the data is not valid JSON" } }
+    if !root.is_array() { fail Stop { message: "JSON data must be a list of objects" } }
+    let out: Vec<Record> = []
+    for i in 0..root.len() {
+        let .Some(o) = root.at_view(i) else { continue }
+        let std.json.Value.Object { keys, .. } = o else { fail Stop { message: "JSON data must be a list of objects" } }
+        let cells: Vec<(str, str)> = []
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if o.get_view(k) is .Some(v) {
+                cells.push((k.clone(), v.as_str() ?? (if v.as_f64() is .Some(n) { "$n" } else { "" })))
+            }
+        }
+        out.push(Record { cells: move cells })
+    }
+    out
+}
+
+/// Fills `{column}` and `{#}` in an output path. Values cannot add folders to it.
+pub fn name_for(pattern: str, row: Record, number: u64) -> str {
+    let out = pattern.replace("{#}", "$number")
+    for cell in row.cells {
+        let (name, value) = cell
+        let safe = ""
+        for c in value.trim().chars() {
+            let code: u32 = c
+            safe.push(if code < 32u32 || "/\\:*?\"<>|{}".contains(std.text.from_scalar(code)) { "-" } else { std.text.from_scalar(code) })
+        }
+        if safe.starts_with(".") { safe = "-$safe" }
+        out = out.replace("{$name}", safe)
+    }
+    out
+}
+
+/// Renders the template once per row of data.
+priv fn batch(template: str, data: str, pattern: str, fonts: [(str, str)]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Stop } {
+    let text = std.sys.Fs.read_text(data) catch { _ => fail Stop { message: "cannot read $data" } }
+    let rows = if data.ends_with(".json") { read_json(text)? } else { read_csv(text)? }
+    if rows.len() == 0 { fail Stop { message: "$data has no rows" } }
+    let base = load(template)?
+    let fields = base.fields()
+    if !(rows[0].cells.any { c => fields.any({ f => f.name == c.0 }) }) { fail Stop { message: "no column matches a layer name. See: lottie fields $template" } }
+    let names: Vec<str> = []
+    for i in 0..rows.len() {
+        let name = name_for(pattern, rows[i], i + 1)
+        if names.any({ n => n == name }) { fail Stop { message: "two rows would both write $name. Put {#} or another {column} in the name" } }
+        names.push(move name)
+    }
+    let told: Vec<str> = []
+    for i in 0..rows.len() {
+        let doc = base.clone()
+        apply(mut doc, rows[i], folder_of(data), false)?
+        load_fonts(mut doc, fonts)?
+        for w in doc.warnings { if !(told.any { x => x == w }) { std.sys.Stdio.eprintln("warning: $w"); told.push(w.clone()) } }
+        render(doc, names[i])?
+        std.sys.Stdio.eprintln("${i + 1} of ${rows.len()}: ${names[i]}")
+    }
 }
 
 priv fn run(all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
     let a: Vec<str> = []
-    let fonts: Vec<FontFile> = []
+    let fonts: Vec<(str, str)> = []
+    let sets = Record { cells: [] }
     let at: u64 = 0
     while at < all.len() {
-        if all[at] == "--font" && at + 1 < all.len() {
-            fonts.push(pair_of(all[at + 1], "--font")?)
+        let option = all[at] == "--font" || all[at] == "--set"
+        if option && at + 1 == all.len() { fail Stop { message: "${all[at]} needs NAME=VALUE" } }
+        if option {
+            let pair = pair_of(all[at + 1], all[at])?
+            if all[at] == "--font" { fonts.push(move pair) } else { sets.cells.push(move pair) }
             at += 2
             continue
         }
         a.push(all[at].clone())
         at += 1
     }
-    if a.len() == 2 && a[0] == "info" {
-        let doc = load(a[1], fonts)?
+    if a.len() == 4 && a[0] == "batch" {
+        if sets.cells.len() > 0 { fail Stop { message: "--set does not go with batch. Add a column to the data" } }
+        batch(a[1], a[2], a[3], fonts)?
+        return 0
+    }
+    let known = (a.len() == 2 && (a[0] == "info" || a[0] == "fields")) || (a.len() == 4 && a[0] == "frame") || (a.len() == 3 && a[0] == "render")
+    if !known {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let doc = load(a[1])?
+    if a[0] == "fields" {
+        for f in doc.fields() { std.sys.Stdio.write_out("${f.kind.label()}\t${f.name}\t${f.text.replace("\r", " ")}\n")? }
+        return 0
+    }
+    apply(mut doc, sets, "", true)?
+    load_fonts(mut doc, fonts)?
+    if a[0] == "info" {
         std.sys.Stdio.write_out("${doc.w}x${doc.h}, ${doc.fps} fps, ${doc.frames()} frames, ${doc.layers.len()} layers\n")?
         for w in doc.warnings { std.sys.Stdio.write_out("warning: $w\n")? }
         return 0
     }
-    if a.len() == 4 && a[0] == "frame" {
+    warn_all(doc)
+    if a[0] == "frame" {
         let n = std.num.parse_u64(a[2]) catch { _ => fail Stop { message: "N must be a frame number" } }
-        let doc = load(a[1], fonts)?
-        warn_all(doc)
         save_frame(doc, n, a[3])?
-        return 0
-    }
-    if a.len() == 3 && a[0] == "render" {
-        let doc = load(a[1], fonts)?
-        warn_all(doc)
+    } else {
         render(doc, a[2])?
-        return 0
     }
-    std.sys.Stdio.eprintln(USAGE)
-    2
+    0
 }
 
 pub fn main() -> u8 {

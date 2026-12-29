@@ -37,6 +37,15 @@ priv struct Info {
     images: Vec<Picture>,
     /// Fonts still to be given to `lottie_font`.
     fonts: Vec<str>,
+    fields: Vec<Slot>,
+}
+
+/// A layer whose content `lottie_set` can replace.
+@derive(std.Json)
+priv struct Slot {
+    kind: str,
+    name: str,
+    text: str,
 }
 
 /// `path` is empty when the image is inside the file.
@@ -59,6 +68,7 @@ pub fn info(player: u64, mut out: [u8]) -> u32 {
             width: p.doc.w, height: p.doc.h, fps: p.doc.fps,
             frames: p.doc.frames(), warnings: p.doc.warnings.clone(),
             images: pictures(p.doc), fonts: p.doc.missing_fonts(),
+            fields: [Slot { kind: f.kind.label(), name: f.name.clone(), text: f.text.clone() } for f in p.doc.fields()],
         })
     } ?? ""
     let bytes = std.bytes.of_str(text)
@@ -86,6 +96,18 @@ pub fn set_image(player: u64, id: [u8], width: u32, height: u32, rgba: [u8]) -> 
 pub fn set_font(player: u64, name: [u8], file: [u8]) -> bool {
     let key = std.bytes.to_str(name) catch { _ => return false }
     std.hot.try_with_box_mut<Player, bool>(player) { mut p => p.doc.set_font(key, file.to_vec()) } ?? false
+}
+
+/// Replaces the text of the text layers called `name`, or the color of the shapes called `name`.
+@export("lottie_set")
+pub fn set(player: u64, name: [u8], value: [u8]) -> bool {
+    let key = std.bytes.to_str(name) catch { _ => return false }
+    let text = std.bytes.to_str(value) catch { _ => return false }
+    std.hot.try_with_box_mut<Player, bool>(player) { mut p =>
+        if p.doc.set_text(key, text) { true }
+        else if lottie.parse_color(text) is .Some(color) { p.doc.set_color(key, color) }
+        else { false }
+    } ?? false
 }
 
 /// Changes the size frames are drawn at.
