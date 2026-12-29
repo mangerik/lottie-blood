@@ -4,7 +4,15 @@ namespace lottie
 /// A layer effect. `values` are its controls in the order After Effects lists them.
 pub struct Effect {
     pub ty: u64,
+    /// Whether it changes the picture. The rest only hold values for expressions.
+    pub drawn: bool,
+    pub name: str,
+    pub mark: str,
     pub values: Vec<Prop>,
+    /// For each value: its name, its name in every language, and its type.
+    pub names: Vec<str>,
+    pub marks: Vec<str>,
+    pub kinds: Vec<u64>,
 }
 
 pub const TINT: u64 = 20
@@ -12,6 +20,8 @@ pub const FILL: u64 = 21
 pub const TRITONE: u64 = 23
 pub const SHADOW: u64 = 25
 pub const BLUR: u64 = 29
+/// The type of a control that points to a layer.
+pub const LAYER_CONTROL: u64 = 10
 
 pub fn known_effect(ty: u64) -> bool { ty == TINT || ty == FILL || ty == TRITONE || ty == SHADOW || ty == BLUR }
 

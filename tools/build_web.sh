@@ -2,7 +2,7 @@
 # Builds build/lottie.wasm and build/player.html, a demo page that works from disk.
 set -euo pipefail
 cd "$(dirname "$0")/.."; mkdir -p build
-blood build lottie_web --release --opt 3 --emit cdylib --target wasm32-unknown-unknown -o build/lottie.wasm
+blood build lottie_web --release --opt s --emit cdylib --target wasm32-unknown-unknown -o build/lottie.wasm
 python3 - <<'P'
 import base64, json
 read = lambda p: open(p, encoding="utf-8").read()
@@ -14,7 +14,7 @@ def sample(name):
             kind = "jpeg" if a["p"].endswith("jpg") else a["p"].rsplit(".", 1)[1]
             a.update(p=f"data:image/{kind};base64," + base64.b64encode(open("samples/" + a["u"] + a["p"], "rb").read()).decode(), u="", e=1)
     return json.dumps(d, ensure_ascii=False, separators=(",", ":"))
-names = {"Promo": "promo", "Ninja": "adrock", "Happy 2016": "happy2016", "Gatin": "gatin", "Features": "features", "Images": "images", "Text": "text", "Effects": "effects", "Space": "space"}
+names = {"Promo": "promo", "Ninja": "adrock", "Happy 2027": "happy2027", "Gatin": "gatin", "Features": "features", "Images": "images", "Text": "text", "Effects": "effects", "Space": "space", "Expressions": "expressions"}
 data = json.dumps({k: sample(v) for k, v in names.items()}, ensure_ascii=False).replace("<", "\\u003c")
 page = read("web/demo.html").replace("@PLAYER@", read("web/player.js").replace("export class", "class"))
 page = page.replace("@WASM@", base64.b64encode(open("build/lottie.wasm", "rb").read()).decode()).replace("@SAMPLES@", data)

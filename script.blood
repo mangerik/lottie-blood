@@ -1,0 +1,643 @@
+/// The part of JavaScript that After Effects expressions are written in: the parser.
+///
+/// A script is a flat list of nodes that refer to each other by number.
+namespace lottie
+
+@derive(Copy, Eq)
+pub enum Op {
+    Num, Str, Name, List, Dict, True, False, Null, Undefined,
+    Member, Index, Call, New, Func,
+    Not, Neg, Plus, BitNot, TypeOf, PreAdd, PreSub, PostAdd, PostSub,
+    Add, Sub, Mul, Div, Mod, Pow, Lt, Gt, Le, Ge, Eq, Ne, Same, NotSame, And, Or, Coalesce,
+    BitAnd, BitOr, BitXor, Shl, Shr, UShr, In, Set, Cond, Comma,
+    Expr, Var, Let, Block, If, For, ForOf, ForIn, While, Do, Return, Break, Continue, Throw, Try, Switch, Case, Default, Empty,
+}
+
+/// `a`, `b` and `c` are nodes, or 0 for none. `kids` holds lists, such as arguments.
+pub struct Node {
+    pub op: Op,
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub kids: Vec<u64>,
+    pub num: f64,
+    pub text: str,
+}
+
+pub struct Script {
+    pub nodes: Vec<Node>,
+    pub root: u64,
+}
+
+@derive(Copy, Eq)
+priv enum Tok { Num, Str, Template, Name, Mark, End }
+
+priv struct Token { kind: Tok, text: str, num: f64, line_before: bool }
+
+@derive(Show)
+pub enum Fault { Bad }
+
+/// Nesting beyond this is refused, so that running a script cannot use up the stack.
+priv const MAX_NESTING: u64 = 60
+priv const MAX_NODES: u64 = 50_000
+
+priv struct Parser { toks: Vec<Token>, at: u64, nodes: Vec<Node>, nesting: u64 }
+
+pub fn parse_script(source: str) -> Script fails { Fault } {
+    let p = Parser { toks: tokens(source)?, at: 0, nodes: [], nesting: 0 }
+    // Node 0 stands for "none".
+    p.add(.Empty, 0, 0, 0)?
+    let list: Vec<u64> = []
+    while p.kind() != .End { list.push(p.statement()?) }
+    let root = p.add(.Block, 0, 0, 0)?
+    p.nodes[root].kids = move list
+    let Parser { nodes, .. } = move p
+    Script { nodes: move nodes, root }
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || is_digit(b) || b == '_' || b == '$' || b >= 128u8 }
+
+priv const MARKS: [str; 50] = [
+    ">>>=", "===", "!==", "**=", "<<=", ">>=", ">>>", "...", "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "++", "--",
+    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "**", "{", "}", "(", ")", "[", "]", ";", ",", "<", ">",
+    "+", "-", "*", "/", "%", "&", "|", "^", "!", "~", "?",
+]
+
+priv fn tokens(s: str) -> Vec<Token> fails { Fault } {
+    let out: Vec<Token> = []
+    let n = s.len()
+    let i: u64 = 0
+    let line = false
+    while i < n {
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' { line = true; i += 1; continue }
+        if b == ' ' || b == '\t' || b == 11u8 || b == 12u8 { i += 1; continue }
+        // A no-break space, which text copied from web pages is full of.
+        if b == 0xC2u8 && i + 1 < n && s.byte(i + 1) == 0xA0u8 { i += 2; continue }
+        if b == '/' && i + 1 < n && s.byte(i + 1) == '/' {
+            while i < n && s.byte(i) != '\n' && s.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        if b == '/' && i + 1 < n && s.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(s.byte(i) == '*' && s.byte(i + 1) == '/') { if s.byte(i) == '\n' { line = true }; i += 1 }
+            i += 2
+            continue
+        }
+        if is_digit(b) || (b == '.' && i + 1 < n && is_digit(s.byte(i + 1))) {
+            let from = i
+            let value: f64 = 0.0
+            if b == '0' && i + 1 < n && (s.byte(i + 1) == 'x' || s.byte(i + 1) == 'X') {
+                i += 2
+                while i < n && is_word(s.byte(i)) { value = value * 16.0 + hex_digit(s.byte(i)); i += 1 }
+            } else {
+                while i < n && (is_digit(s.byte(i)) || s.byte(i) == '.') { i += 1 }
+                if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+                    i += 1
+                    if i < n && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+                    while i < n && is_digit(s.byte(i)) { i += 1 }
+                }
+                value = number_from(s[from..i])
+                if value != value { fail Fault.Bad }
+            }
+            out.push(Token { kind: .Num, text: "", num: value, line_before: line })
+        } else if is_word(b) {
+            let from = i
+            while i < n && is_word(s.byte(i)) { i += 1 }
+            out.push(Token { kind: .Name, text: s[from..i].clone(), num: 0.0, line_before: line })
+        } else if b == '"' || b == '\'' || b == '`' {
+            i += 1
+            let text = ""
+            let from = i
+            while true {
+                if i >= n { fail Fault.Bad }
+                let q = s.byte(i)
+                if q == b { break }
+                if q != '\\' { i += 1; continue }
+                text.push(s[from..i])
+                if i + 1 >= n { fail Fault.Bad }
+                let e = s.byte(i + 1)
+                i += 2
+                from = i
+                if e == 'n' { text.push("\n") } else if e == 'r' { text.push("\r") } else if e == 't' { text.push("\t") }
+                else if (e == 'u' && i + 4 <= n) || (e == 'x' && i + 2 <= n) {
+                    let size: u64 = if e == 'u' { 4 } else { 2 }
+                    let code: u32 = 0
+                    for k in 0..size { code = code * 16u32 + hex_digit(s.byte(i + k)).to_u32() }
+                    text.push(std.text.from_scalar(code))
+                    i += size
+                    from = i
+                } else if e != '\n' {
+                    // Any other escaped character stands for itself.
+                    from = i - 1
+                }
+            }
+            text.push(s[from..i])
+            i += 1
+            out.push(Token { kind: if b == '`' { .Template } else { .Str }, text: move text, num: 0.0, line_before: line })
+        } else {
+            let found = ""
+            for m in MARKS { if s[i..n].starts_with(m) { found = m.clone(); break } }
+            if found == "" { if b == '.' { found = "." } else if b == ':' { found = ":" } else if b == '=' { found = "=" } else { fail Fault.Bad } }
+            i += found.len()
+            out.push(Token { kind: .Mark, text: move found, num: 0.0, line_before: line })
+        }
+        line = false
+    }
+    out.push(Token { kind: .End, text: "", num: 0.0, line_before: true })
+    out
+}
+
+/// A number from its text as JavaScript reads it, or NaN.
+priv fn number_from(s: str) -> f64 {
+    let t = s.trim()
+    if t.len() == 0 { return 0.0 }
+    // `5.` and `.5` are fine in JavaScript.
+    let full = if t.starts_with(".") { "0$t" } else { t.clone() }
+    if full.ends_with(".") { full.push("0") }
+    std.num.parse_f64(full.replace(".e", ".0e")) catch { _ => std.f64.NAN }
+}
+
+priv fn Parser.kind(p: Parser) -> Tok { p.toks[p.at].kind }
+priv fn Parser.is_at(p: Parser, mark: str) -> bool { p.toks[p.at].kind == .Mark && p.toks[p.at].text == mark }
+priv fn Parser.is_word(p: Parser, word: str) -> bool { p.toks[p.at].kind == .Name && p.toks[p.at].text == word }
+priv fn Parser.ahead(p: Parser, by: u64, mark: str) -> bool {
+    p.at + by < p.toks.len() && p.toks[p.at + by].kind == .Mark && p.toks[p.at + by].text == mark
+}
+priv fn Parser.take(mut p: Parser, mark: str) -> bool { if p.is_at(mark) { p.at += 1; true } else { false } }
+priv fn Parser.take_word(mut p: Parser, word: str) -> bool { if p.is_word(word) { p.at += 1; true } else { false } }
+priv fn Parser.need(mut p: Parser, mark: str) fails { Fault } { if !p.take(mark) { fail Fault.Bad } }
+
+priv fn Parser.add(mut p: Parser, op: Op, a: u64, b: u64, c: u64) -> u64 fails { Fault } {
+    if p.nodes.len() >= MAX_NODES { fail Fault.Bad }
+    p.nodes.push(Node { op, a, b, c, kids: [], num: 0.0, text: "" })
+    p.nodes.len() - 1
+}
+
+priv fn Parser.named(mut p: Parser, op: Op, name: str) -> u64 fails { Fault } {
+    let i = p.add(op, 0, 0, 0)?
+    p.nodes[i].text = name.clone()
+    i
+}
+
+priv fn Parser.with_kids(mut p: Parser, op: Op, a: u64, move kids: Vec<u64>) -> u64 fails { Fault } {
+    let i = p.add(op, a, 0, 0)?
+    p.nodes[i].kids = move kids
+    i
+}
+
+priv fn Parser.deeper(mut p: Parser) fails { Fault } {
+    p.nesting += 1
+    if p.nesting > MAX_NESTING { fail Fault.Bad }
+}
+
+priv fn Parser.name(mut p: Parser) -> str fails { Fault } {
+    if p.kind() != .Name { fail Fault.Bad }
+    let s = p.toks[p.at].text.clone()
+    p.at += 1
+    s
+}
+
+priv fn Parser.statement(mut p: Parser) -> u64 fails { Fault } {
+    p.deeper()?
+    let s = p.statement_inner()?
+    p.nesting -= 1
+    s
+}
+
+priv fn Parser.block(mut p: Parser) -> u64 fails { Fault } {
+    p.need("{")?
+    let list: Vec<u64> = []
+    while !p.take("}") {
+        if p.kind() == .End { fail Fault.Bad }
+        list.push(p.statement()?)
+    }
+    p.with_kids(.Block, 0, move list)?
+}
+
+/// `var a = 1, b`, without the end of the statement.
+priv fn Parser.declare(mut p: Parser) -> u64 fails { Fault } {
+    let op: Op = if p.is_word("var") { .Var } else { .Let }
+    p.at += 1
+    let list: Vec<u64> = []
+    while true {
+        let name = p.name()?
+        let item = p.named(op, name)?
+        if p.take("=") { let v = p.assign()?; p.nodes[item].a = v }
+        list.push(item)
+        if !p.take(",") { break }
+    }
+    if list.len() == 1 { return list[0] }
+    // Unlike a block, a comma list opens no scope of its own.
+    p.with_kids(.Comma, 0, move list)?
+}
+
+priv fn Parser.statement_inner(mut p: Parser) -> u64 fails { Fault } {
+    if p.is_at("{") { return p.block()? }
+    if p.take(";") { return p.add(.Empty, 0, 0, 0)? }
+    if p.kind() == .Name {
+        let word = p.toks[p.at].text.clone()
+        let declares = word == "var" || word == "const" || (word == "let" && p.toks[p.at + 1].kind == .Name)
+        if declares { let d = p.declare()?; let _ = p.take(";"); return d }
+        if word == "function" && p.toks[p.at + 1].kind == .Name {
+            p.at += 1
+            let name = p.name()?
+            let f = p.function_rest()?
+            let i = p.named(.Var, name)?
+            p.nodes[i].a = f
+            // Marks it to be defined before the rest of its block runs.
+            p.nodes[i].num = 1.0
+            return i
+        }
+        if word == "if" {
+            p.at += 1
+            p.need("(")?
+            let check = p.expression()?
+            p.need(")")?
+            let yes = p.statement()?
+            let no = if p.take_word("else") { p.statement()? } else { 0 }
+            return p.add(.If, check, yes, no)?
+        }
+        if word == "for" { p.at += 1; return p.for_loop()? }
+        if word == "while" {
+            p.at += 1
+            p.need("(")?
+            let check = p.expression()?
+            p.need(")")?
+            let body = p.statement()?
+            return p.add(.While, check, body, 0)?
+        }
+        if word == "do" {
+            p.at += 1
+            let body = p.statement()?
+            if !p.take_word("while") { fail Fault.Bad }
+            p.need("(")?
+            let check = p.expression()?
+            p.need(")")?
+            let _ = p.take(";")
+            return p.add(.Do, check, body, 0)?
+        }
+        if word == "return" || word == "throw" {
+            p.at += 1
+            let bare = p.is_at(";") || p.is_at("}") || p.toks[p.at].line_before
+            let value = if bare { 0 } else { p.expression()? }
+            let _ = p.take(";")
+            return p.add(if word == "return" { .Return } else { .Throw }, value, 0, 0)?
+        }
+        if word == "break" || word == "continue" {
+            p.at += 1
+            let _ = p.take(";")
+            return p.add(if word == "break" { .Break } else { .Continue }, 0, 0, 0)?
+        }
+        if word == "try" {
+            p.at += 1
+            let body = p.block()?
+            let i = p.add(.Try, body, 0, 0)?
+            if p.take_word("catch") {
+                if p.take("(") { let e = p.name()?; p.nodes[i].text = move e; p.need(")")? }
+                let handler = p.block()?
+                p.nodes[i].b = handler
+            }
+            if p.take_word("finally") { let last = p.block()?; p.nodes[i].c = last }
+            return i
+        }
+        if word == "switch" { p.at += 1; return p.switch_rest()? }
+    }
+    let e = p.expression()?
+    let _ = p.take(";")
+    p.add(.Expr, e, 0, 0)?
+}
+
+priv fn Parser.for_loop(mut p: Parser) -> u64 fails { Fault } {
+    p.need("(")?
+    let first: u64 = 0
+    if !p.is_at(";") {
+        let declares = p.is_word("var") || p.is_word("let") || p.is_word("const")
+        if declares && p.toks[p.at + 2].kind == .Name && (p.toks[p.at + 2].text == "of" || p.toks[p.at + 2].text == "in") {
+            p.at += 1
+            let name = p.name()?
+            let op: Op = if p.is_word("of") { .ForOf } else { .ForIn }
+            p.at += 1
+            let list = p.expression()?
+            p.need(")")?
+            let body = p.statement()?
+            let i = p.add(op, list, body, 0)?
+            p.nodes[i].text = move name
+            return i
+        }
+        first = if declares { p.declare()? } else { p.expression()? }
+    }
+    p.need(";")?
+    let check = if p.is_at(";") { 0 } else { p.expression()? }
+    p.need(";")?
+    let step = if p.is_at(")") { 0 } else { p.expression()? }
+    p.need(")")?
+    let body = p.statement()?
+    let i = p.with_kids(.For, first, [step])?
+    p.nodes[i].b = check
+    p.nodes[i].c = body
+    i
+}
+
+priv fn Parser.switch_rest(mut p: Parser) -> u64 fails { Fault } {
+    p.need("(")?
+    let value = p.expression()?
+    p.need(")")?
+    p.need("{")?
+    let cases: Vec<u64> = []
+    while !p.take("}") {
+        let is_default = p.take_word("default")
+        if !is_default && !p.take_word("case") { fail Fault.Bad }
+        let check = if is_default { 0 } else { p.expression()? }
+        p.need(":")?
+        let body: Vec<u64> = []
+        while !p.is_word("case") && !p.is_word("default") && !p.is_at("}") { body.push(p.statement()?) }
+        cases.push(p.with_kids(if is_default { .Default } else { .Case }, check, move body)?)
+    }
+    p.with_kids(.Switch, value, move cases)?
+}
+
+/// Parameters and body. Parameter names become `Let` nodes, with their default values.
+priv fn Parser.function_rest(mut p: Parser) -> u64 fails { Fault } {
+    p.need("(")?
+    let params: Vec<u64> = []
+    while !p.take(")") {
+        let name = p.name()?
+        let i = p.named(.Let, name)?
+        if p.take("=") { let v = p.assign()?; p.nodes[i].a = v }
+        params.push(i)
+        if !p.is_at(")") { p.need(",")? }
+    }
+    let body = p.block()?
+    p.with_kids(.Func, body, move params)?
+}
+
+priv fn Parser.arrow_body(mut p: Parser, move params: Vec<u64>) -> u64 fails { Fault } {
+    let body = if p.is_at("{") { p.block()? } else { let v = p.assign()?; p.add(.Return, v, 0, 0)? }
+    p.with_kids(.Func, body, move params)?
+}
+
+pub fn Parser.expression(mut p: Parser) -> u64 fails { Fault } {
+    let left = p.assign()?
+    while p.take(",") {
+        let right = p.assign()?
+        left = p.with_kids(.Comma, 0, [left, right])?
+    }
+    left
+}
+
+priv fn Parser.assign(mut p: Parser) -> u64 fails { Fault } {
+    p.deeper()?
+    let e = p.assign_inner()?
+    p.nesting -= 1
+    e
+}
+
+priv fn Parser.assign_inner(mut p: Parser) -> u64 fails { Fault } {
+    if p.kind() == .Name && p.ahead(1, "=>") {
+        let name = p.name()?
+        p.at += 1
+        let one = p.named(.Let, name)?
+        return p.arrow_body([one])?
+    }
+    if p.is_at("(") && p.is_arrow() {
+        p.at += 1
+        let params: Vec<u64> = []
+        while !p.take(")") {
+            let name = p.name()?
+            let i = p.named(.Let, name)?
+            if p.take("=") { let v = p.assign()?; p.nodes[i].a = v }
+            params.push(i)
+            if !p.is_at(")") { p.need(",")? }
+        }
+        p.need("=>")?
+        return p.arrow_body(move params)?
+    }
+    let left = p.binary(0)?
+    if p.take("?") {
+        let yes = p.assign()?
+        p.need(":")?
+        let no = p.assign()?
+        return p.add(.Cond, left, yes, no)?
+    }
+    if p.kind() != .Mark { return left }
+    let mark = p.toks[p.at].text.clone()
+    let target = p.nodes[left].op == .Name || p.nodes[left].op == .Member || p.nodes[left].op == .Index
+    if mark == "=" {
+        if !target { fail Fault.Bad }
+        p.at += 1
+        let v = p.assign()?
+        return p.add(.Set, left, v, 0)?
+    }
+    if mark.len() >= 2 && mark.ends_with("=") {
+        if binary_op(mark[0..mark.len() - 1]) is .Some(found) {
+            if !target || found.1 < 6 { return left }
+            p.at += 1
+            let v = p.assign()?
+            let sum = p.add(found.0, left, v, 0)?
+            return p.add(.Set, left, sum, 0)?
+        }
+    }
+    left
+}
+
+/// Whether the parenthesis here closes right before `=>`.
+priv fn Parser.is_arrow(p: Parser) -> bool {
+    let depth: u64 = 0
+    let i = p.at
+    while i < p.toks.len() {
+        if p.toks[i].kind == .Mark {
+            if p.toks[i].text == "(" { depth += 1 }
+            if p.toks[i].text == ")" {
+                depth -= 1
+                if depth == 0 { return i + 1 < p.toks.len() && p.toks[i + 1].kind == .Mark && p.toks[i + 1].text == "=>" }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// The operator and how tightly it binds. From 6 up they can be joined with `=`.
+priv fn binary_op(mark: str) -> Option<(Op, u64)> {
+    match mark {
+        "??" => .Some((.Coalesce, 1)),
+        "||" => .Some((.Or, 1)),
+        "&&" => .Some((.And, 2)),
+        "|" => .Some((.BitOr, 6)),
+        "^" => .Some((.BitXor, 7)),
+        "&" => .Some((.BitAnd, 8)),
+        "==" => .Some((.Eq, 9)),
+        "!=" => .Some((.Ne, 9)),
+        "===" => .Some((.Same, 9)),
+        "!==" => .Some((.NotSame, 9)),
+        "<" => .Some((.Lt, 10)),
+        ">" => .Some((.Gt, 10)),
+        "<=" => .Some((.Le, 10)),
+        ">=" => .Some((.Ge, 10)),
+        "in" => .Some((.In, 10)),
+        "<<" => .Some((.Shl, 11)),
+        ">>" => .Some((.Shr, 11)),
+        ">>>" => .Some((.UShr, 11)),
+        "+" => .Some((.Add, 12)),
+        "-" => .Some((.Sub, 12)),
+        "*" => .Some((.Mul, 13)),
+        "/" => .Some((.Div, 13)),
+        "%" => .Some((.Mod, 13)),
+        "**" => .Some((.Pow, 14)),
+        _ => .None,
+    }
+}
+
+priv fn Parser.binary(mut p: Parser, least: u64) -> u64 fails { Fault } {
+    let left = p.unary()?
+    while p.kind() == .Mark || p.is_word("in") {
+        let .Some(found) = binary_op(p.toks[p.at].text) else { break }
+        let (op, level) = found
+        if level < least || level == 0 { break }
+        p.at += 1
+        let right = p.binary(if op == .Pow { level } else { level + 1 })?
+        left = p.add(op, left, right, 0)?
+    }
+    left
+}
+
+priv fn Parser.unary(mut p: Parser) -> u64 fails { Fault } {
+    p.deeper()?
+    let e = p.unary_inner()?
+    p.nesting -= 1
+    e
+}
+
+priv fn Parser.unary_inner(mut p: Parser) -> u64 fails { Fault } {
+    if p.take("!") { let v = p.unary()?; return p.add(.Not, v, 0, 0)? }
+    if p.take("-") { let v = p.unary()?; return p.add(.Neg, v, 0, 0)? }
+    if p.take("+") { let v = p.unary()?; return p.add(.Plus, v, 0, 0)? }
+    if p.take("~") { let v = p.unary()?; return p.add(.BitNot, v, 0, 0)? }
+    if p.take("++") { let v = p.unary()?; return p.add(.PreAdd, v, 0, 0)? }
+    if p.take("--") { let v = p.unary()?; return p.add(.PreSub, v, 0, 0)? }
+    if p.take_word("typeof") { let v = p.unary()?; return p.add(.TypeOf, v, 0, 0)? }
+    if p.take_word("new") { let v = p.unary()?; return p.add(.New, v, 0, 0)? }
+    let e = p.primary()?
+    while true {
+        if p.take(".") {
+            let name = p.name()?
+            let i = p.named(.Member, name)?
+            p.nodes[i].a = e
+            e = i
+        } else if p.take("[") {
+            let at = p.expression()?
+            p.need("]")?
+            e = p.add(.Index, e, at, 0)?
+        } else if p.take("(") {
+            let args: Vec<u64> = []
+            while !p.take(")") {
+                args.push(p.assign()?)
+                if !p.is_at(")") { p.need(",")? }
+            }
+            e = p.with_kids(.Call, e, move args)?
+        } else if p.is_at("++") && !p.toks[p.at].line_before {
+            p.at += 1
+            e = p.add(.PostAdd, e, 0, 0)?
+        } else if p.is_at("--") && !p.toks[p.at].line_before {
+            p.at += 1
+            e = p.add(.PostSub, e, 0, 0)?
+        } else { break }
+    }
+    e
+}
+
+priv fn Parser.primary(mut p: Parser) -> u64 fails { Fault } {
+    let kind = p.kind()
+    if kind == .Num {
+        let v = p.toks[p.at].num
+        p.at += 1
+        let i = p.add(.Num, 0, 0, 0)?
+        p.nodes[i].num = v
+        return i
+    }
+    if kind == .Str || kind == .Template {
+        let text = p.toks[p.at].text.clone()
+        p.at += 1
+        return if kind == .Str { p.named(.Str, text)? } else { p.template(text)? }
+    }
+    if kind == .Name {
+        if p.take_word("function") {
+            if p.kind() == .Name { p.at += 1 }
+            return p.function_rest()?
+        }
+        let word = p.name()?
+        return match word {
+            "true" => p.add(.True, 0, 0, 0)?,
+            "false" => p.add(.False, 0, 0, 0)?,
+            "null" => p.add(.Null, 0, 0, 0)?,
+            "undefined" => p.add(.Undefined, 0, 0, 0)?,
+            _ => p.named(.Name, word)?,
+        }
+    }
+    if p.take("(") {
+        let e = p.expression()?
+        p.need(")")?
+        return e
+    }
+    if p.take("[") {
+        let list: Vec<u64> = []
+        while !p.take("]") {
+            list.push(p.assign()?)
+            if !p.is_at("]") { p.need(",")? }
+        }
+        return p.with_kids(.List, 0, move list)?
+    }
+    if p.take("{") {
+        let list: Vec<u64> = []
+        while !p.take("}") {
+            let k = p.kind()
+            if k != .Name && k != .Str && k != .Num { fail Fault.Bad }
+            let key = if k == .Num { number_text(p.toks[p.at].num) } else { p.toks[p.at].text.clone() }
+            p.at += 1
+            let i = p.named(.Let, key)?
+            let v = if p.take(":") { p.assign()? } else { p.named(.Name, key)? }
+            p.nodes[i].a = v
+            list.push(i)
+            if !p.is_at("}") { p.need(",")? }
+        }
+        return p.with_kids(.Dict, 0, move list)?
+    }
+    fail Fault.Bad
+}
+
+/// A template string becomes a sum of its parts.
+priv fn Parser.template(mut p: Parser, text: str) -> u64 fails { Fault } {
+    let whole = p.named(.Str, "")?
+    let rest = text.clone()
+    while true {
+        let from = rest.find("$${") ?? break
+        let tail = rest[from + 2..rest.len()].clone()
+        let to = tail.find("}") ?? fail Fault.Bad
+        let lead_text = rest[0..from].clone()
+        let lead = p.named(.Str, lead_text)?
+        whole = p.add(.Add, whole, lead, 0)?
+        // The part in braces is read with tokens of its own.
+        let inner = tokens(tail[0..to])?
+        std.mem.swap(mut p.toks, mut inner)
+        let back = p.at
+        p.at = 0
+        let v = p.expression()?
+        if p.kind() != .End { fail Fault.Bad }
+        std.mem.swap(mut p.toks, mut inner)
+        p.at = back
+        whole = p.add(.Add, whole, v, 0)?
+        rest = tail[to + 1..tail.len()].clone()
+    }
+    let end = p.named(.Str, rest)?
+    p.add(.Add, whole, end, 0)?
+}
+
+/// A number as JavaScript prints it.
+pub fn number_text(v: f64) -> str {
+    if v != v { return "NaN" }
+    if !v.is_finite() { return if v > 0.0 { "Infinity" } else { "-Infinity" } }
+    if std.f64.floor(v) == v && std.f64.abs(v) < 1e15 { return "${v.to_i64()}" }
+    "$v"
+}

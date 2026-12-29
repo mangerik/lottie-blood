@@ -1,0 +1,1291 @@
+/// Runs expressions: the scripts that After Effects lets a property be driven by.
+///
+/// Before a composition is drawn, `Run.resolve` works out every scripted value in it for one
+/// moment and stores it in a copy of the layers, so nothing else has to know about scripts.
+namespace lottie
+
+@derive(Copy)
+pub enum Val { Undefined, Null, Bool(bool), Num(f64), Cell(u64) }
+
+@derive(Copy, Eq)
+pub enum CellKind { Str, List, Dict, Func, Native, Path, Host }
+
+/// Anything a script handles that is not a plain number. Scripts refer to cells by number, so
+/// two names can share one list as in JavaScript.
+pub struct Cell {
+    kind: CellKind,
+    /// The text of a string or the name of a built-in function.
+    text: str,
+    list: Vec<Val>,
+    /// For a dictionary, the key of each entry in `list`.
+    keys: Vec<str>,
+    /// A path, six numbers for each vertex.
+    path: Vec<f64>,
+    closed: bool,
+    /// A function's node, and the scope it was made in.
+    node: u64,
+    scope: u64,
+    host: Host,
+}
+
+@derive(Copy, Eq)
+pub enum Role { Nothing, Comp, Layer, Transform, Effects, Effect, Masks, Mask, Text, Contents, Item, ItemTransform, Prop, Own }
+
+/// Something in the animation. `path` leads through nested shape groups, or to an effect's control.
+pub struct Host { role: Role, comp: u64, layer: u64, path: Vec<u64>, field: str }
+
+pub struct Scope { parent: u64, for_function: bool, names: Vec<str>, values: Vec<Val> }
+
+@derive(Copy)
+pub enum Flow { Next, Break, Continue, Return(Val) }
+
+/// Where the script that is running belongs, and its time in frames.
+@derive(Copy)
+pub struct Place { script: u64, comp: u64, layer: u64, t: f64, scope: u64, seed: u64, dice: u64, timeless: bool }
+
+pub struct Memo { t: f64, value: Vec<f64> }
+
+pub struct Run {
+    priv heap: Vec<Cell>,
+    priv scopes: Vec<Scope>,
+    priv at: Place,
+    priv busy: Vec<u64>,
+    priv memo: Vec<Memo>,
+    /// How much work is left for this frame.
+    priv steps: u64,
+    /// Scripts that ran out of it once and are not tried again.
+    priv stuck: Vec<u64>,
+    priv depth: u64,
+    priv thrown: str,
+    /// What went wrong, once for each kind of problem.
+    pub problems: Vec<str>,
+}
+
+/// How much work the scripts of one frame may take together.
+priv const MAX_STEPS: u64 = 3_000_000
+/// And how much of that one script may take.
+priv const MAX_STEPS_EACH: u64 = 500_000
+/// How deep calls and nested syntax may go together.
+priv const MAX_DEPTH_OF_CALLS: u64 = 400
+/// The parent of the outermost scope.
+priv const NO_SCOPE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const MAX_CELLS: u64 = 2_000_000
+
+pub fn Run.new() -> Run {
+    Run {
+        heap: [], scopes: [], at: Place { script: 0, comp: 0, layer: 0, t: 0.0, scope: 0, seed: 0, dice: 0, timeless: false },
+        busy: [], memo: [], steps: 0, stuck: [], depth: 0, thrown: "", problems: [],
+    }
+}
+
+/// Forgets everything worked out before. Call it at the start of every frame.
+pub fn Run.start(mut r: Run, doc: Doc) {
+    r.steps = MAX_STEPS
+    r.memo.clear()
+    for _ in 0..doc.scripts.len() { r.memo.push(Memo { t: std.f64.NAN, value: [] }) }
+}
+
+pub fn Doc.comp_layers(d: Doc, comp: u64) -> view Vec<Layer> { if comp == 0 { d.layers } else { d.assets[comp - 1].layers } }
+
+/// Works out every script in `list`, a copy of composition `comp`, at `t`.
+pub fn Run.resolve(mut r: Run, doc: Doc, comp: u64, mut list: Vec<Layer>, t: f64) {
+    for i in 0..list.len() {
+        if !list[i].scripted { continue }
+        // A layer that is not showing can still be the parent of one that is.
+        r.fix_xform(doc, comp, i, mut list[i].tr, t)
+        if t < list[i].ip || t >= list[i].op { continue }
+        r.fix(doc, comp, i, mut list[i].remap, t)
+        r.fix(doc, comp, i, mut list[i].zoom, t)
+        r.fix_items(doc, comp, i, mut list[i].items, t)
+        for k in 0..list[i].masks.len() {
+            r.fix(doc, comp, i, mut list[i].masks[k].path, t)
+            r.fix(doc, comp, i, mut list[i].masks[k].opacity, t)
+        }
+        for k in 0..list[i].effects.len() {
+            for j in 0..list[i].effects[k].values.len() { r.fix(doc, comp, i, mut list[i].effects[k].values[j], t) }
+        }
+        r.fix_text(doc, comp, i, mut list[i].text, t)
+    }
+}
+
+/// Whether composition `comp` has expressions at all.
+pub fn Doc.is_scripted(d: Doc, comp: u64) -> bool { d.scripts.len() > 0 && d.comp_layers(comp).any { l => l.scripted } }
+
+/// Runs every expression once or twice, to warn about the ones that fail.
+pub fn Doc.try_scripts(mut d: Doc) {
+    if d.scripts.len() == 0 { return }
+    let run = Run.new()
+    for comp in 0..=d.assets.len() {
+        if !d.is_scripted(comp) { continue }
+        let copy = d.comp_layers(comp).to_owned()
+        let times: Vec<f64> = []
+        for l in copy {
+            if !l.scripted { continue }
+            for t in [l.ip, (l.ip + std.num.min<f64>(l.op, d.op)) / 2.0] { if times.len() < 16 && !times.any({ x => x == t }) { times.push(t) } }
+        }
+        for t in times { run.start(d); run.resolve(d, comp, mut copy, t) }
+    }
+    for p in run.problems { d.warnings.push("${p.clone()}, so it keeps its own value") }
+}
+
+pub fn Run.fix(mut r: Run, doc: Doc, comp: u64, layer: u64, mut p: Prop, t: f64) {
+    if p.script == 0 { return }
+    p.now.clear()
+    let v = r.driven(doc, comp, layer, p, t)
+    p.now = move v
+}
+
+pub fn Run.fix_xform(mut r: Run, doc: Doc, comp: u64, i: u64, mut x: Xform, t: f64) {
+    r.fix(doc, comp, i, mut x.anchor, t)
+    r.fix(doc, comp, i, mut x.pos, t)
+    r.fix(doc, comp, i, mut x.px, t)
+    r.fix(doc, comp, i, mut x.py, t)
+    r.fix(doc, comp, i, mut x.pz, t)
+    r.fix(doc, comp, i, mut x.scale, t)
+    r.fix(doc, comp, i, mut x.rot, t)
+    r.fix(doc, comp, i, mut x.rot_x, t)
+    r.fix(doc, comp, i, mut x.rot_y, t)
+    r.fix(doc, comp, i, mut x.orient, t)
+    r.fix(doc, comp, i, mut x.opacity, t)
+    r.fix(doc, comp, i, mut x.skew, t)
+    r.fix(doc, comp, i, mut x.skew_axis, t)
+}
+
+pub fn Run.fix_items(mut r: Run, doc: Doc, comp: u64, i: u64, mut items: Vec<Item>, t: f64) {
+    for k in 0..items.len() {
+        r.fix_items(doc, comp, i, mut items[k].kids, t)
+        r.fix_xform(doc, comp, i, mut items[k].tr, t)
+        r.fix(doc, comp, i, mut items[k].path, t)
+        r.fix(doc, comp, i, mut items[k].pos, t)
+        r.fix(doc, comp, i, mut items[k].size, t)
+        r.fix(doc, comp, i, mut items[k].round, t)
+        r.fix(doc, comp, i, mut items[k].inner_r, t)
+        r.fix(doc, comp, i, mut items[k].inner_round, t)
+        r.fix(doc, comp, i, mut items[k].outer_r, t)
+        r.fix(doc, comp, i, mut items[k].points, t)
+        r.fix(doc, comp, i, mut items[k].rot, t)
+        r.fix(doc, comp, i, mut items[k].color, t)
+        r.fix(doc, comp, i, mut items[k].opacity, t)
+        r.fix(doc, comp, i, mut items[k].width, t)
+        for j in 0..items[k].dashes.len() { r.fix(doc, comp, i, mut items[k].dashes[j], t) }
+        r.fix(doc, comp, i, mut items[k].dash_offset, t)
+        r.fix(doc, comp, i, mut items[k].stops, t)
+        r.fix(doc, comp, i, mut items[k].g_start, t)
+        r.fix(doc, comp, i, mut items[k].g_end, t)
+        r.fix(doc, comp, i, mut items[k].start, t)
+        r.fix(doc, comp, i, mut items[k].end, t)
+        r.fix(doc, comp, i, mut items[k].offset, t)
+        r.fix(doc, comp, i, mut items[k].copies, t)
+        r.fix(doc, comp, i, mut items[k].first_opacity, t)
+        r.fix(doc, comp, i, mut items[k].last_opacity, t)
+    }
+}
+
+pub fn Run.fix_maybe(mut r: Run, doc: Doc, comp: u64, i: u64, mut p: Option<Prop>, t: f64) {
+    let .Some(old) = p.clone() else { return }
+    if old.script == 0 { return }
+    let now = old.clone()
+    r.fix(doc, comp, i, mut now, t)
+    p = .Some(move now)
+}
+
+pub fn Run.fix_text(mut r: Run, doc: Doc, comp: u64, i: u64, mut x: Text, t: f64) {
+    if x.script > 0 {
+        let source = doc.comp_layers(comp)[i].text
+        let made = r.text_now(doc, comp, i, source, t)
+        for s in mut x.styles { s.text = made.clone() }
+    }
+    r.fix(doc, comp, i, mut x.group_align, t)
+    for k in 0..x.animators.len() {
+        r.fix(doc, comp, i, mut x.animators[k].start, t)
+        r.fix_maybe(doc, comp, i, mut x.animators[k].end, t)
+        r.fix(doc, comp, i, mut x.animators[k].offset, t)
+        r.fix(doc, comp, i, mut x.animators[k].amount, t)
+        r.fix(doc, comp, i, mut x.animators[k].ease_low, t)
+        r.fix(doc, comp, i, mut x.animators[k].ease_high, t)
+        r.fix(doc, comp, i, mut x.animators[k].smooth, t)
+        r.fix_maybe(doc, comp, i, mut x.animators[k].pos, t)
+        r.fix_maybe(doc, comp, i, mut x.animators[k].anchor, t)
+        r.fix_maybe(doc, comp, i, mut x.animators[k].scale, t)
+        r.fix_maybe(doc, comp, i, mut x.animators[k].rot, t)
+        r.fix_maybe(doc, comp, i, mut x.animators[k].skew, t)
+        r.fix_maybe(doc, comp, i, mut x.animators[k].skew_axis, t)
+        r.fix_maybe(doc, comp, i, mut x.animators[k].opacity, t)
+        r.fix_maybe(doc, comp, i, mut x.animators[k].tracking, t)
+        r.fix_maybe(doc, comp, i, mut x.animators[k].fill, t)
+        r.fix_maybe(doc, comp, i, mut x.animators[k].stroke, t)
+        r.fix_maybe(doc, comp, i, mut x.animators[k].stroke_width, t)
+    }
+}
+
+// Starting a script.
+
+/// The value of `p` with its script, or without it when the script fails.
+pub fn Run.driven(mut r: Run, doc: Doc, comp: u64, layer: u64, p: Prop, t: f64) -> Vec<f64> {
+    if p.script == 0 { return p.at(t) }
+    let id = p.script - 1
+    if r.memo.len() <= id { return p.at(t) }
+    if r.memo[id].t == t { return r.memo[id].value.clone() }
+    let plain = p.at(t)
+    // A script that asks for its own value, or for one that depends on it, gets the keyframes.
+    if r.busy.any({ b => b == id }) { return plain }
+    let v = r.launch(doc, p, id, comp, layer, t, { mut run, out => run.numbers_from(out, plain, p.unit) }) ?? plain.clone()
+    r.memo[id] = Memo { t, value: v.clone() }
+    v
+}
+
+pub fn Run.text_now(mut r: Run, doc: Doc, comp: u64, layer: u64, x: Text, t: f64) -> str {
+    let plain = if x.styles.len() > 0 { x.styles[x.at(t)].text.clone() } else { "" }
+    if x.script == 0 || r.busy.any({ b => b == x.script - 1 }) { return plain }
+    let none = Prop.none()
+    r.launch(doc, none, x.script - 1, comp, layer, t, { mut run, out => run.text_from(doc, out) }) ?? plain
+}
+
+pub fn Run.launch<T>(mut r: Run, doc: Doc, me: Prop, id: u64, comp: u64, layer: u64, t: f64, finish: |mut Run, Val| -> Option<T>) -> Option<T> {
+    let script = doc.scripts[id]
+    if script.root == 0 || r.stuck.any({ s => s == id }) { return .None }
+    let left = r.steps
+    let mine = std.num.min<u64>(left, MAX_STEPS_EACH)
+    r.steps = mine
+    let before = r.at
+    let cells = r.heap.len()
+    let scopes = r.scopes.len()
+    let depth = r.depth
+    r.busy.push(id)
+    r.scopes.push(Scope { parent: NO_SCOPE, for_function: true, names: [], values: [] })
+    r.at = Place { script: id, comp, layer, t, scope: scopes, seed: mix_bits(comp * 7919 + layer * 104_729 + id), dice: 0, timeless: false }
+    r.thrown = ""
+    let result: Option<T> = .None
+    let ok = true
+    let last = r.program(doc, me, script.root) catch { _ => { ok = false; .Undefined } }
+    if ok { result = finish(mut r, last) }
+    if result is .None {
+        if ok { r.thrown = "gives no usable value" }
+        let name = doc.comp_layers(comp)[layer].name
+        let why = if r.thrown == "" { "cannot be run" } else { r.thrown.clone() }
+        let line = "expression on `$name`: $why"
+        if r.problems.len() < 20 && !r.problems.any({ p => p == line }) { r.problems.push(move line) }
+    }
+    let _ = r.busy.pop() catch { _ => 0u64 }
+    r.heap.truncate(cells)
+    r.scopes.truncate(scopes)
+    r.depth = depth
+    r.at = before
+    if r.steps == 0 && mine == MAX_STEPS_EACH { r.stuck.push(id) }
+    r.steps = left - (mine - r.steps)
+    result
+}
+
+/// The result is what the script stores in `$bm_rt`, or else its last value.
+pub fn Run.program(mut r: Run, doc: Doc, me: Prop, root: u64) -> Val fails { Fault } {
+    let last: Val = .Undefined
+    r.hoist(doc, me, doc.scripts[r.at.script].nodes[root].kids)?
+    for k in doc.scripts[r.at.script].nodes[root].kids {
+        let n = doc.scripts[r.at.script].nodes[k]
+        if n.op == .Expr { last = r.eval(doc, me, n.a)?; continue }
+        match r.exec(doc, me, k)? { .Return(v) => return v, _ => {} }
+    }
+    let base = r.at.scope
+    for i in 0..r.scopes[base].names.len() { if r.scopes[base].names[i] == "$$bm_rt" { return r.plain(doc, me, r.scopes[base].values[i])? } }
+    r.plain(doc, me, last)?
+}
+
+pub fn Run.numbers_from(mut r: Run, out: Val, plain: [f64], unit: f64) -> Option<Vec<f64>> {
+    let v: Vec<f64> = []
+    match out {
+        .Num(x) => v.push(x),
+        .Bool(b) => v.push(if b { 1.0 } else { 0.0 }),
+        .Cell(i) => {
+            if r.heap[i].kind == .Path { return .Some(r.heap[i].path.clone()) }
+            if r.heap[i].kind == .Str { v.push(number_from(r.heap[i].text)) }
+            if r.heap[i].kind == .List { for x in r.heap[i].list { if x is .Num(n) { v.push(n) } else { return .None } } }
+        },
+        _ => {},
+    }
+    if v.len() == 0 { return .None }
+    for x in mut v {
+        if !x.is_finite() { return .None }
+        x = x * unit
+    }
+    // Two numbers for something with three keep the third.
+    for i in v.len()..std.num.max<u64>(plain.len(), v.len()) { v.push(plain[i]) }
+    .Some(move v)
+}
+
+pub fn Run.text_from(mut r: Run, doc: Doc, out: Val) -> Option<str> {
+    let _ = doc
+    match out { .Undefined | .Null => .None, _ => .Some(r.to_text(out).replace("\n", "\r")) }
+}
+
+// Values.
+
+pub fn Host.nothing() -> Host { Host { role: .Nothing, comp: 0, layer: 0, path: [], field: "" } }
+
+pub fn Run.cell(mut r: Run, kind: CellKind) -> u64 fails { Fault } {
+    if r.heap.len() >= MAX_CELLS { r.thrown = "uses too much memory"; r.steps = 0; fail Fault.Bad }
+    r.heap.push(Cell { kind, text: "", list: [], keys: [], path: [], closed: false, node: 0, scope: 0, host: Host.nothing() })
+    r.heap.len() - 1
+}
+
+pub fn Run.str(mut r: Run, move s: str) -> Val fails { Fault } {
+    if s.len() > 1_000_000 { r.thrown = "makes too long a text"; r.steps = 0; fail Fault.Bad }
+    let i = r.cell(.Str)?
+    r.heap[i].text = move s
+    .Cell(i)
+}
+
+pub fn Run.list(mut r: Run, move list: Vec<Val>) -> Val fails { Fault } {
+    let i = r.cell(.List)?
+    r.heap[i].list = move list
+    .Cell(i)
+}
+
+pub fn Run.nums(mut r: Run, v: [f64]) -> Val fails { Fault } {
+    let out: Vec<Val> = []
+    for x in v { out.push(.Num(x)) }
+    r.list(move out)?
+}
+
+/// One number as itself, and several as a list.
+pub fn Run.packed(mut r: Run, v: [f64]) -> Val fails { Fault } { if v.len() == 1 { .Num(v[0]) } else { r.nums(v)? } }
+
+pub fn Run.native(mut r: Run, name: str) -> Val fails { Fault } {
+    let i = r.cell(.Native)?
+    r.heap[i].text = name.clone()
+    .Cell(i)
+}
+
+pub fn Run.host(mut r: Run, move h: Host) -> Val fails { Fault } {
+    let i = r.cell(.Host)?
+    r.heap[i].host = move h
+    .Cell(i)
+}
+
+pub fn Run.oops<T>(mut r: Run, text: str) -> T fails { Fault } {
+    r.thrown = text.clone()
+    fail Fault.Bad
+}
+
+pub fn Run.is_kind(r: Run, v: Val, kind: CellKind) -> bool { match v { .Cell(i) => r.heap[i].kind == kind, _ => false } }
+
+pub fn Run.truthy(r: Run, v: Val) -> bool {
+    match v {
+        .Undefined | .Null => false,
+        .Bool(b) => b,
+        .Num(x) => x != 0.0 && x == x,
+        .Cell(i) => r.heap[i].kind != .Str || r.heap[i].text != "",
+    }
+}
+
+pub fn Run.number(r: Run, v: Val) -> f64 {
+    match v {
+        .Undefined => std.f64.NAN,
+        .Null => 0.0,
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        .Num(x) => x,
+        .Cell(i) => {
+            if r.heap[i].kind == .Str { number_from(r.heap[i].text) }
+            else if r.heap[i].kind == .List && r.heap[i].list.len() == 1 { r.number(r.heap[i].list[0]) }
+            else { std.f64.NAN }
+        },
+    }
+}
+
+pub fn Run.to_text(r: Run, v: Val) -> str {
+    match v {
+        .Undefined => "undefined",
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(x) => number_text(x),
+        .Cell(i) => match r.heap[i].kind {
+            .Str => r.heap[i].text.clone(),
+            .List => r.joined(i, ","),
+            .Func | .Native => "function",
+            _ => "[object Object]",
+        },
+    }
+}
+
+pub fn Run.joined(r: Run, i: u64, gap: str) -> str {
+    let out = ""
+    for k in 0..r.heap[i].list.len() {
+        if k > 0 { out.push(gap) }
+        // A list inside itself would go on forever.
+        if out.len() > 100_000 { break }
+        match r.heap[i].list[k] { .Undefined | .Null => {}, x => if !r.is_kind(x, .List) || k < 1000 { out.push(r.to_text_flat(x)) } }
+    }
+    out
+}
+
+pub fn Run.to_text_flat(r: Run, v: Val) -> str {
+    match v {
+        .Cell(i) => {
+            if r.heap[i].kind != .List { return r.to_text(v) }
+            let out = ""
+            for k in 0..r.heap[i].list.len() {
+                if k > 0 { out.push(",") }
+                if !r.is_kind(r.heap[i].list[k], .List) { out.push(r.to_text(r.heap[i].list[k])) }
+            }
+            out
+        },
+        _ => r.to_text(v),
+    }
+}
+
+/// The numbers in a list, or a number as a list of one.
+pub fn Run.vector(r: Run, v: Val) -> Vec<f64> {
+    match v {
+        .Cell(i) => {
+            if r.heap[i].kind == .List { return [r.number(x) for x in r.heap[i].list] }
+            [r.number(v)]
+        },
+        _ => [r.number(v)],
+    }
+}
+
+/// A property as the value it has now. Everything else stays as it is.
+pub fn Run.plain(mut r: Run, doc: Doc, me: Prop, v: Val) -> Val fails { Fault } {
+    let .Cell(i) = v else { return v }
+    if r.heap[i].kind != .Host { return v }
+    let role = r.heap[i].host.role
+    if role == .Own { return r.own(me, r.at.t)? }
+    if role != .Prop { return v }
+    let h = r.heap[i].host.clone()
+    r.read(doc, me, h, r.at.t)?
+}
+
+/// The script's own property, as its keyframes have it.
+pub fn Run.own(mut r: Run, me: Prop, t: f64) -> Val fails { Fault } {
+    let v = me.at(t)
+    if me.is_path { return r.path(move v, me.closed)? }
+    if v.len() == 0 { return .Undefined }
+    if me.unit != 1.0 { for x in mut v { x = x / me.unit } }
+    r.packed(v)?
+}
+
+pub fn Run.path(mut r: Run, move v: Vec<f64>, closed: bool) -> Val fails { Fault } {
+    let i = r.cell(.Path)?
+    r.heap[i].path = move v
+    r.heap[i].closed = closed
+    .Cell(i)
+}
+
+// Statements.
+
+pub fn Run.tick(mut r: Run) fails { Fault } {
+    if r.steps == 0 { r.thrown = "takes too long"; fail Fault.Bad }
+    r.steps -= 1
+    if r.depth >= MAX_DEPTH_OF_CALLS { r.thrown = "is nested too deeply"; fail Fault.Bad }
+}
+
+pub fn Run.push_scope(mut r: Run, parent: u64, for_function: bool) {
+    r.scopes.push(Scope { parent, for_function, names: [], values: [] })
+    r.at.scope = r.scopes.len() - 1
+}
+
+pub fn Run.define(mut r: Run, name: str, v: Val, whole_function: bool) {
+    let s = r.at.scope
+    if whole_function { while !r.scopes[s].for_function { s = r.scopes[s].parent } }
+    for i in 0..r.scopes[s].names.len() { if r.scopes[s].names[i] == name { r.scopes[s].values[i] = v; return } }
+    r.scopes[s].names.push(name.clone())
+    r.scopes[s].values.push(v)
+}
+
+pub fn Run.find(r: Run, name: str) -> Option<(u64, u64)> {
+    let s = r.at.scope
+    while s != NO_SCOPE {
+        for i in 0..r.scopes[s].names.len() { if r.scopes[s].names[i] == name { return .Some((s, i)) } }
+        s = r.scopes[s].parent
+    }
+    .None
+}
+
+/// Defines the functions of a block before the rest of it runs.
+pub fn Run.hoist(mut r: Run, doc: Doc, me: Prop, list: [u64]) fails { Fault } {
+    for k in list {
+        let n = doc.scripts[r.at.script].nodes[k]
+        if n.op == .Var && n.num == 1.0 { let f = r.eval(doc, me, n.a)?; r.define(n.text, f, true) }
+    }
+}
+
+pub fn Run.exec(mut r: Run, doc: Doc, me: Prop, i: u64) -> Flow fails { Fault } {
+    r.tick()?
+    r.depth += 1
+    let f = r.exec_inner(doc, me, i)?
+    r.depth -= 1
+    f
+}
+
+pub fn Run.exec_block(mut r: Run, doc: Doc, me: Prop, i: u64) -> Flow fails { Fault } {
+    let list = doc.scripts[r.at.script].nodes[i].kids
+    let outer = r.at.scope
+    // Most blocks define nothing of their own.
+    if list.any({ k => doc.scripts[r.at.script].nodes[k].op == .Let }) { r.push_scope(outer, false) }
+    r.hoist(doc, me, list)?
+    for k in list {
+        match r.exec(doc, me, k)? { .Next => {}, f => { r.at.scope = outer; return f } }
+    }
+    r.at.scope = outer
+    .Next
+}
+
+pub fn Run.exec_inner(mut r: Run, doc: Doc, me: Prop, i: u64) -> Flow fails { Fault } {
+    let n = doc.scripts[r.at.script].nodes[i]
+    match n.op {
+        .Block => return r.exec_block(doc, me, i)?,
+        .Empty => {},
+        .Expr => { let _ = r.eval(doc, me, n.a)? },
+        .Var | .Let | .Comma => { let _ = r.eval(doc, me, i)? },
+        .If => {
+            let raw = r.eval(doc, me, n.a)?
+            let v = r.plain(doc, me, raw)?
+            if r.truthy(v) { return r.exec(doc, me, n.b)? }
+            if n.c > 0 { return r.exec(doc, me, n.c)? }
+        },
+        .While | .Do => {
+            let first = n.op == .Do
+            while first || r.holds(doc, me, n.a)? {
+                first = false
+                match r.exec(doc, me, n.b)? { .Break => break, .Return(v) => return .Return(v), _ => {} }
+            }
+        },
+        .For => {
+            let outer = r.at.scope
+            r.push_scope(outer, false)
+            if n.a > 0 { let _ = r.eval(doc, me, n.a)? }
+            while n.b == 0 || r.holds(doc, me, n.b)? {
+                match r.exec(doc, me, n.c)? { .Break => break, .Return(v) => { r.at.scope = outer; return .Return(v) }, _ => {} }
+                if n.kids[0] > 0 { let _ = r.eval(doc, me, n.kids[0])? }
+            }
+            r.at.scope = outer
+        },
+        .ForOf | .ForIn => {
+            let source = r.eval(doc, me, n.a)?
+            let list = r.plain(doc, me, source)?
+            let items: Vec<Val> = []
+            if list is .Cell(c) {
+                if n.op == .ForOf { items = r.heap[c].list.clone() }
+                else if r.heap[c].kind == .Dict { for k in 0..r.heap[c].keys.len() { items.push(r.str(r.heap[c].keys[k].clone())?) } }
+                else { for k in 0..r.heap[c].list.len() { items.push(r.str("$k")?) } }
+            }
+            let outer = r.at.scope
+            r.push_scope(outer, false)
+            for v in items {
+                r.define(n.text, v, false)
+                match r.exec(doc, me, n.b)? { .Break => break, .Return(x) => { r.at.scope = outer; return .Return(x) }, _ => {} }
+            }
+            r.at.scope = outer
+        },
+        .Return => { let v: Val = if n.a > 0 { r.eval(doc, me, n.a)? } else { .Undefined }; return .Return(r.plain(doc, me, v)?) },
+        .Break => return .Break,
+        .Continue => return .Continue,
+        .Throw => { let v = r.eval(doc, me, n.a)?; let s = r.message(v); return r.oops<Flow>(s)? },
+        .Try => {
+            let outer = r.at.scope
+            let depth = r.depth
+            let failed = false
+            let f = r.exec(doc, me, n.a) catch { _ => { failed = true; .Next } }
+            if failed {
+                if r.steps == 0 { fail Fault.Bad }
+                r.at.scope = outer
+                r.depth = depth
+                f = .Next
+                if n.b > 0 {
+                    r.push_scope(outer, false)
+                    if n.text != "" {
+                        let e = r.cell(.Dict)?
+                        let what = r.str(r.thrown.clone())?
+                        r.heap[e].keys.push("message")
+                        r.heap[e].list.push(what)
+                        r.define(n.text, .Cell(e), false)
+                    }
+                    f = r.exec(doc, me, n.b)?
+                    r.at.scope = outer
+                }
+            }
+            if n.c > 0 { match r.exec(doc, me, n.c)? { .Next => {}, g => return g } }
+            return f
+        },
+        .Switch => {
+            let v = r.eval(doc, me, n.a)?
+            v = r.plain(doc, me, v)?
+            let from = n.kids.len()
+            for k in 0..n.kids.len() {
+                let c = doc.scripts[r.at.script].nodes[n.kids[k]]
+                if c.op == .Default { continue }
+                let w = r.eval(doc, me, c.a)?
+                w = r.plain(doc, me, w)?
+                if r.same(v, w) { from = k; break }
+            }
+            if from == n.kids.len() {
+                for k in 0..n.kids.len() { if doc.scripts[r.at.script].nodes[n.kids[k]].op == .Default { from = k; break } }
+            }
+            for k in from..n.kids.len() {
+                for s in doc.scripts[r.at.script].nodes[n.kids[k]].kids {
+                    match r.exec(doc, me, s)? { .Next => {}, .Break => return .Next, f => return f }
+                }
+            }
+        },
+        _ => { let _ = r.eval(doc, me, i)? },
+    }
+    .Next
+}
+
+pub fn Run.message(r: Run, v: Val) -> str {
+    if v is .Cell(i) { for k in 0..r.heap[i].keys.len() { if r.heap[i].keys[k] == "message" { return r.to_text(r.heap[i].list[k]) } } }
+    r.to_text(v)
+}
+
+pub fn Run.holds(mut r: Run, doc: Doc, me: Prop, i: u64) -> bool fails { Fault } {
+    let v = r.eval(doc, me, i)?
+    let w = r.plain(doc, me, v)?
+    r.truthy(w)
+}
+
+// Expressions.
+
+pub fn Run.eval(mut r: Run, doc: Doc, me: Prop, i: u64) -> Val fails { Fault } {
+    r.tick()?
+    let n = doc.scripts[r.at.script].nodes[i]
+    if n.op == .Num { return .Num(n.num) }
+    r.depth += 1
+    let v = r.eval_inner(doc, me, i)?
+    r.depth -= 1
+    v
+}
+
+/// `eval`, with a property read as its value.
+pub fn Run.value(mut r: Run, doc: Doc, me: Prop, i: u64) -> Val fails { Fault } {
+    let v = r.eval(doc, me, i)?
+    r.plain(doc, me, v)?
+}
+
+pub fn Run.eval_inner(mut r: Run, doc: Doc, me: Prop, i: u64) -> Val fails { Fault } {
+    let n = doc.scripts[r.at.script].nodes[i]
+    match n.op {
+        .Num => .Num(n.num),
+        .Str => r.str(n.text.clone())?,
+        .True => .Bool(true),
+        .False => .Bool(false),
+        .Null => .Null,
+        .Undefined => .Undefined,
+        .Name => {
+            if r.find(n.text) is .Some(slot) { return r.scopes[slot.0].values[slot.1] }
+            r.global(doc, me, n.text)?
+        },
+        .List => {
+            let list: Vec<Val> = []
+            for k in n.kids { list.push(r.value(doc, me, k)?) }
+            r.list(move list)?
+        },
+        .Dict => {
+            let d = r.cell(.Dict)?
+            for k in n.kids {
+                let e = doc.scripts[r.at.script].nodes[k]
+                let v = r.value(doc, me, e.a)?
+                r.heap[d].keys.push(e.text.clone())
+                r.heap[d].list.push(v)
+            }
+            .Cell(d)
+        },
+        .Func => {
+            let f = r.cell(.Func)?
+            r.heap[f].node = i
+            r.heap[f].scope = r.at.scope
+            .Cell(f)
+        },
+        .Var | .Let => {
+            let v: Val = if n.a > 0 { r.eval(doc, me, n.a)? } else { .Undefined }
+            // `var x;` again does not clear x.
+            if n.op == .Var && n.a == 0 { if r.find(n.text) is .Some(_) { return .Undefined } }
+            r.define(n.text, v, n.op == .Var)
+            .Undefined
+        },
+        .Comma => {
+            let v: Val = .Undefined
+            for k in n.kids { v = r.eval(doc, me, k)? }
+            v
+        },
+        .Cond => if r.holds(doc, me, n.a)? { r.eval(doc, me, n.b)? } else { r.eval(doc, me, n.c)? },
+        .And => { let v = r.value(doc, me, n.a)?; if r.truthy(v) { r.eval(doc, me, n.b)? } else { v } },
+        .Or => { let v = r.value(doc, me, n.a)?; if r.truthy(v) { v } else { r.eval(doc, me, n.b)? } },
+        .Coalesce => { let v = r.value(doc, me, n.a)?; match v { .Undefined | .Null => r.eval(doc, me, n.b)?, _ => v } },
+        .Not => .Bool(!r.holds(doc, me, n.a)?),
+        .Neg => { let v = r.value(doc, me, n.a)?; r.times(v, .Num(-1.0))? },
+        .Plus => { let v = r.value(doc, me, n.a)?; .Num(r.number(v)) },
+        .BitNot => { let v = r.value(doc, me, n.a)?; .Num((-1 - to_int(r.number(v))).to_f64()) },
+        .TypeOf => {
+            let name = doc.scripts[r.at.script].nodes[n.a]
+            // Asking about a name that does not exist is not an error.
+            let failed = false
+            let v = r.value(doc, me, n.a) catch { _ => { failed = true; .Undefined } }
+            if failed && name.op != .Name { fail Fault.Bad }
+            r.str(match v {
+                .Undefined => "undefined", .Null => "object", .Bool(_) => "boolean", .Num(_) => "number",
+                .Cell(c) => if r.heap[c].kind == .Str { "string" } else if r.heap[c].kind == .Func || r.heap[c].kind == .Native { "function" } else { "object" },
+            })?
+        },
+        .New => {
+            // Only `new Array(...)`, `new Error(...)` and the like make sense here.
+            let v = r.eval(doc, me, n.a)?
+            v
+        },
+        .PreAdd | .PreSub | .PostAdd | .PostSub => {
+            let old = r.value(doc, me, n.a)?
+            let was = r.number(old)
+            let now = if n.op == .PreAdd || n.op == .PostAdd { was + 1.0 } else { was - 1.0 }
+            r.store(doc, me, n.a, .Num(now))?
+            .Num(if n.op == .PreAdd || n.op == .PreSub { now } else { was })
+        },
+        .Set => {
+            let v = r.eval(doc, me, n.b)?
+            r.store(doc, me, n.a, v)?
+            v
+        },
+        .Member => { let v = r.eval(doc, me, n.a)?; r.member(doc, me, v, n.text)? },
+        .Index => {
+            let v = r.value(doc, me, n.a)?
+            let k = r.value(doc, me, n.b)?
+            r.element(doc, me, v, k)?
+        },
+        .Call => r.call(doc, me, i)?,
+        _ => {
+            let a = r.value(doc, me, n.a)?
+            let b = r.value(doc, me, n.b)?
+            r.binary(n.op, a, b)?
+        },
+    }
+}
+
+priv fn to_int(x: f64) -> i64 {
+    if !x.is_finite() { return 0 }
+    let m = std.f64.trunc(x) - std.f64.floor(std.f64.trunc(x) / 4294967296.0) * 4294967296.0
+    let v = m.to_i64()
+    if v >= 2_147_483_648 { v - 4_294_967_296 } else { v }
+}
+
+pub fn Run.binary(mut r: Run, op: Op, a: Val, b: Val) -> Val fails { Fault } {
+    match op {
+        .Add => return r.plus(a, b)?,
+        .Sub => return r.minus(a, b)?,
+        .Mul => return r.times(a, b)?,
+        .Div => return r.over_by(a, b)?,
+        .Same => return .Bool(r.same(a, b)),
+        .NotSame => return .Bool(!r.same(a, b)),
+        .Eq => return .Bool(r.alike(a, b)),
+        .Ne => return .Bool(!r.alike(a, b)),
+        .In => {
+            let key = r.to_text(a)
+            if b is .Cell(i) { return .Bool(r.heap[i].keys.any({ k => k == key }) || (r.heap[i].kind == .List && number_from(key) < r.heap[i].list.len().to_f64())) }
+            return .Bool(false)
+        },
+        _ => {},
+    }
+    if r.is_kind(a, .Str) && r.is_kind(b, .Str) {
+        let x = r.to_text(a)
+        let y = r.to_text(b)
+        match op { .Lt => return .Bool(x < y), .Gt => return .Bool(x > y), .Le => return .Bool(x <= y), .Ge => return .Bool(x >= y), _ => {} }
+    }
+    let x = r.number(a)
+    let y = r.number(b)
+    match op {
+        .Lt => .Bool(x < y),
+        .Gt => .Bool(x > y),
+        .Le => .Bool(x <= y),
+        .Ge => .Bool(x >= y),
+        .Mod => .Num(remainder(x, y)),
+        .Pow => .Num(std.f64.pow(x, y)),
+        .BitAnd => .Num((to_int(x) & to_int(y)).to_f64()),
+        .BitOr => .Num((to_int(x) | to_int(y)).to_f64()),
+        .BitXor => .Num((to_int(x) ^ to_int(y)).to_f64()),
+        .Shl => .Num(to_int((to_int(x) * (1i64 << (to_int(y) & 31))).to_f64()).to_f64()),
+        .Shr => .Num(std.f64.floor(to_int(x).to_f64() / (1i64 << (to_int(y) & 31)).to_f64())),
+        .UShr => {
+            let u = to_int(x)
+            if u < 0 { u += 4_294_967_296 }
+            .Num(std.f64.floor(u.to_f64() / (1i64 << (to_int(y) & 31)).to_f64()))
+        },
+        _ => r.oops<Val>("uses an operator that is not supported")?,
+    }
+}
+
+/// The sign follows `x`, as in JavaScript.
+priv fn remainder(x: f64, y: f64) -> f64 {
+    if y == 0.0 || !x.is_finite() || y != y { return std.f64.NAN }
+    if !y.is_finite() { return x }
+    x - std.f64.trunc(x / y) * y
+}
+
+pub fn Run.same(r: Run, a: Val, b: Val) -> bool {
+    match a {
+        .Undefined => b is .Undefined,
+        .Null => b is .Null,
+        .Bool(x) => match b { .Bool(y) => x == y, _ => false },
+        .Num(x) => match b { .Num(y) => x == y, _ => false },
+        .Cell(i) => match b {
+            .Cell(j) => i == j || (r.heap[i].kind == .Str && r.heap[j].kind == .Str && r.heap[i].text == r.heap[j].text),
+            _ => false,
+        },
+    }
+}
+
+pub fn Run.alike(r: Run, a: Val, b: Val) -> bool {
+    let a_none = a is .Undefined || a is .Null
+    let b_none = b is .Undefined || b is .Null
+    if a_none || b_none { return a_none && b_none }
+    if a is .Cell(_) && b is .Cell(_) { return r.same(a, b) }
+    r.number(a) == r.number(b)
+}
+
+// Arithmetic that also works on lists, as After Effects has it.
+
+pub fn Run.plus(mut r: Run, a: Val, b: Val) -> Val fails { Fault } {
+    if a is .Num(x) { if b is .Num(y) { return .Num(x + y) } }
+    if r.is_kind(a, .Str) || r.is_kind(b, .Str) { return r.str("${r.to_text(a)}${r.to_text(b)}")? }
+    r.each(a, b, 1.0)?
+}
+
+pub fn Run.minus(mut r: Run, a: Val, b: Val) -> Val fails { Fault } {
+    if a is .Num(x) { if b is .Num(y) { return .Num(x - y) } }
+    r.each(a, b, -1.0)?
+}
+
+/// Adds lists number by number. A single number only counts for the first, as in lottie-web.
+pub fn Run.each(mut r: Run, a: Val, b: Val, sign: f64) -> Val fails { Fault } {
+    if !r.is_kind(a, .List) && !r.is_kind(b, .List) { return .Num(r.number(a) + sign * r.number(b)) }
+    let x = r.vector(a)
+    let y = r.vector(b)
+    let out: Vec<f64> = []
+    for i in 0..std.num.max<u64>(x.len(), y.len()) {
+        out.push((if i < x.len() { x[i] } else { 0.0 }) + sign * (if i < y.len() { y[i] } else { 0.0 }))
+    }
+    r.nums(out)?
+}
+
+pub fn Run.times(mut r: Run, a: Val, b: Val) -> Val fails { Fault } {
+    if a is .Num(x) { if b is .Num(y) { return .Num(x * y) } }
+    let k = if r.is_kind(a, .List) { r.number(b) } else { r.number(a) }
+    if r.is_kind(a, .List) { let v = r.vector(a); return r.nums([x * k for x in v])? }
+    if r.is_kind(b, .List) { let v = r.vector(b); return r.nums([x * k for x in v])? }
+    .Num(r.number(a) * r.number(b))
+}
+
+pub fn Run.over_by(mut r: Run, a: Val, b: Val) -> Val fails { Fault } {
+    if r.is_kind(a, .List) {
+        let v = r.vector(a)
+        let k = r.number(b)
+        return r.nums([x / k for x in v])?
+    }
+    .Num(r.number(a) / r.number(b))
+}
+
+// Reading and writing parts.
+
+priv fn index_from(r: Run, k: Val) -> Option<u64> {
+    let x = r.number(k)
+    if x >= 0.0 && x < 1e9 && std.f64.floor(x) == x { .Some(x.to_u64()) } else { .None }
+}
+
+pub fn Run.element(mut r: Run, doc: Doc, me: Prop, v: Val, k: Val) -> Val fails { Fault } {
+    let .Cell(i) = v else {
+        // `value[0]` on something with one number.
+        if v is .Num(_) { return if r.number(k) == 0.0 { v } else { .Undefined } }
+        return r.oops<Val>("reads part of nothing")?
+    }
+    if r.heap[i].kind == .List || r.heap[i].kind == .Str {
+        if index_from(r, k) is .Some(at) {
+            if r.heap[i].kind == .List { return if at < r.heap[i].list.len() { r.heap[i].list[at] } else { .Undefined } }
+            let codes = codes_of(r.heap[i].text)
+            if at >= codes.len() { return .Undefined }
+            return r.str(std.text.from_scalar(codes[at]))?
+        }
+    }
+    let name = r.to_text(k)
+    r.member(doc, me, v, name)?
+}
+
+pub fn Run.store(mut r: Run, doc: Doc, me: Prop, target: u64, v: Val) fails { Fault } {
+    let n = doc.scripts[r.at.script].nodes[target]
+    if n.op == .Name {
+        if r.find(n.text) is .Some(slot) { r.scopes[slot.0].values[slot.1] = v; return }
+        // Never declared, so it belongs to the whole script.
+        let s = r.at.scope
+        while r.scopes[s].parent != NO_SCOPE { s = r.scopes[s].parent }
+        r.scopes[s].names.push(n.text.clone())
+        r.scopes[s].values.push(v)
+        return
+    }
+    if n.op != .Member && n.op != .Index { return r.oops<()>("assigns to something that cannot change")? }
+    let held = r.plain(doc, me, v)?
+    let to = r.value(doc, me, n.a)?
+    let .Cell(i) = to else { return r.oops<()>("assigns to a part of nothing")? }
+    if n.op == .Index && r.heap[i].kind == .List {
+        let k = r.value(doc, me, n.b)?
+        let .Some(at) = index_from(r, k) else { return r.oops<()>("uses a bad list index")? }
+        if at > 1_000_000 { return r.oops<()>("makes too long a list")? }
+        while r.heap[i].list.len() <= at { r.heap[i].list.push(.Undefined) }
+        r.heap[i].list[at] = held
+        return
+    }
+    if r.heap[i].kind != .Dict { return r.oops<()>("assigns to something that cannot change")? }
+    let key = if n.op == .Member { n.text.clone() } else { let k = r.value(doc, me, n.b)?; r.to_text(k) }
+    for k in 0..r.heap[i].keys.len() { if r.heap[i].keys[k] == key { r.heap[i].list[k] = held; return } }
+    r.heap[i].keys.push(move key)
+    r.heap[i].list.push(held)
+}
+
+pub fn Run.member(mut r: Run, doc: Doc, me: Prop, v: Val, name: str) -> Val fails { Fault } {
+    let .Cell(i) = v else { return if v is .Undefined || v is .Null { r.oops<Val>("reads `$name` of nothing")? } else { .Undefined } }
+    match r.heap[i].kind {
+        .Host => { let h = r.heap[i].host.clone(); r.host_member(doc, me, h, name)? },
+        .Dict => {
+            for k in 0..r.heap[i].keys.len() { if r.heap[i].keys[k] == name { return r.heap[i].list[k] } }
+            .Undefined
+        },
+        .List => if name == "length" { .Num(r.heap[i].list.len().to_f64()) } else { .Undefined },
+        .Str => if name == "length" { .Num(codes_of(r.heap[i].text).len().to_f64()) } else if name == "value" { v } else { .Undefined },
+        .Native => {
+            if r.heap[i].text != "Math" { return .Undefined }
+            match name {
+                "PI" => .Num(std.f64.PI), "E" => .Num(std.f64.exp(1.0)), "SQRT2" => .Num(std.f64.sqrt(2.0)), "SQRT1_2" => .Num(std.f64.sqrt(0.5)),
+                "LN2" => .Num(std.f64.ln(2.0)), "LN10" => .Num(std.f64.ln(10.0)),
+                _ => r.native("Math.$name")?,
+            }
+        },
+        _ => .Undefined,
+    }
+}
+
+// Calls.
+
+pub fn Run.call(mut r: Run, doc: Doc, me: Prop, i: u64) -> Val fails { Fault } {
+    let n = doc.scripts[r.at.script].nodes[i]
+    let c = doc.scripts[r.at.script].nodes[n.a]
+    if c.op == .Name && r.find(c.text) is .None {
+        let args: Vec<Val> = []
+        for k in n.kids { args.push(r.value(doc, me, k)?) }
+        return r.built_in(doc, me, c.text, args)?
+    }
+    if c.op == .Member {
+        let on = r.eval(doc, me, c.a)?
+        let args: Vec<Val> = []
+        for k in n.kids { args.push(r.value(doc, me, k)?) }
+        return r.method(doc, me, on, c.text, args)?
+    }
+    let f = r.eval(doc, me, n.a)?
+    let args: Vec<Val> = []
+    for k in n.kids { args.push(r.value(doc, me, k)?) }
+    r.apply(doc, me, f, args)?
+}
+
+pub fn Run.apply(mut r: Run, doc: Doc, me: Prop, f: Val, args: [Val]) -> Val fails { Fault } {
+    let .Cell(i) = f else { return r.oops<Val>("calls something that is not a function")? }
+    if r.heap[i].kind == .Native { let name = r.heap[i].text.clone(); return r.built_in(doc, me, name, args)? }
+    if r.heap[i].kind == .Host { let h = r.heap[i].host.clone(); return r.host_call(doc, me, h, args)? }
+    if r.heap[i].kind != .Func { return r.oops<Val>("calls something that is not a function")? }
+    let n = doc.scripts[r.at.script].nodes[r.heap[i].node]
+    let back = r.at.scope
+    r.push_scope(r.heap[i].scope, true)
+    for k in 0..n.kids.len() {
+        let p = doc.scripts[r.at.script].nodes[n.kids[k]]
+        let v: Val = if k < args.len() { args[k] } else { .Undefined }
+        if v is .Undefined && p.a > 0 { v = r.value(doc, me, p.a)? }
+        r.define(p.text, v, true)
+    }
+    let out: Val = match r.exec(doc, me, n.a)? { .Return(v) => v, _ => .Undefined }
+    r.at.scope = back
+    out
+}
+
+pub fn Run.method(mut r: Run, doc: Doc, me: Prop, on: Val, name: str, args: [Val]) -> Val fails { Fault } {
+    let v = on
+    if v is .Cell(i) {
+        if r.heap[i].kind == .Host {
+            let h = r.heap[i].host.clone()
+            return r.host_method(doc, me, h, name, args)?
+        }
+        if r.heap[i].kind == .Native && r.heap[i].text == "Math" { return r.math(name, args)? }
+        if r.heap[i].kind == .Native { return r.built_in(doc, me, "${r.heap[i].text}.$name", args)? }
+        if r.heap[i].kind == .Dict {
+            let f = r.member(doc, me, v, name)?
+            return r.apply(doc, me, f, args)?
+        }
+        if r.heap[i].kind == .List { return r.list_method(doc, me, i, name, args)? }
+        if r.heap[i].kind == .Str { return r.text_method(i, name, args)? }
+        if r.heap[i].kind == .Path { return r.path_method(i, name, args)? }
+    }
+    if name == "toFixed" { return r.str(fixed_text(r.number(v), if args.len() > 0 { r.number(args[0]) } else { 0.0 }))? }
+    if name == "toString" { return r.str(r.to_text(v))? }
+    r.oops<Val>("calls `$name`, which does not exist here")?
+}
+
+/// `x` with exactly `digits` decimals.
+priv fn fixed_text(x: f64, digits: f64) -> str {
+    let n = std.num.clamp<f64>(digits, 0.0, 15.0).to_u64()
+    if !x.is_finite() || std.f64.abs(x) > 1e15 { return number_text(x) }
+    let scale: f64 = 1.0
+    for _ in 0..n { scale = scale * 10.0 }
+    let whole = std.f64.floor(std.f64.abs(x) * scale + 0.5)
+    if whole > 9e18 { return number_text(x) }
+    let digits_text = "${whole.to_u64()}"
+    while digits_text.len() <= n { digits_text = "0$digits_text" }
+    let cut = digits_text.len() - n
+    let sign = if x < 0.0 && whole > 0.0 { "-" } else { "" }
+    if n == 0 { "$sign$digits_text" } else { "$sign${digits_text[0..cut]}.${digits_text[cut..digits_text.len()]}" }
+}
+
+pub fn Run.arg(r: Run, args: [Val], i: u64, fallback: f64) -> f64 {
+    if i >= args.len() || args[i] is .Undefined { fallback } else { r.number(args[i]) }
+}
+
+/// A position counted from the end when it is negative.
+priv fn slot(x: f64, len: u64) -> u64 {
+    if x != x { return 0 }
+    let n = len.to_f64()
+    std.num.clamp<f64>(std.f64.trunc(if x < 0.0 { x + n } else { x }), 0.0, n).to_u64()
+}
+
+pub fn Run.list_method(mut r: Run, doc: Doc, me: Prop, i: u64, name: str, args: [Val]) -> Val fails { Fault } {
+    let n = r.heap[i].list.len()
+    match name {
+        "push" => { for a in args { r.heap[i].list.push(a) }; .Num(r.heap[i].list.len().to_f64()) },
+        "pop" => r.heap[i].list.pop() catch { _ => .Undefined },
+        "shift" => {
+            if n == 0 { return .Undefined }
+            let first = r.heap[i].list[0]
+            let rest = r.heap[i].list.view_of()[1..n].to_vec()
+            r.heap[i].list = move rest
+            first
+        },
+        "unshift" => {
+            let all = args.to_vec()
+            for v in r.heap[i].list { all.push(v) }
+            r.heap[i].list = move all
+            .Num(r.heap[i].list.len().to_f64())
+        },
+        "slice" => {
+            let from = slot(r.arg(args, 0, 0.0), n)
+            let to = slot(r.arg(args, 1, n.to_f64()), n)
+            let part = if from < to { r.heap[i].list.view_of()[from..to].to_vec() } else { [] }
+            r.list(move part)?
+        },
+        "concat" => {
+            let all = r.heap[i].list.clone()
+            for a in args {
+                if r.is_kind(a, .List) { if a is .Cell(k) { for v in r.heap[k].list { all.push(v) } } } else { all.push(a) }
+            }
+            r.list(move all)?
+        },
+        "reverse" => { let all = r.heap[i].list.clone(); for k in 0..n { r.heap[i].list[k] = all[n - 1 - k] }; .Cell(i) },
+        "join" => { let gap = if args.len() > 0 { r.to_text(args[0]) } else { "," }; r.str(r.joined(i, gap))? },
+        "toString" => r.str(r.joined(i, ","))?,
+        "indexOf" => {
+            for k in 0..n { if args.len() > 0 && r.same(r.heap[i].list[k], args[0]) { return .Num(k.to_f64()) } }
+            .Num(-1.0)
+        },
+        "includes" => {
+            for k in 0..n { if args.len() > 0 && r.same(r.heap[i].list[k], args[0]) { return .Bool(true) } }
+            .Bool(false)
+        },
+        "map" | "filter" | "forEach" | "some" | "every" | "find" | "findIndex" => {
+            if args.len() == 0 { return r.oops<Val>("calls `$name` without a function")? }
+            let out: Vec<Val> = []
+            for k in 0..n {
+                if k >= r.heap[i].list.len() { break }
+                let v = r.heap[i].list[k]
+                let got = r.apply(doc, me, args[0], [v, .Num(k.to_f64()), .Cell(i)])?
+                let yes = r.truthy(got)
+                match name {
+                    "map" => out.push(got),
+                    "filter" => { if yes { out.push(v) } },
+                    "some" => { if yes { return .Bool(true) } },
+                    "every" => { if !yes { return .Bool(false) } },
+                    "find" => { if yes { return v } },
+                    "findIndex" => { if yes { return .Num(k.to_f64()) } },
+                    _ => {},
+                }
+            }
+            match name {
+                "map" | "filter" => r.list(move out)?,
+                "some" => .Bool(false),
+                "every" => .Bool(true),
+                "findIndex" => .Num(-1.0),
+                _ => .Undefined,
+            }
+        },
+        "reduce" => {
+            if args.len() == 0 || (args.len() == 1 && n == 0) { return r.oops<Val>("calls `reduce` on nothing")? }
+            let sum = if args.len() > 1 { args[1] } else { r.heap[i].list[0] }
+            for k in (if args.len() > 1 { 0u64 } else { 1u64 })..n { sum = r.apply(doc, me, args[0], [sum, r.heap[i].list[k], .Num(k.to_f64())])? }
+            sum
+        },
+        "sort" => {
+            // Insertion sort: short lists, and the order may come from the script.
+            let all = r.heap[i].list.clone()
+            for k in 1..std.num.max<u64>(n, 1) {
+                let v = all[k]
+                let at = k
+                while at > 0 {
+                    let first = if args.len() > 0 { let c = r.apply(doc, me, args[0], [all[at - 1], v])?; r.number(c) > 0.0 } else { r.to_text(all[at - 1]) > r.to_text(v) }
+                    if !first { break }
+                    all[at] = all[at - 1]
+                    at -= 1
+                }
+                all[at] = v
+            }
+            r.heap[i].list = move all
+            .Cell(i)
+        },
+        _ => r.oops<Val>("calls `$name` on a list, which is not supported")?,
+    }
+}
+
+pub fn Run.text_method(mut r: Run, i: u64, name: str, args: [Val]) -> Val fails { Fault } {
+    let s = r.heap[i].text.clone()
+    let codes = codes_of(s)
+    let n = codes.len()
+    match name {
+        "toString" | "valueOf" => .Cell(i),
+        "toUpperCase" => r.str(s.upper())?,
+        "toLowerCase" => r.str(s.lower())?,
+        "trim" => r.str(s.trim().clone())?,
+        "charAt" => { let at = r.arg(args, 0, 0.0); r.str(if at >= 0.0 && at < n.to_f64() { text_from(codes[at.to_u64()..at.to_u64() + 1]) } else { "" })? },
+        "charCodeAt" => { let at = r.arg(args, 0, 0.0); .Num(if at >= 0.0 && at < n.to_f64() { codes[at.to_u64()].to_f64() } else { std.f64.NAN }) },
+        "substr" => {
+            let from = slot(r.arg(args, 0, 0.0), n)
+            let count = std.num.clamp<f64>(r.arg(args, 1, n.to_f64()), 0.0, (n - from).to_f64()).to_u64()
+            r.str(text_from(codes[from..from + count]))?
+        },
+        "substring" => {
+            let a = slot(std.num.max<f64>(r.arg(args, 0, 0.0), 0.0), n)
+            let b = slot(std.num.max<f64>(r.arg(args, 1, n.to_f64()), 0.0), n)
+            r.str(text_from(codes[std.num.min<u64>(a, b)..std.num.max<u64>(a, b)]))?
+        },
+        "slice" => {
+            let a = slot(r.arg(args, 0, 0.0), n)
+            let b = slot(r.arg(args, 1, n.to_f64()), n)
+            r.str(if a < b { text_from(codes[a..b]) } else { "" })?
+        },
+        "split" => {
+            let out: Vec<Val> = []
+            if args.len() == 0 { return r.list([.Cell(i)])? }
+            let gap = r.to_text(args[0])
+            if gap == "" { for k in 0..n { out.push(r.str(text_from(codes[k..k + 1]))?) } }
+            else { for part in s.split(gap) { out.push(r.str(part.clone())?) } }
+            r.list(move out)?
+        },
+        "indexOf" | "includes" | "startsWith" | "endsWith" => {
+            let what = if args.len() > 0 { r.to_text(args[0]) } else { "undefined" }
+            if name == "startsWith" { return .Bool(s.starts_with(what)) }
+            if name == "endsWith" { return .Bool(s.ends_with(what)) }
+            let at = s.find(what) ?? { return if name == "indexOf" { .Num(-1.0) } else { .Bool(false) } }
+            if name == "includes" { .Bool(true) } else { .Num(codes_of(s[0..at]).len().to_f64()) }
+        },
+        "replace" | "replaceAll" => {
+            if args.len() < 2 { return .Cell(i) }
+            let what = r.to_text(args[0])
+            let with = r.to_text(args[1])
+            if what == "" { return .Cell(i) }
+            if name == "replaceAll" { return r.str(s.replace(what, with))? }
+            let at = s.find(what) ?? { return .Cell(i) }
+            r.str("${s[0..at]}$with${s[at + what.len()..s.len()]}")?
+        },
+        "concat" => { let out = s.clone(); for a in args { out.push(r.to_text(a)) }; r.str(move out)? },
+        "repeat" => {
+            let times = std.num.clamp<f64>(r.arg(args, 0, 0.0), 0.0, 10_000.0).to_u64()
+            let out = ""
+            for _ in 0..times { out.push(s) }
+            r.str(move out)?
+        },
+        "padStart" | "padEnd" => {
+            let want = std.num.clamp<f64>(r.arg(args, 0, 0.0), 0.0, 10_000.0).to_u64()
+            let with = if args.len() > 1 { r.to_text(args[1]) } else { " " }
+            let fill = ""
+            let units = codes_of(with)
+            if units.len() > 0 { for k in n..std.num.max<u64>(want, n) { fill.push(text_from([units[(k - n) % units.len()]])) } }
+            r.str(if name == "padStart" { "$fill$s" } else { "$s$fill" })?
+        },
+        _ => r.oops<Val>("calls `$name` on a text, which is not supported")?,
+    }
+}
+
+priv fn text_from(codes: [u32]) -> str {
+    let out = ""
+    for c in codes { out.push(std.text.from_scalar(c)) }
+    out
+}
+
+priv fn codes_of(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() { let code: u32 = c; out.push(code) }
+    out
+}
+
+pub fn Run.path_method(mut r: Run, i: u64, name: str, args: [Val]) -> Val fails { Fault } {
+    let _ = args
+    let at: u64 = match name {
+        "points" => 0,
+        "inTangents" => 2,
+        "outTangents" => 4,
+        "isClosed" => return .Bool(r.heap[i].closed),
+        _ => return r.oops<Val>("calls `$name` on a path, which is not supported")?,
+    }
+    let v = r.heap[i].path.clone()
+    let out: Vec<Val> = []
+    for k in 0..v.len() / 6 { out.push(r.nums([v[k * 6 + at], v[k * 6 + at + 1]])?) }
+    r.list(move out)?
+}
+
+pub fn Run.math(mut r: Run, name: str, args: [Val]) -> Val fails { Fault } {
+    let x = r.arg(args, 0, std.f64.NAN)
+    let y = r.arg(args, 1, std.f64.NAN)
+    .Num(match name {
+        "sin" => std.f64.sin(x), "cos" => std.f64.cos(x), "tan" => std.f64.tan(x),
+        "asin" => std.f64.asin(x), "acos" => std.f64.acos(x), "atan" => std.f64.atan(x), "atan2" => std.f64.atan2(x, y),
+        "sqrt" => std.f64.sqrt(x), "cbrt" => (if x < 0.0 { -1.0 } else { 1.0 }) * std.f64.pow(std.f64.abs(x), 1.0 / 3.0),
+        "exp" => std.f64.exp(x), "log" => std.f64.ln(x), "log10" => std.f64.ln(x) / std.f64.ln(10.0), "log2" => std.f64.ln(x) / std.f64.ln(2.0),
+        "pow" => std.f64.pow(x, y), "floor" => std.f64.floor(x), "ceil" => std.f64.ceil(x), "trunc" => std.f64.trunc(x),
+        "round" => std.f64.floor(x + 0.5), "abs" => std.f64.abs(x),
+        "sign" => if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x },
+        "random" => r.roll(),
+        "hypot" => { let sum: f64 = 0.0; for a in args { sum += r.number(a) * r.number(a) }; std.f64.sqrt(sum) },
+        "min" | "max" => {
+            let best = if name == "min" { std.f64.INFINITY } else { -std.f64.INFINITY }
+            for a in args {
+                let v = r.number(a)
+                if v != v { return .Num(v) }
+                if (name == "min" && v < best) || (name == "max" && v > best) { best = v }
+            }
+            best
+        },
+        _ => return r.oops<Val>("calls `Math.$name`, which is not supported")?,
+    })
+}
+
+// Chance. The same file always gives the same numbers, but not those of After Effects.
+
+@overflow(wrap)
+priv fn mix_bits(x: u64) -> u64 {
+    let z = x + 0x9E37_79B9_7F4A_7C15u64
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+/// From 0 up to 1.
+priv fn chance(seed: u64, i: u64) -> f64 { (mix_bits(mix_bits(seed) ^ i) >> 11u64).to_f64() / 9007199254740992.0 }
+
+pub fn Run.roll(mut r: Run) -> f64 {
+    r.at.dice += 1
+    let frame = if r.at.timeless { 0u64 } else { (std.f64.abs(r.at.t) * 100.0).to_u64() + 1 }
+    chance(r.at.seed ^ mix_bits(frame), r.at.dice)
+}
+
+/// Smooth noise between -1 and 1, with a new direction at every whole `x`.
+priv fn drift(seed: u64, x: f64) -> f64 {
+    let base = std.f64.floor(x)
+    let at = (std.num.clamp<f64>(base, -1e12, 1e12) + 1e12).to_u64()
+    let f = x - base
+    let k = f * f * (3.0 - 2.0 * f)
+    mix(chance(seed, at), chance(seed, at + 1), k) * 2.0 - 1.0
+}

@@ -1,5 +1,6 @@
-The files `adrock.json`, `bodymovin.json`, `gatin.json` and `happy2016.json` come from the demos in
-https://github.com/airbnb/lottie-web and are used under its license:
+The files `adrock.json`, `bodymovin.json` and `gatin.json` come from the demos in
+https://github.com/airbnb/lottie-web. `happy2027.json` is a changed copy of another one, with a new year
+in it. All four are used under this license:
 
 The MIT License (MIT)
 
@@ -22,5 +23,5 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-The letters in `text.json` and `promo.json` are outlines from Liberation Sans, Copyright (c) 2012 Red Hat, Inc., with
+The letters in `text.json`, `promo.json` and `expressions.json` are outlines from Liberation Sans, Copyright (c) 2012 Red Hat, Inc., with
 Reserved Font Name Liberation, under the [SIL Open Font License 1.1](https://openfontlicense.org).

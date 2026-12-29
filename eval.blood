@@ -81,6 +81,7 @@ priv fn along(k: Key, f: f64) -> Vec<f64> {
 
 /// The value of `p` at composition time `t`, in frames.
 pub fn Prop.at(p: Prop, t: f64) -> Vec<f64> {
+    if p.now.len() > 0 { return p.now.clone() }
     let n = p.keys.len()
     if n == 0 { return p.fixed.clone() }
     if t <= p.keys[0].t || n == 1 { return p.keys[0].s.clone() }
@@ -104,12 +105,14 @@ pub fn Prop.at(p: Prop, t: f64) -> Vec<f64> {
 }
 
 pub fn Prop.num(p: Prop, t: f64) -> f64 {
+    if p.now.len() > 0 { return p.now[0] }
     if p.keys.len() == 0 { return pick(p.fixed, 0, 0.0) }
     let v = p.at(t)
     pick(v, 0, 0.0)
 }
 
 pub fn Prop.xy(p: Prop, t: f64) -> (f64, f64) {
+    if p.now.len() > 0 { return (p.now[0], pick(p.now, 1, 0.0)) }
     if p.keys.len() == 0 { return (pick(p.fixed, 0, 0.0), pick(p.fixed, 1, 0.0)) }
     let v = p.at(t)
     (pick(v, 0, 0.0), pick(v, 1, 0.0))

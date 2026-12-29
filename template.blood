@@ -98,6 +98,7 @@ priv fn text_in(mut list: Vec<Layer>, name: str, text: str, room: f64) -> bool {
 /// Replaces the text of every text layer called `name`. Text that is too long shrinks to fit its
 /// box, or the canvas without one. False when there is no such layer.
 pub fn Doc.set_text(mut d: Doc, name: str, text: str) -> bool {
+    d.edits += 1
     let room = d.w.to_f64()
     let hit = text_in(mut d.layers, name, text, room)
     for a in mut d.assets {
@@ -120,7 +121,7 @@ priv fn color_in(mut list: Vec<Layer>, name: str, color: [f64]) -> bool {
 
 priv fn color_items(mut items: Vec<Item>, color: [f64]) {
     for it in mut items {
-        if it.kind == .Fill && it.gradient == 0 { it.color = Prop { keys: [], fixed: [color[0], color[1], color[2]] } }
+        if it.kind == .Fill && it.gradient == 0 { it.color = Prop.fixed_at([color[0], color[1], color[2]]) }
         color_items(mut it.kids, color)
     }
 }
@@ -137,6 +138,7 @@ pub fn parse_color(s: str) -> Option<Vec<f64>> {
 
 /// Recolors the plain fills of every shape or solid layer called `name`.
 pub fn Doc.set_color(mut d: Doc, name: str, color: [f64]) -> bool {
+    d.edits += 1
     if color.len() < 3 { return false }
     let hit = color_in(mut d.layers, name, color)
     for a in mut d.assets { if color_in(mut a.layers, name, color) { hit = true } }
@@ -159,7 +161,7 @@ priv fn image_in(mut list: Vec<Layer>, name: str, id: str, mut shape: (f64, f64)
 pub fn Doc.replace_image(mut d: Doc, name: str, bytes: [u8]) -> Option<str> {
     let sizes: Vec<(str, f64, f64)> = [(a.id.clone(), a.w, a.h) for a in d.assets]
     let id = "replaced:$name"
-    let fresh = Asset { id: id.clone(), layers: [], w: 0.0, h: 0.0, path: "", mips: [] }
+    let fresh = Asset { id: id.clone(), name: "", layers: [], w: 0.0, h: 0.0, path: "", mips: [] }
     if !fresh.load(bytes) { return .Some("is not a PNG, JPEG or WebP image") }
     let shape: (f64, f64) = (0.0, 0.0)
     let hit = image_in(mut d.layers, name, id, mut shape, sizes)

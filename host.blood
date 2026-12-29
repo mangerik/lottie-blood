@@ -1,0 +1,760 @@
+/// What expressions can see and call: properties, layers, compositions and After Effects' own functions.
+namespace lottie
+
+/// A name without spaces, capitals or punctuation, so `Stroke Width` is `strokewidth`.
+priv fn slug(name: str) -> str {
+    let out = ""
+    let s = name.lower()
+    for i in 0..s.len() { let b = s.byte(i); if (b >= 'a' && b <= 'z') || is_digit(b) { out.push(s[i..i + 1]) } }
+    match out {
+        "adbetransformgroup" => "transform", "adberootvectorsgroup" | "contents" => "content", "adbeeffectparade" | "effects" => "effect",
+        "adbemaskparade" | "masks" => "mask", "adbetextproperties" => "text", "adbeposition" => "position", "adbescale" => "scale",
+        "adbeanchorpoint" => "anchorpoint", "adbeopacity" => "opacity", "adberotatez" | "zrotation" => "rotation", "adberotatex" => "xrotation",
+        "adberotatey" => "yrotation", "adbeorientation" => "orientation", _ => out.clone(),
+    }
+}
+
+pub fn Doc.layer_count(d: Doc, comp: u64) -> u64 { d.comp_layers(comp).len() }
+
+pub fn Xform.field(x: Xform, name: str) -> Option<view Prop> from { x } {
+    match name {
+        "anchorpoint" => .Some(x.anchor),
+        "position" => .Some(x.pos),
+        "scale" => .Some(x.scale),
+        "rotation" => .Some(x.rot),
+        "opacity" => .Some(x.opacity),
+        "xposition" => .Some(x.px),
+        "yposition" => .Some(x.py),
+        "zposition" => .Some(x.pz),
+        "xrotation" => .Some(x.rot_x),
+        "yrotation" => .Some(x.rot_y),
+        "orientation" => .Some(x.orient),
+        "skew" => .Some(x.skew),
+        "skewaxis" => .Some(x.skew_axis),
+        "startopacity" => .Some(x.opacity),
+        _ => .None,
+    }
+}
+
+pub fn Item.field(it: Item, name: str) -> Option<view Prop> from { it } {
+    match name {
+        "path" => .Some(it.path),
+        "size" => .Some(it.size),
+        "position" => .Some(it.pos),
+        "roundness" | "radius" => .Some(it.round),
+        "points" => .Some(it.points),
+        "rotation" => .Some(it.rot),
+        "innerradius" => .Some(it.inner_r),
+        "outerradius" => .Some(it.outer_r),
+        "innerroundness" => .Some(it.inner_round),
+        "outerroundness" => .Some(it.round),
+        "color" => .Some(it.color),
+        "opacity" => .Some(it.opacity),
+        "strokewidth" => .Some(it.width),
+        "start" => .Some(it.start),
+        "end" => .Some(it.end),
+        "offset" => .Some(it.offset),
+        "copies" => .Some(it.copies),
+        "startpoint" => .Some(it.g_start),
+        "endpoint" => .Some(it.g_end),
+        _ => .None,
+    }
+}
+
+priv fn item_in(items: [Item], path: [u64]) -> Option<view Item> from { items } {
+    if path.len() == 0 || path[0] >= items.len() { return .None }
+    if path.len() == 1 { return .Some(items[path[0]]) }
+    item_in(items[path[0]].kids, path[1..path.len()])
+}
+
+priv fn control_of(e: Effect, i: u64) -> Option<view Prop> from { e } { if i < e.values.len() { .Some(e.values[i]) } else { .None } }
+
+/// The property that `h` stands for.
+pub fn Layer.prop_of(l: Layer, h: Host) -> Option<view Prop> from { l } {
+    // The first letter of `field` says where to look.
+    let name = h.field[1..h.field.len()]
+    let kind = h.field.byte(0)
+    if kind == 't' { return l.tr.field(name) }
+    if kind == 'e' { return control_of(l.effects[h.path[0]], h.path[1]) }
+    if kind == 'm' { return if name == "maskopacity" { .Some(l.masks[h.path[0]].opacity) } else { .Some(l.masks[h.path[0]].path) } }
+    if kind == 'r' { return .Some(l.remap) }
+    if kind == 'z' { return .Some(l.zoom) }
+    let .Some(it) = item_in(l.items, h.path) else { return .None }
+    if kind == 'g' { it.tr.field(name) } else { it.field(name) }
+}
+
+/// The value of another property at `t`, with its script if it has one.
+pub fn Run.numbers_of(mut r: Run, doc: Doc, h: Host, t: f64) -> Vec<f64> fails { Fault } {
+    let l = doc.comp_layers(h.comp)[h.layer]
+    if h.field == "tposition" && l.tr.split {
+        let v: Vec<f64> = [pick(r.driven(doc, h.comp, h.layer, l.tr.px, t), 0, 0.0), pick(r.driven(doc, h.comp, h.layer, l.tr.py, t), 0, 0.0)]
+        if l.is_3d { v.push(pick(r.driven(doc, h.comp, h.layer, l.tr.pz, t), 0, 0.0)) }
+        return v
+    }
+    let .Some(p) = doc.comp_layers(h.comp)[h.layer].prop_of(h) else { return r.oops<Vec<f64>>("reads a property that is not supported")? }
+    let v = r.driven(doc, h.comp, h.layer, p, t)
+    if p.unit != 1.0 { for x in mut v { x = x / p.unit } }
+    v
+}
+
+pub fn Run.read(mut r: Run, doc: Doc, me: Prop, h: Host, t: f64) -> Val fails { Fault } {
+    let _ = me
+    let v = r.numbers_of(doc, h, t)?
+    if doc.comp_layers(h.comp)[h.layer].prop_of(h) is .Some(p) { if p.is_path { return r.path(move v, p.closed)? } }
+    if v.len() == 0 { return .Undefined }
+    r.packed(v)?
+}
+
+pub fn Host.to(h: Host, role: Role, field: str) -> Host { Host { role, comp: h.comp, layer: h.layer, path: h.path.clone(), field: field.clone() } }
+
+pub fn Host.down(h: Host, role: Role, i: u64, field: str) -> Host {
+    let path = h.path.clone()
+    path.push(i)
+    Host { role, comp: h.comp, layer: h.layer, path: move path, field: field.clone() }
+}
+
+pub fn Run.layer_host(r: Run) -> Host { Host { role: .Layer, comp: r.at.comp, layer: r.at.layer, path: [], field: "" } }
+pub fn Run.own_host(r: Run) -> Host { Host { role: .Own, comp: r.at.comp, layer: r.at.layer, path: [], field: "" } }
+
+/// A name the script did not define itself.
+pub fn Run.global(mut r: Run, doc: Doc, me: Prop, name: str) -> Val fails { Fault } {
+    match name {
+        "time" => .Num(r.at.t / doc.fps),
+        "value" => {
+            let script = doc.comp_layers(r.at.comp)[r.at.layer].text.script
+            if script == r.at.script + 1 { let s = r.text_now(doc, r.at.comp, r.at.layer, doc.comp_layers(r.at.comp)[r.at.layer].text, r.at.t); return r.str(move s)? }
+            r.own(me, r.at.t)?
+        },
+        "Math" => r.native("Math")?,
+        "thisProperty" => r.host(r.own_host())?,
+        "thisLayer" => r.host(r.layer_host())?,
+        "thisComp" => r.host(Host { role: .Comp, comp: r.at.comp, layer: 0, path: [], field: "" })?,
+        "NaN" => .Num(std.f64.NAN),
+        "Infinity" => .Num(std.f64.INFINITY),
+        "numKeys" | "velocity" | "speed" => r.host_member(doc, me, r.own_host(), name)?,
+        "colorDepth" => .Num(8.0),
+        "transform" | "position" | "rotation" | "scale" | "opacity" | "anchorPoint" | "index" | "inPoint" | "outPoint" | "startTime" | "name"
+            | "width" | "height" | "parent" | "hasParent" | "active" | "enabled" | "text" | "content" | "effect" | "mask" | "source"
+            | "toComp" | "fromComp" | "toWorld" | "fromWorld" | "fromCompToSurface" | "sourceRectAtTime" | "timeRemap" | "marker" => {
+            r.host_member(doc, me, r.layer_host(), name)?
+        },
+        _ => if is_built_in(name) { r.native(name)? } else { r.oops<Val>("uses `$name`, which is not defined")? },
+    }
+}
+
+priv fn is_built_in(name: str) -> bool {
+    match name {
+        "loopOut" | "loop_out" | "loopIn" | "loop_in" | "loopOutDuration" | "loopInDuration" | "valueAtTime" | "velocityAtTime" | "speedAtTime"
+            | "key" | "nearestKey" | "wiggle" | "smooth" | "linear" | "ease" | "easeIn" | "easeOut" | "clamp" | "random" | "gaussRandom" | "seedRandom" | "noise"
+            | "add" | "sub" | "mul" | "div" | "mod" | "$$bm_sum" | "$$bm_sub" | "$$bm_mul" | "$$bm_div" | "$$bm_mod" | "$$bm_neg" | "sum"
+            | "length" | "normalize" | "dot" | "cross" | "lookAt" | "degreesToRadians" | "radiansToDegrees" | "degrees_to_radians" | "radians_to_degrees"
+            | "rgbToHsl" | "hslToRgb" | "hexToRgb" | "timeToFrames" | "framesToTime" | "posterizeTime" | "createPath" | "comp"
+            | "parseInt" | "parseFloat" | "Number" | "String" | "Boolean" | "Array" | "Object" | "Error" | "isNaN" | "isFinite" | "$$bm_isInstanceOfArray" => true,
+        _ => false,
+    }
+}
+
+pub fn Run.host_member(mut r: Run, doc: Doc, me: Prop, h: Host, name: str) -> Val fails { Fault } {
+    let key = slug(name)
+    match h.role {
+        .Comp => match name {
+            "width" => .Num(if h.comp == 0 { doc.w.to_f64() } else { doc.assets[h.comp - 1].w }),
+            "height" => .Num(if h.comp == 0 { doc.h.to_f64() } else { doc.assets[h.comp - 1].h }),
+            "duration" => .Num((doc.op - doc.ip) / doc.fps),
+            "frameDuration" => .Num(1.0 / doc.fps),
+            "frameRate" => .Num(doc.fps),
+            "displayStartTime" => .Num(0.0),
+            "pixelAspect" => .Num(1.0),
+            "numLayers" => .Num(doc.layer_count(h.comp).to_f64()),
+            "name" => r.str(if h.comp == 0 { "" } else { doc.assets[h.comp - 1].name.clone() })?,
+            "activeCamera" => {
+                if camera_of(doc.comp_layers(h.comp).view_of(), r.at.t) is .Some(i) { return r.host(Host { role: .Layer, comp: h.comp, layer: i, path: [], field: "" })? }
+                .Null
+            },
+            _ => r.oops<Val>("reads `$name` of a composition, which is not supported")?,
+        },
+        .Layer => {
+            let l = doc.comp_layers(h.comp)[h.layer]
+            match key {
+                "transform" => return r.host(h.to(.Transform, ""))?,
+                "content" => return r.host(h.to(.Contents, ""))?,
+                "effect" => return r.host(h.to(.Effects, ""))?,
+                "mask" => return r.host(h.to(.Masks, ""))?,
+                "text" => return r.host(h.to(.Text, ""))?,
+                "index" => return .Num(l.ind.to_f64()),
+                "name" => return r.str(l.name.clone())?,
+                "inpoint" => return .Num(l.ip / doc.fps),
+                "outpoint" => return .Num(l.op / doc.fps),
+                "starttime" => return .Num(l.st / doc.fps),
+                "hasparent" => return .Bool(l.parent >= 0),
+                "enabled" => return .Bool(!l.hidden),
+                "active" => return .Bool(!l.hidden && r.at.t >= l.ip && r.at.t < l.op),
+                "parent" => {
+                    if index_of(doc.comp_layers(h.comp).view_of(), l.parent) is .Some(i) { return r.host(Host { role: .Layer, comp: h.comp, layer: i, path: [], field: "" })? }
+                    return .Null
+                },
+                "width" | "height" => {
+                    if l.ty == 2 { for a in doc.assets { if a.id == l.asset { return .Num(if key == "width" { a.w } else { a.h }) } } }
+                    if l.ty == 0 || l.ty == 1 { return .Num(if key == "width" { l.w } else { l.h }) }
+                    return .Num(if h.comp == 0 { if key == "width" { doc.w.to_f64() } else { doc.h.to_f64() } } else if key == "width" { doc.assets[h.comp - 1].w } else { doc.assets[h.comp - 1].h })
+                },
+                "timeremap" => return r.host(h.to(.Prop, "rremap"))?,
+                "zoom" => return r.host(h.to(.Prop, "zzoom"))?,
+                _ => {},
+            }
+            if l.tr.field(key) is .Some(_) { return r.host(h.to(.Prop, "t$key"))? }
+            // A function of the layer, kept for a later call.
+            if name == "toComp" || name == "fromComp" || name == "toWorld" || name == "fromWorld" || name == "fromCompToSurface" || name == "sourceRectAtTime" { return r.native(name)? }
+            r.oops<Val>("reads `$name` of a layer, which is not supported")?
+        },
+        .Transform => {
+            let l = doc.comp_layers(h.comp)[h.layer]
+            if l.tr.field(key) is .Some(_) { return r.host(h.to(.Prop, "t$key"))? }
+            r.oops<Val>("reads `$name` of a transform, which is not supported")?
+        },
+        .ItemTransform => {
+            if doc.comp_layers(h.comp)[h.layer].tr.field(key) is .Some(_) { return r.host(h.to(.Prop, "g$key"))? }
+            r.oops<Val>("reads `$name` of a transform, which is not supported")?
+        },
+        .Text => {
+            if key == "sourcetext" {
+                let s = r.text_now(doc, h.comp, h.layer, doc.comp_layers(h.comp)[h.layer].text, r.at.t)
+                return r.str(move s)?
+            }
+            r.oops<Val>("reads `$name` of a text, which is not supported")?
+        },
+        .Mask => {
+            if key == "maskpath" || key == "maskopacity" { return r.host(h.to(.Prop, "m$key"))? }
+            r.oops<Val>("reads `$name` of a mask, which is not supported")?
+        },
+        .Effect => { let i = r.str(name.clone())?; r.host_call(doc, me, h, [i])? },
+        .Contents => if key == "numproperties" { .Num(r.items_at(doc, h).to_f64()) } else { r.oops<Val>("reads `$name` of a group, which is not supported")? },
+        .Item => {
+            let .Some(it) = item_in(doc.comp_layers(h.comp)[h.layer].items, h.path) else { return .Undefined }
+            if key == "name" { return r.str(it.name.clone())? }
+            if key == "transform" { return r.host(h.to(.ItemTransform, ""))? }
+            if key == "content" { return r.host(h.to(.Contents, ""))? }
+            if it.field(key) is .Some(_) { return r.host(h.to(.Prop, "i$key"))? }
+            r.oops<Val>("reads `$name` of a shape, which is not supported")?
+        },
+        .Prop | .Own => {
+            let own = h.role == .Own
+            match name {
+                "value" => return if own { r.own(me, r.at.t)? } else { r.read(doc, me, h, r.at.t)? },
+                "velocity" | "speed" => return r.speed(doc, me, h, r.at.t, name == "speed")?,
+                "numKeys" => return .Num(if own { me.keys.len() } else if doc.comp_layers(h.comp)[h.layer].prop_of(h) is .Some(p) { p.keys.len() } else { 0 }.to_f64()),
+                "length" => { let v = if own { r.own(me, r.at.t)? } else { r.read(doc, me, h, r.at.t)? }; return .Num(r.vector(v).len().to_f64()) },
+                _ => {},
+            }
+            r.oops<Val>("reads `$name` of a property, which is not supported")?
+        },
+        _ => r.oops<Val>("reads `$name`, which is not supported")?,
+    }
+}
+
+pub fn Run.items_at(r: Run, doc: Doc, h: Host) -> u64 {
+    let _ = r
+    let items = doc.comp_layers(h.comp)[h.layer].items
+    if h.path.len() == 0 { return items.len() }
+    if item_in(items, h.path) is .Some(it) { it.kids.len() } else { 0 }
+}
+
+/// Finds a child by name, or by a number that starts at 1.
+pub fn Run.pick_one(r: Run, v: Val, count: u64, named: |u64, str| -> bool) -> Option<u64> {
+    if r.is_kind(v, .Str) {
+        let name = r.to_text(v)
+        for i in 0..count { if named(i, name) { return .Some(i) } }
+        return .None
+    }
+    let x = r.number(v)
+    if x >= 1.0 && x <= count.to_f64() { .Some(x.to_u64() - 1) } else { .None }
+}
+
+/// `layer("Transform")`, `effect("Slider")("Slider")` and the like.
+pub fn Run.host_call(mut r: Run, doc: Doc, me: Prop, h: Host, args: [Val]) -> Val fails { Fault } {
+    if args.len() == 0 { return r.oops<Val>("calls something without saying what it wants")? }
+    let what = r.to_text(args[0])
+    if h.role == .Comp { return r.layer_in(doc, h.comp, args)? }
+    let l = doc.comp_layers(h.comp)[h.layer]
+    match h.role {
+        .Contents => {
+            let items = if h.path.len() == 0 { l.items } else if item_in(l.items, h.path) is .Some(it) { it.kids } else { return .Undefined }
+            let .Some(i) = r.pick_one(args[0], items.len(), { i, name => items[i].name == name || items[i].mark == name }) else { return r.oops<Val>("looks for shape `$what`, which is not there")? }
+            r.host(h.down(.Item, i, ""))?
+        },
+        .Effects => {
+            let .Some(i) = r.pick_one(args[0], l.effects.len(), { i, name => l.effects[i].name == name || l.effects[i].mark == name }) else { return r.oops<Val>("looks for effect `$what`, which is not there")? }
+            r.host(h.down(.Effect, i, ""))?
+        },
+        .Effect => {
+            let e = l.effects[h.path[0]]
+            let found = r.pick_one(args[0], e.values.len(), { i, name => e.names[i] == name || e.marks[i] == name })
+            // Control names are translated in other languages, but a slider only has one.
+            if found is .None && e.values.len() == 1 { found = .Some(0) }
+            let .Some(i) = found else { return r.oops<Val>("looks for control `$what`, which is not there")? }
+            if e.kinds[i] == LAYER_CONTROL {
+                let v = r.driven(doc, h.comp, h.layer, e.values[i], r.at.t)
+                if index_of(doc.comp_layers(h.comp).view_of(), pick(v, 0, -1.0).to_i64()) is .Some(k) { return r.host(Host { role: .Layer, comp: h.comp, layer: k, path: [], field: "" })? }
+                return .Null
+            }
+            r.host(h.down(.Prop, i, "e"))?
+        },
+        .Masks => {
+            let .Some(i) = r.pick_one(args[0], l.masks.len(), { i, name => l.masks[i].name == name }) else { return r.oops<Val>("looks for mask `$what`, which is not there")? }
+            r.host(h.down(.Mask, i, ""))?
+        },
+        .Layer if args[0] is .Num(_) => {
+            // lottie-web's own numbers for the parts of a layer.
+            let n = r.number(args[0])
+            if n == 2.0 { r.host(h.to(.Contents, ""))? } else if n == 4.0 || n == 5.0 { r.host(h.to(.Effects, ""))? } else if n == 1.0 || n == 6.0 { r.host(h.to(.Transform, ""))? }
+            else { r.oops<Val>("reads part $what of a layer, which is not supported")? }
+        },
+        _ => r.host_member(doc, me, h, what)?,
+    }
+}
+
+/// `thisComp.layer(...)`: by name, by number, or by distance from another layer.
+pub fn Run.layer_in(mut r: Run, doc: Doc, comp: u64, args: [Val]) -> Val fails { Fault } {
+    let list = doc.comp_layers(comp)
+    let what = if args.len() > 0 { r.to_text(args[0]) } else { "" }
+    if args.len() > 0 && r.is_kind(args[0], .Str) {
+        for i in 0..list.len() { if list[i].name == what { return r.host(Host { role: .Layer, comp, layer: i, path: [], field: "" })? } }
+        return r.oops<Val>("looks for layer `$what`, which is not there")?
+    }
+    let want = r.arg(args, 0, -1.0)
+    if args.len() > 1 { if args[0] is .Cell(c) {
+        let from = r.heap[c].host.layer
+        if from < list.len() { want = list[from].ind.to_f64() + r.number(args[1]) }
+    } }
+    for i in 0..list.len() { if list[i].ind.to_f64() == want { return r.host(Host { role: .Layer, comp, layer: i, path: [], field: "" })? } }
+    r.oops<Val>("looks for layer ${number_text(want)}, which is not there")?
+}
+
+pub fn Run.host_method(mut r: Run, doc: Doc, me: Prop, h: Host, name: str, args: [Val]) -> Val fails { Fault } {
+    match h.role {
+        .Comp => {
+            if name == "layer" { return r.layer_in(doc, h.comp, args)? }
+            r.oops<Val>("calls `$name` of a composition, which is not supported")?
+        },
+        .Layer => match name {
+            "content" | "effect" | "mask" | "Effects" => { let part = r.host_member(doc, me, h, name)?; r.apply(doc, me, part, args)? },
+            "toComp" | "toWorld" | "fromComp" | "fromWorld" | "fromCompToSurface" => r.carry(doc, h, name, args)?,
+            "sourceRectAtTime" => r.source_rect(doc, h, r.arg(args, 0, r.at.t / doc.fps) * doc.fps)?,
+            _ => { let part = r.host_member(doc, me, h, name)?; r.apply(doc, me, part, args)? },
+        },
+        .Prop | .Own => r.prop_method(doc, me, h, name, args)?,
+        .Item if name == "content" => { let part = h.to(.Contents, ""); r.host_call(doc, me, part, args)? },
+        .Effect if name == "param" => r.host_call(doc, me, h, args)?,
+        _ => { let part = r.host_member(doc, me, h, name)?; r.apply(doc, me, part, args)? },
+    }
+}
+
+/// Moves a point between a layer and its composition.
+pub fn Run.carry(mut r: Run, doc: Doc, h: Host, name: str, args: [Val]) -> Val fails { Fault } {
+    if args.len() == 0 { return r.oops<Val>("calls `$name` without a point")? }
+    let list = doc.comp_layers(h.comp)
+    if in_space(list.view_of(), h.layer) { return r.oops<Val>("calls `$name` on a 3D layer, which is not supported")? }
+    let t = if args.len() > 1 { r.number(args[1]) * doc.fps } else { r.at.t }
+    let m = svg.tf_identity()
+    let at = h.layer
+    for _ in 0..64u64 {
+        let x = list[at].tr.clone()
+        r.fix_xform(doc, h.comp, at, mut x, t)
+        m = svg.tf_mul(x.at(t), m)
+        at = index_of(list.view_of(), list[at].parent) ?? break
+    }
+    if name.starts_with("from") { m = m.invert() ?? { return r.oops<Val>("calls `$name` on a layer without size")? } }
+    let v = r.vector(args[0])
+    let p = m.apply(pick(v, 0, 0.0), if v.len() > 1 { v[1] } else { 0.0 })
+    if v.len() > 2 { r.nums([p.x, p.y, v[2]])? } else { r.nums([p.x, p.y])? }
+}
+
+pub fn Run.source_rect(mut r: Run, doc: Doc, h: Host, t: f64) -> Val fails { Fault } {
+    let l = doc.comp_layers(h.comp)[h.layer].clone()
+    let (x0, y0, x1, y1) = if l.ty == 5 {
+        r.fix_text(doc, h.comp, h.layer, mut l.text, t)
+        doc.text_bounds(l.text, t)
+    } else {
+        r.fix_items(doc, h.comp, h.layer, mut l.items, t)
+        l.bounds(doc, t)
+    }
+    let d = r.cell(.Dict)?
+    r.heap[d].keys = ["top", "left", "width", "height"]
+    r.heap[d].list = [.Num(y0), .Num(x0), .Num(x1 - x0), .Num(y1 - y0)]
+    .Cell(d)
+}
+
+// Properties over time.
+
+/// A property's value at a moment in frames. The script's own property is read without the script.
+pub fn Run.at_time(mut r: Run, doc: Doc, me: Prop, h: Host, t: f64) -> Vec<f64> fails { Fault } {
+    if h.role != .Own { return r.numbers_of(doc, h, t)? }
+    let v = me.at(t)
+    if me.unit != 1.0 { for x in mut v { x = x / me.unit } }
+    v
+}
+
+pub fn Run.as_value(mut r: Run, doc: Doc, me: Prop, h: Host, move v: Vec<f64>) -> Val fails { Fault } {
+    let (is_path, closed) = if h.role == .Own { (me.is_path, me.closed) } else if doc.comp_layers(h.comp)[h.layer].prop_of(h) is .Some(p) { (p.is_path, p.closed) } else { (false, false) }
+    if is_path { r.path(move v, closed)? } else { r.packed(v)? }
+}
+
+pub fn Run.speed(mut r: Run, doc: Doc, me: Prop, h: Host, t: f64, one: bool) -> Val fails { Fault } {
+    let step = 0.001 * doc.fps
+    let a = r.at_time(doc, me, h, t)?
+    let b = r.at_time(doc, me, h, t - step)?
+    let v = [(a[i] - b[i]) / 0.001 for i in 0..std.num.min<u64>(a.len(), b.len())]
+    if !one { return r.packed(v)? }
+    let sum: f64 = 0.0
+    for x in v { sum += x * x }
+    .Num(std.f64.sqrt(sum))
+}
+
+/// The times of the keyframes, in frames.
+pub fn Run.key_times(r: Run, doc: Doc, me: Prop, h: Host) -> Vec<f64> {
+    let _ = r
+    if h.role == .Own { return [k.t for k in me.keys] }
+    if doc.comp_layers(h.comp)[h.layer].prop_of(h) is .Some(p) { [k.t for k in p.keys] } else { [] }
+}
+
+pub fn Run.prop_method(mut r: Run, doc: Doc, me: Prop, h: Host, name: str, args: [Val]) -> Val fails { Fault } {
+    let now = r.at.t / doc.fps
+    match name {
+        "valueAtTime" => { let v = r.at_time(doc, me, h, r.arg(args, 0, now) * doc.fps)?; r.as_value(doc, me, h, move v)? },
+        "velocityAtTime" => r.speed(doc, me, h, r.arg(args, 0, now) * doc.fps, false)?,
+        "speedAtTime" => r.speed(doc, me, h, r.arg(args, 0, now) * doc.fps, true)?,
+        "loopOut" | "loop_out" | "loopIn" | "loop_in" | "loopOutDuration" | "loopInDuration" => {
+            let kind = if args.len() > 0 && !(args[0] is .Undefined) { r.to_text(args[0]).lower() } else { "cycle" }
+            let v = r.looped(doc, me, h, kind, r.arg(args, 1, 0.0), name.starts_with("loopIn") || name == "loop_in", name.ends_with("Duration"))?
+            r.as_value(doc, me, h, move v)?
+        },
+        "key" => {
+            let times = r.key_times(doc, me, h)
+            let i = r.arg(args, 0, 0.0)
+            if i < 1.0 || i > times.len().to_f64() { return r.oops<Val>("asks for keyframe ${number_text(i)}, which is not there")? }
+            let t = times[i.to_u64() - 1]
+            let v = r.at_time(doc, me, h, t)?
+            let whole = r.as_value(doc, me, h, v.clone())?
+            let d = r.cell(.Dict)?
+            r.heap[d].keys = ["time", "value", "index"]
+            r.heap[d].list = [.Num(t / doc.fps), whole, .Num(i)]
+            for k in 0..v.len() { r.heap[d].keys.push("$k"); r.heap[d].list.push(.Num(v[k])) }
+            .Cell(d)
+        },
+        "nearestKey" => {
+            let times = r.key_times(doc, me, h)
+            if times.len() == 0 {
+                let d = r.cell(.Dict)?
+                r.heap[d].keys = ["index", "time"]
+                r.heap[d].list = [.Num(0.0), .Num(0.0)]
+                return .Cell(d)
+            }
+            let t = r.arg(args, 0, now) * doc.fps
+            let best: u64 = 0
+            for k in 1..times.len() { if std.f64.abs(times[k] - t) < std.f64.abs(times[best] - t) { best = k } }
+            r.prop_method(doc, me, h, "key", [.Num((best + 1).to_f64())])?
+        },
+        "wiggle" => {
+            let v = r.at_time(doc, me, h, r.at.t)?
+            let rate = r.arg(args, 0, 5.0)
+            let size = r.arg(args, 1, 0.0)
+            let layers = std.num.clamp<f64>(r.arg(args, 2, 1.0), 1.0, 10.0).to_u64()
+            let fade = r.arg(args, 3, 0.5)
+            let t = r.arg(args, 4, now)
+            for i in 0..v.len() {
+                let power = size
+                let speed = rate
+                for k in 0..layers {
+                    v[i] = v[i] + drift(r.at.seed ^ mix_bits(i * 31 + k), t * speed) * power
+                    power = power * fade
+                    speed = speed * 2.0
+                }
+            }
+            r.as_value(doc, me, h, move v)?
+        },
+        "smooth" => {
+            let width = r.arg(args, 0, 0.2)
+            let count = std.num.clamp<f64>(r.arg(args, 1, 5.0), 1.0, 100.0).to_u64()
+            let t = r.arg(args, 2, now)
+            let sum = r.at_time(doc, me, h, r.at.t)?
+            if count == 1 { return r.as_value(doc, me, h, move sum)? }
+            for i in 0..sum.len() { sum[i] = 0.0 }
+            for k in 0..count {
+                let v = r.at_time(doc, me, h, (t - width / 2.0 + width * k.to_f64() / (count - 1).to_f64()) * doc.fps)?
+                for i in 0..std.num.min<u64>(sum.len(), v.len()) { sum[i] = sum[i] + v[i] / count.to_f64() }
+            }
+            r.as_value(doc, me, h, move sum)?
+        },
+        "getValue" | "valueOf" => { let v = r.at_time(doc, me, h, r.at.t)?; r.as_value(doc, me, h, move v)? },
+        "points" | "inTangents" | "outTangents" | "isClosed" => {
+            let v = r.at_time(doc, me, h, r.arg(args, 0, now) * doc.fps)?
+            let p = r.as_value(doc, me, h, move v)?
+            let .Cell(i) = p else { return r.oops<Val>("calls `$name` on something that is not a path")? }
+            if r.heap[i].kind != .Path { return r.oops<Val>("calls `$name` on something that is not a path")? }
+            r.path_method(i, name, args)?
+        },
+        "toString" | "toFixed" => { let v = r.at_time(doc, me, h, r.at.t)?; let x = r.packed(v)?; r.method(doc, me, x, name, args)? },
+        _ => r.oops<Val>("calls `$name` of a property, which is not supported")?,
+    }
+}
+
+/// Repeats the keyframes after the last one, or before the first one.
+pub fn Run.looped(mut r: Run, doc: Doc, me: Prop, h: Host, kind: str, amount: f64, backward: bool, in_seconds: bool) -> Vec<f64> fails { Fault } {
+    let times = r.key_times(doc, me, h)
+    let t = r.at.t
+    let n = times.len()
+    if n < 2 { return r.at_time(doc, me, h, t)? }
+    let first = times[0]
+    let last = times[n - 1]
+    if (!backward && t <= last) || (backward && t >= first) { return r.at_time(doc, me, h, t)? }
+    // The stretch from `from` to `to` repeats.
+    let from = first
+    let to = last
+    let some = amount > 0.0 && amount <= (n - 1).to_f64()
+    if in_seconds {
+        if amount > 0.0 { if backward { to = first + amount * doc.fps } else { from = last - amount * doc.fps } }
+    } else if some {
+        if backward { to = times[amount.to_u64()] } else { from = times[n - 1 - amount.to_u64()] }
+    }
+    let span = to - from
+    if span <= 0.0 { return r.at_time(doc, me, h, t)? }
+    if kind == "continue" {
+        let edge = if backward { from } else { to }
+        let step = if backward { 0.001 } else { -0.001 }
+        let a = r.at_time(doc, me, h, edge)?
+        let b = r.at_time(doc, me, h, edge + step)?
+        return [a[i] + (b[i] - a[i]) / step * (t - edge) for i in 0..std.num.min<u64>(a.len(), b.len())]
+    }
+    let turns = std.f64.floor((t - from) / span)
+    let inside = t - from - turns * span
+    if kind == "pingpong" && remainder(std.f64.abs(turns), 2.0) == 1.0 { return r.at_time(doc, me, h, to - inside)? }
+    let v = r.at_time(doc, me, h, from + inside)?
+    if kind == "offset" {
+        let a = r.at_time(doc, me, h, from)?
+        let b = r.at_time(doc, me, h, to)?
+        for i in 0..std.num.min<u64>(v.len(), std.num.min<u64>(a.len(), b.len())) { v[i] = v[i] + (b[i] - a[i]) * turns }
+    }
+    v
+}
+
+// After Effects' own functions.
+
+pub fn Run.built_in(mut r: Run, doc: Doc, me: Prop, name: str, args: [Val]) -> Val fails { Fault } {
+    let a: Val = if args.len() > 0 { args[0] } else { .Undefined }
+    let b: Val = if args.len() > 1 { args[1] } else { .Undefined }
+    match name {
+        "$$bm_sum" | "add" | "sum" => r.plus(a, b)?,
+        "$$bm_sub" | "sub" => r.minus(a, b)?,
+        "$$bm_mul" | "mul" => r.times(a, b)?,
+        "$$bm_div" | "div" => r.over_by(a, b)?,
+        "$$bm_mod" | "mod" => .Num(remainder(r.number(a), r.number(b))),
+        "$$bm_neg" => r.times(a, .Num(-1.0))?,
+        "loopOut" | "loop_out" | "loopIn" | "loop_in" | "loopOutDuration" | "loopInDuration" | "valueAtTime" | "velocityAtTime" | "speedAtTime"
+            | "key" | "nearestKey" | "wiggle" | "smooth" => r.prop_method(doc, me, r.own_host(), name, args)?,
+        "effect" | "content" | "mask" | "toComp" | "toWorld" | "fromComp" | "fromWorld" | "fromCompToSurface" | "sourceRectAtTime" | "thisLayer" => {
+            if name == "thisLayer" { return r.host_call(doc, me, r.layer_host(), args)? }
+            r.host_method(doc, me, r.layer_host(), name, args)?
+        },
+        "comp" => {
+            let what = r.to_text(a)
+            for i in 0..doc.assets.len() { if doc.assets[i].layers.len() > 0 && doc.assets[i].name == what { return r.host(Host { role: .Comp, comp: i + 1, layer: 0, path: [], field: "" })? } }
+            // The main composition has no name in the file.
+            r.host(Host { role: .Comp, comp: 0, layer: 0, path: [], field: "" })?
+        },
+        "linear" | "ease" | "easeIn" | "easeOut" => r.between(name, args)?,
+        "clamp" => {
+            let lo = std.num.min<f64>(r.number(b), r.arg(args, 2, 0.0))
+            let hi = std.num.max<f64>(r.number(b), r.arg(args, 2, 0.0))
+            let v = r.vector(a)
+            r.packed([std.num.clamp<f64>(x, lo, hi) for x in v])?
+        },
+        "random" => {
+            if args.len() == 0 { return .Num(r.roll()) }
+            let lo: Vec<f64> = if args.len() > 1 { r.vector(a) } else { [0.0] }
+            let hi = r.vector(if args.len() > 1 { b } else { a })
+            let out: Vec<f64> = []
+            for i in 0..hi.len() { out.push(pick(lo, i, 0.0) + r.roll() * (hi[i] - pick(lo, i, 0.0))) }
+            r.packed(out)?
+        },
+        "gaussRandom" => {
+            let lo = if args.len() > 1 { r.number(a) } else { 0.0 }
+            let hi = if args.len() > 1 { r.number(b) } else { r.arg(args, 0, 1.0) }
+            // About nine in ten land between the two ends.
+            let x = std.f64.sqrt(-2.0 * std.f64.ln(1.0 - r.roll())) * std.f64.cos(2.0 * std.f64.PI * r.roll())
+            .Num(lo + (hi - lo) * (0.5 + x * 0.304))
+        },
+        "seedRandom" => {
+            r.at.seed = mix_bits(r.at.seed ^ mix_bits(std.f64.abs(std.num.clamp<f64>(r.number(a), -1e15, 1e15)).to_u64() + 1))
+            r.at.timeless = args.len() > 1 && r.truthy(b)
+            r.at.dice = 0
+            .Undefined
+        },
+        "noise" => {
+            let v = r.vector(a)
+            let sum: f64 = 0.0
+            for i in 0..v.len() { sum += drift(i + 1, v[i]) }
+            .Num(sum / std.num.max<u64>(v.len(), 1).to_f64())
+        },
+        "length" => {
+            let x = r.vector(a)
+            let y = if args.len() > 1 { r.vector(b) } else { [] }
+            let sum: f64 = 0.0
+            for i in 0..std.num.max<u64>(x.len(), y.len()) {
+                let d = (if i < x.len() { x[i] } else { 0.0 }) - (if i < y.len() { y[i] } else { 0.0 })
+                sum += d * d
+            }
+            .Num(std.f64.sqrt(sum))
+        },
+        "normalize" => { let v = r.vector(a); let sum: f64 = 0.0; for x in v { sum += x * x }; r.over_by(a, .Num(std.f64.sqrt(sum)))? },
+        "dot" => { let x = r.vector(a); let y = r.vector(b); let sum: f64 = 0.0; for i in 0..std.num.min<u64>(x.len(), y.len()) { sum += x[i] * y[i] }; .Num(sum) },
+        "cross" => {
+            let x = r.vector(a)
+            let y = r.vector(b)
+            while x.len() < 3 { x.push(0.0) }
+            while y.len() < 3 { y.push(0.0) }
+            r.nums([x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]])?
+        },
+        "lookAt" => {
+            let x = r.vector(a)
+            let y = r.vector(b)
+            while x.len() < 3 { x.push(0.0) }
+            while y.len() < 3 { y.push(0.0) }
+            let d = [y[i] - x[i] for i in 0..3u64]
+            let deg = 180.0 / std.f64.PI
+            r.nums([-std.f64.atan2(d[1], d[2]) * deg, std.f64.atan2(d[0], std.f64.sqrt(d[1] * d[1] + d[2] * d[2])) * deg, 0.0])?
+        },
+        "degreesToRadians" | "degrees_to_radians" => .Num(r.number(a) * std.f64.PI / 180.0),
+        "radiansToDegrees" | "radians_to_degrees" => .Num(r.number(a) * 180.0 / std.f64.PI),
+        "rgbToHsl" => { let v = r.vector(a); r.nums(to_hsl(v))? },
+        "hslToRgb" => { let v = r.vector(a); r.nums(from_hsl(v))? },
+        "hexToRgb" => {
+            let s = r.to_text(a)
+            let v = hex_color(if s.starts_with("#") { s.clone() } else { "#$s" })
+            v.push(1.0)
+            r.nums(v)?
+        },
+        "timeToFrames" => .Num(std.f64.floor(r.arg(args, 0, r.at.t / doc.fps) * r.arg(args, 1, doc.fps) + 1e-6)),
+        "framesToTime" => .Num(r.number(a) / r.arg(args, 1, doc.fps)),
+        "posterizeTime" => {
+            let rate = r.number(a)
+            if rate > 0.0 { r.at.t = std.f64.floor(r.at.t / doc.fps * rate + 1e-6) / rate * doc.fps }
+            .Num(r.at.t / doc.fps)
+        },
+        "createPath" => r.make_path(args)?,
+        "parseInt" => .Num(leading_number(r.to_text(a), false)),
+        "parseFloat" => .Num(leading_number(r.to_text(a), true)),
+        "Number" => .Num(if args.len() == 0 { 0.0 } else { r.number(a) }),
+        "String" => r.str(if args.len() == 0 { "" } else { r.to_text(a) })?,
+        "Boolean" => .Bool(r.truthy(a)),
+        "isNaN" => { let x = r.number(a); .Bool(x != x) },
+        "isFinite" => .Bool(r.number(a).is_finite()),
+        "Array.isArray" | "$$bm_isInstanceOfArray" => .Bool(r.is_kind(a, .List)),
+        "Array" => {
+            if args.len() == 1 { if a is .Num(x) { let out: Vec<Val> = []; for _ in 0..std.num.clamp<f64>(x, 0.0, 100_000.0).to_u64() { out.push(.Undefined) }; return r.list(move out)? } }
+            r.list(args.to_vec())?
+        },
+        "Object" => .Cell(r.cell(.Dict)?),
+        "Object.keys" => {
+            let out: Vec<Val> = []
+            if a is .Cell(i) { for k in 0..r.heap[i].keys.len() { out.push(r.str(r.heap[i].keys[k].clone())?) } }
+            r.list(move out)?
+        },
+        "Error" => {
+            let d = r.cell(.Dict)?
+            r.heap[d].keys.push("message")
+            r.heap[d].list.push(a)
+            .Cell(d)
+        },
+        _ => {
+            if name.starts_with("Math.") { return r.math(name[5..name.len()], args)? }
+            r.oops<Val>("calls `$name`, which is not supported")?
+        },
+    }
+}
+
+/// The number a text starts with, or NaN.
+priv fn leading_number(s: str, decimals: bool) -> f64 {
+    let t = s.trim()
+    let n: u64 = 0
+    let dot = false
+    let digits = false
+    while n < t.len() {
+        let b = t.byte(n)
+        if is_digit(b) { digits = true }
+        else if n == 0 && (b == '-' || b == '+') {}
+        else if b == '.' && decimals && !dot { dot = true }
+        else { break }
+        n += 1
+    }
+    if !digits { return std.f64.NAN }
+    let from: u64 = if t.byte(0) == '+' || t.byte(0) == '-' { 1 } else { 0 }
+    let v = number_from(t[from..n])
+    if t.byte(0) == '-' { -v } else { v }
+}
+
+/// `linear(t, tMin, tMax, value1, value2)` and its eased forms. The times may be left out.
+pub fn Run.between(mut r: Run, name: str, args: [Val]) -> Val fails { Fault } {
+    if args.len() < 3 { return r.oops<Val>("calls `$name` with too few values")? }
+    let short = args.len() < 5
+    let t = r.number(args[0])
+    let lo = if short { 0.0 } else { r.number(args[1]) }
+    let hi = if short { 1.0 } else { r.number(args[2]) }
+    let from = r.vector(args[if short { 1u64 } else { 3u64 }])
+    let to = r.vector(args[if short { 2u64 } else { 4u64 }])
+    if name == "linear" && lo > hi { let was = lo; lo = hi; hi = was }
+    let f = if hi == lo { if t >= hi { 1.0 } else { 0.0 } } else { std.num.clamp<f64>((t - lo) / (hi - lo), 0.0, 1.0) }
+    // The curves lottie-web uses.
+    if name == "ease" { f = ease(0.33, 0.0, 0.667, 1.0, f) }
+    if name == "easeIn" { f = ease(0.333, 0.0, 0.833, 0.833, f) }
+    if name == "easeOut" { f = ease(0.167, 0.167, 0.667, 1.0, f) }
+    r.packed([mix(from[i], pick(to, i, 0.0), f) for i in 0..from.len()])?
+}
+
+pub fn Run.make_path(mut r: Run, args: [Val]) -> Val fails { Fault } {
+    let points: Vec<Vec<f64>> = []
+    let ins: Vec<Vec<f64>> = []
+    let outs: Vec<Vec<f64>> = []
+    if args.len() > 0 { if args[0] is .Cell(i) { for v in r.heap[i].list { points.push(r.vector(v)) } } }
+    if args.len() > 1 { if args[1] is .Cell(i) { for v in r.heap[i].list { ins.push(r.vector(v)) } } }
+    if args.len() > 2 { if args[2] is .Cell(i) { for v in r.heap[i].list { outs.push(r.vector(v)) } } }
+    let out: Vec<f64> = []
+    for i in 0..points.len() {
+        for k in 0..2u64 { out.push(if k < points[i].len() { points[i][k] } else { 0.0 }) }
+        for k in 0..2u64 { out.push(if i < ins.len() && k < ins[i].len() { ins[i][k] } else { 0.0 }) }
+        for k in 0..2u64 { out.push(if i < outs.len() && k < outs[i].len() { outs[i][k] } else { 0.0 }) }
+    }
+    if out.len() == 0 { return r.oops<Val>("makes a path without points")? }
+    let closed = if args.len() > 3 { r.truthy(args[3]) } else { true }
+    r.path(move out, closed)?
+}
+
+priv fn to_hsl(c: [f64]) -> Vec<f64> {
+    let red = pick(c, 0, 0.0)
+    let green = if c.len() > 1 { c[1] } else { 0.0 }
+    let blue = if c.len() > 2 { c[2] } else { 0.0 }
+    let hi = std.num.max<f64>(red, std.num.max<f64>(green, blue))
+    let lo = std.num.min<f64>(red, std.num.min<f64>(green, blue))
+    let l = (hi + lo) / 2.0
+    let d = hi - lo
+    let alpha = if c.len() > 3 { c[3] } else { 1.0 }
+    if d == 0.0 { return [0.0, 0.0, l, alpha] }
+    let s = if l > 0.5 { d / (2.0 - hi - lo) } else { d / (hi + lo) }
+    let h = if hi == red { (green - blue) / d + (if green < blue { 6.0 } else { 0.0 }) } else if hi == green { (blue - red) / d + 2.0 } else { (red - green) / d + 4.0 }
+    [h / 6.0, s, l, alpha]
+}
+
+priv fn from_hsl(c: [f64]) -> Vec<f64> {
+    let h = pick(c, 0, 0.0)
+    let s = if c.len() > 1 { c[1] } else { 0.0 }
+    let l = if c.len() > 2 { c[2] } else { 0.0 }
+    let alpha = if c.len() > 3 { c[3] } else { 1.0 }
+    if s == 0.0 { return [l, l, l, alpha] }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s }
+    let p = 2.0 * l - q
+    [hue(p, q, h + 1.0 / 3.0), hue(p, q, h), hue(p, q, h - 1.0 / 3.0), alpha]
+}
+
+priv fn hue(p: f64, q: f64, h: f64) -> f64 {
+    let t = h - std.f64.floor(h)
+    if t < 1.0 / 6.0 { p + (q - p) * 6.0 * t } else if t < 0.5 { q } else if t < 2.0 / 3.0 { p + (q - p) * (2.0 / 3.0 - t) * 6.0 } else { p }
+}

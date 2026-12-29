@@ -36,7 +36,13 @@ pub struct Renderer {
     /// perspective, and the flat map closest to it.
     priv lens: Option<Lens>,
     priv near: svg.Transform,
+    /// Runs expressions, and the copies of layers it writes to.
+    priv run: Run,
+    priv copies: Vec<CompCopy>,
+    priv edits: u64,
 }
+
+priv struct CompCopy { comp: u64, layers: Vec<Layer> }
 
 pub fn Renderer.width(r: Renderer) -> u64 { r.w }
 pub fn Renderer.height(r: Renderer) -> u64 { r.h }
@@ -50,7 +56,7 @@ pub fn Renderer.new(w: u64, h: u64) -> Renderer {
         w, h, spare: [],
         raster: svg.raster_scratch_new(w, h), stroke: svg.stroke_scratch_new(),
         path: svg.path_buf_new(256), outline: svg.path_buf_new(256), straight: [],
-        lens: .None, near: svg.tf_identity(),
+        lens: .None, near: svg.tf_identity(), run: Run.new(), copies: [], edits: 0,
     }
 }
 
@@ -110,8 +116,10 @@ pub fn Renderer.draw(mut r: Renderer, doc: Doc, frame: f64) -> svg.Canvas fails 
 
 priv fn Renderer.frame(mut r: Renderer, doc: Doc, frame: f64, mut out: Sheet) fails { svg.Error } {
     r.look(.None, 0.0, 0.0)
+    if doc.scripts.len() > 0 { r.run.start(doc) }
+    if r.edits != doc.edits { r.copies.clear(); r.edits = doc.edits }
     let at = Comp { m: r.fit(doc), lens: .None, near: svg.tf_identity(), w: doc.w.to_f64(), h: doc.h.to_f64(), depth: 0 }
-    r.layers(doc, doc.layers, frame + doc.ip, at, mut out)?
+    r.layers(doc, 0, frame + doc.ip, at, mut out)?
 }
 
 /// Draws through `lens` from here on. `(x, y)` is a point that sizes are taken at.
@@ -140,8 +148,19 @@ pub fn Renderer.draw_into(mut r: Renderer, doc: Doc, frame: f64, mut out: [u8]) 
 @derive(Copy)
 priv struct Comp { m: svg.Transform, lens: Option<Lens>, near: svg.Transform, w: f64, h: f64, depth: u64 }
 
-priv fn Renderer.layers(mut r: Renderer, doc: Doc, list: [Layer], t: f64, at: Comp, mut out: Sheet) fails { svg.Error } {
+/// Draws composition `comp`: 0 is the main one, and others follow in the order of the assets.
+priv fn Renderer.layers(mut r: Renderer, doc: Doc, comp: u64, t: f64, at: Comp, mut out: Sheet) fails { svg.Error } {
     if at.depth > MAX_DEPTH { return }
+    if !doc.is_scripted(comp) { return r.stack(doc, doc.comp_layers(comp).view_of(), t, at, mut out)? }
+    let copy = CompCopy { comp, layers: [] }
+    for i in 0..r.copies.len() { if r.copies[i].comp == comp { copy = r.copies.swap_remove(i) ?? break; break } }
+    if copy.layers.len() == 0 { copy.layers = doc.comp_layers(comp).to_owned() }
+    r.run.resolve(doc, comp, mut copy.layers, t)
+    r.stack(doc, copy.layers, t, at, mut out)?
+    r.copies.push(move copy)
+}
+
+priv fn Renderer.stack(mut r: Renderer, doc: Doc, list: [Layer], t: f64, at: Comp, mut out: Sheet) fails { svg.Error } {
     for i in order_of(doc, list, t) { r.layer(doc, list, i, t, at, mut out)? }
 }
 
@@ -198,7 +217,7 @@ priv fn Renderer.composite(mut r: Renderer, doc: Doc, list: [Layer], i: u64, t: 
     let clip = l.ty == 0 && (r.lens is .Some(_) || !covers(m, l.w, l.h, r.w, r.h))
     let masked = l.masks.any { k => k.mode != .Skip }
     let plain = l.blend == 0 || l.blend > 16
-    if opacity >= 1.0 && !clip && !masked && l.matte == 0 && plain && l.effects.len() == 0 {
+    if opacity >= 1.0 && !clip && !masked && l.matte == 0 && plain && !l.effects.any({ e => e.drawn }) {
         r.content(doc, l, t, m, at.depth, mut out)?
         return
     }
@@ -212,7 +231,7 @@ priv fn Renderer.composite(mut r: Renderer, doc: Doc, list: [Layer], i: u64, t: 
         r.spare.push(move cover)
     }
     if masked { r.mask(l, t, m, mut own)? }
-    for e in l.effects { r.effect(e, t, svg.tf_mul(r.near, m), mut own)? }
+    for e in l.effects { if e.drawn { r.effect(e, t, svg.tf_mul(r.near, m), mut own)? } }
     if l.matte > 0 && i > 0 {
         let source = r.grab()?
         r.lens = at.lens
@@ -257,10 +276,10 @@ priv fn Renderer.content(mut r: Renderer, doc: Doc, l: Layer, t: f64, m: svg.Tra
         }
     } else {
         let inner = if l.has_remap { l.remap.num(t) } else { (t - l.st) / l.stretch }
-        for a in doc.assets {
-            if a.id != l.asset { continue }
+        for i in 0..doc.assets.len() {
+            if doc.assets[i].id != l.asset { continue }
             let at = Comp { m, lens: r.lens, near: r.near, w: l.w, h: l.h, depth: depth + 1 }
-            r.layers(doc, a.layers, inner, at, mut out)?
+            r.layers(doc, i + 1, inner, at, mut out)?
             break
         }
     }

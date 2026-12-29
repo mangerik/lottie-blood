@@ -351,3 +351,116 @@ test "a lens and its inverse cancel out" {
     assert near(u / k, 5.0)
     assert near(v / k, 7.0)
 }
+
+// Expressions.
+
+/// Two solids, 30 frames a second. `main` is the first one's rotation, with keyframes 0 to 90 over
+/// ten frames. `other` drives the second one's opacity, which is 40 without it.
+priv fn scripted_file(main: str, other: str) -> str {
+    let file = r##"{"v":"5.7.0","fr":30,"ip":0,"op":60,"w":100,"h":50,"layers":[{"ty":1,"nm":"One","ind":1,"sw":10,"sh":10,"sc":"#ff0000","ip":0,"op":60,"st":0,"ef":[{"ty":5,"nm":"Speed","en":1,"ef":[{"ty":0,"nm":"Slider","v":{"a":0,"k":7}}]}],"ks":{"p":{"a":0,"k":[20,30]},"r":{"a":1,"x":"MAIN","k":[{"t":0,"s":[0],"o":{"x":[0.3],"y":[0.3]},"i":{"x":[0.7],"y":[0.7]}},{"t":10,"s":[90]}]}}},{"ty":1,"nm":"Two","ind":2,"sw":10,"sh":10,"sc":"#0000ff","ip":0,"op":60,"st":0,"ks":{"o":{"a":0,"k":40,"x":"OTHER"}}}]}"##
+    file.replace("MAIN", main.replace("\n", "\\n")).replace("OTHER", other)
+}
+
+/// What the rotation in `scripted_file` comes out as at a frame.
+priv fn turned(main: str, frame: f64) -> f64 fails { Error } {
+    let doc = parse(scripted_file(main, "value"))?
+    after_scripts(doc, frame)[0].tr.rot.num(frame)
+}
+
+priv fn after_scripts(doc: Doc, frame: f64) -> Vec<Layer> {
+    let copy = doc.layers.clone()
+    let run = Run.new()
+    run.start(doc)
+    run.resolve(doc, 0, mut copy, frame)
+    copy
+}
+
+test "an expression replaces the value it is on" {
+    assert near(turned("value + 5", 5.0)?, 50.0)
+    assert near(turned("var $$bm_rt;\n$$bm_rt = $$bm_mul(time, 60);", 15.0)?, 30.0)
+    assert near(turned("thisLayer.index * 100 + inPoint", 0.0)?, 100.0)
+}
+
+test "expressions follow the rules of JavaScript" {
+    assert near(turned("1 + 2 * 3 ** 2 - 8 / 4 % 3", 0.0)?, 17.0)
+    assert near(turned("var a = [1, 2, 3], s = 0; for (var i = 0; i < a.length; i++) { if (i == 1) continue; s += a[i]; } s", 0.0)?, 4.0)
+    assert near(turned("function f(n) { return n < 2 ? n : f(n - 1) + f(n - 2); } f(10)", 0.0)?, 55.0)
+    assert near(turned("const add = (a, b = 2) => a + b; [1, 2, 3].map(x => add(x)).reduce((p, q) => p + q, 0)", 0.0)?, 12.0)
+    assert near(turned("var c = 0; function up() { c++; } up(); up(); c", 0.0)?, 2.0)
+    assert near(turned("var o = {a: 1, 'b': {c: 5}}; o.a = 3; o.a + o.b['c']", 0.0)?, 8.0)
+    assert near(turned("var r = 0; switch (2) { case 1: r = 1; case 2: r += 10; case 3: r += 100; break; default: r = 7; } r", 0.0)?, 110.0)
+    assert near(turned("var v = 1; try { nothing.here; } catch (e) { v = 9; } v", 0.0)?, 9.0)
+    assert near(turned("var i = 0; do { i++; if (i > 4) break; } while (true); i", 0.0)?, 5.0)
+    assert near(turned("(7 & 3) + (1 << 4) + (-9 >> 1) + (5 ^ 1) + ~0", 0.0)?, 17.0)
+    assert near(turned("-7 % 3", 0.0)?, -1.0)
+    assert near(turned("'3' * '4' + parseInt('12px') + 'abc'.length", 0.0)?, 27.0)
+    assert near(turned("`a$${1 + 1}b` === 'a2b' ? 1 : 0", 0.0)?, 1.0)
+    assert near(turned("typeof nothing === 'undefined' && null == undefined && null !== undefined ? 1 : 0", 0.0)?, 1.0)
+    // A line break ends a statement where the next line cannot continue it.
+    assert near(turned("var a = 4\nvar b = 5\na * b", 0.0)?, 20.0)
+}
+
+test "lists add and scale number by number" {
+    assert near(turned("var v = [1, 2] + [10, 20]; v[0] * 100 + v[1]", 0.0)?, 1122.0)
+    assert near(turned("var v = [3, 4] * 2; length(v)", 0.0)?, 10.0)
+    assert near(turned("length([0, 0], [3, 4])", 0.0)?, 5.0)
+}
+
+test "text functions work on whole characters" {
+    let doc = parse(scripted_file("'héllo'.toUpperCase().substr(1, 3).split('').join('-') == 'É-L-L' ? 1 : 0", "(2.5).toFixed(2) == '2.50' ? 1 : 0"))?
+    let l = after_scripts(doc, 0.0)
+    assert near(l[0].tr.rot.num(0.0), 1.0)
+    assert near(l[1].tr.opacity.num(0.0), 1.0)
+}
+
+test "loops repeat the keyframes" {
+    assert near(turned("loopOut()", 25.0)?, 45.0)
+    assert near(turned("loopOut('pingpong')", 12.0)?, 72.0)
+    assert near(turned("loopOut('offset')", 25.0)?, 225.0)
+    assert near(turned("loopOut('continue')", 20.0)?, 180.0)
+    assert near(turned("loopOut('cycle')", 5.0)?, 45.0)
+}
+
+test "a property can be read at another time" {
+    assert near(turned("valueAtTime(5 / 30)", 40.0)?, 45.0)
+    assert near(turned("velocityAtTime(5 / 30)", 0.0)?, 270.0)
+    assert near(turned("numKeys * 1000 + key(2).time * 30 + nearestKey(1).index", 0.0)?, 2012.0)
+    assert near(turned("posterizeTime(6); time * 30", 14.0)?, 10.0)
+}
+
+test "expressions read controls and other layers" {
+    assert near(turned("effect('Speed')('Slider') * 2", 0.0)?, 14.0)
+    assert near(turned("thisComp.layer('Two').transform.opacity + thisComp.layer(2).index", 0.0)?, 42.0)
+    assert near(turned("thisComp.layer(thisLayer, 1).opacity + thisComp.width", 0.0)?, 140.0)
+    assert near(turned("thisComp.layer('One').transform.position[1] + toComp([0, 0])[0]", 0.0)?, 50.0)
+    // The other layer's own expression counts.
+    let doc = parse(scripted_file("thisComp.layer('Two').transform.opacity", "value / 4"))?
+    assert near(after_scripts(doc, 0.0)[0].tr.rot.num(0.0), 10.0)
+}
+
+test "expressions that need each other do not go round forever" {
+    let doc = parse(scripted_file("thisComp.layer('Two').transform.opacity + 1", "thisComp.layer('One').transform.rotation + 1"))?
+    // The second one gets the first one's keyframes.
+    assert near(after_scripts(doc, 10.0)[0].tr.rot.num(10.0), 92.0)
+}
+
+test "a bad expression keeps the value and says so" {
+    for bad in ["while (true) {}", "function f() { return f(); } f()", "var s = 'a'; while (true) s += s;", "0 / 0", "nothing", "thisComp.layer('Three').index", "undefined"] {
+        let doc = parse(scripted_file(bad, "value"))?
+        assert near(after_scripts(doc, 5.0)[0].tr.rot.num(5.0), 45.0)
+        assert doc.warnings.len() == 1
+    }
+    let doc = parse(scripted_file("1 +* 2 (", "value"))?
+    assert near(after_scripts(doc, 5.0)[0].tr.rot.num(5.0), 45.0)
+    assert doc.warnings.len() == 1
+}
+
+test "random values are the same every time" {
+    let a = turned("wiggle(3, 10)", 7.0)?
+    assert near(a, turned("wiggle(3, 10)", 7.0)?)
+    assert !near(a, turned("wiggle(3, 10)", 8.0)?)
+    assert a > 53.0 && a < 73.0
+    let v = turned("seedRandom(4, true); random(20, 30)", 3.0)?
+    assert v >= 20.0 && v < 30.0
+    assert near(v, turned("seedRandom(4, true); random(20, 30)", 9.0)?)
+}
