@@ -15,7 +15,7 @@
 Lottie Blood reads [Lottie](https://lottie.github.io) (Bodymovin) JSON and draws every frame itself, on the CPU. The command line tool needs no browser. The same code compiles to a WebAssembly module for the web.
 
 - **Video from the command line.** MP4, GIF, WebM with transparency, or single PNG frames.
-- **Small on the web.** The module is about 130 KB gzipped and imports nothing.
+- **Small on the web.** The module is about 140 KB gzipped and imports nothing.
 - **Checked against lottie-web.** Frames are compared with the reference player, pixel by pixel.
 - **Honest about gaps.** The tool lists features a file uses that it cannot draw yet.
 
@@ -54,6 +54,8 @@ It has been built and tested on Linux x86-64.
 
 WebM keeps transparency. MP4 and GIF are drawn on white.
 
+Images can be inside the JSON or beside it. Files are only read from the animation's own folder and the folders in it.
+
 ## Browser
 
 ```sh
@@ -62,7 +64,7 @@ tools/build_web.sh
 
 This writes two files:
 
-- `build/player.html`: a demo player in a single file. Open it from disk and drop in your own animations.
+- `build/player.html`: a demo player in a single file. Open it from disk and drop in your own animations, along with any image files they use.
 - `build/lottie.wasm`: the engine, for use with [`web/player.js`](web/player.js).
 
 ```js
@@ -70,6 +72,7 @@ import { LottieModule, LottiePlayer } from "./player.js";
 
 const lottie = await LottieModule.load("lottie.wasm");
 const player = new LottiePlayer(lottie, document.querySelector("canvas"), jsonText);
+await player.loadImages(new URL("animations/", document.baseURI));   // only needed when the animation has images
 player.play();
 ```
 
@@ -78,8 +81,10 @@ player.play();
 | `play()`, `pause()` | Control playback |
 | `seek(frame)` | Go to a frame, which may be fractional |
 | `resize(width, height)` | Redraw at a new pixel size, so shapes stay sharp |
+| `loadImages(base)` | Load images inside the file and, given a `base` URL, ones beside it. Resolves to the ids that failed |
+| `setImage(id, blob)` | Supply one image yourself |
 | `speed`, `loop` | Playback rate, and whether to repeat |
-| `info` | Size, frame rate, frame count and warnings |
+| `info` | Size, frame rate, frame count, warnings and images still to load |
 | `close()` | Free the animation's memory |
 
 The player is an `EventTarget` that sends `frame` and `state` events.
@@ -88,8 +93,8 @@ The player is an `EventTarget` that sends `frame` and `state` events.
 
 | Area | Supported | Not yet |
 |---|---|---|
-| **Layers** | Shape, solid, null, precomp | Image, text, audio, camera |
-| **Shapes** | Path, rectangle, ellipse, star, polygon, group | Merge paths, repeater, rounded corners |
+| **Layers** | Shape, solid, null, precomp, image (PNG, JPEG, WebP) | Text, audio, camera |
+| **Shapes** | Path, rectangle, ellipse, star, polygon, group, repeater, rounded corners | Merge paths, other path modifiers |
 | **Paint** | Fill, stroke, dashes, linear and radial gradients | Gradient highlight |
 | **Animation** | Easing, hold, motion paths, trim paths, parenting, time remapping | Expressions, auto-orient |
 | **Compositing** | Opacity, alpha and luma mattes, masks (add, subtract, intersect) | Blend modes, layer effects, mask expansion |
@@ -97,29 +102,33 @@ The player is an `EventTarget` that sends `frame` and `state` events.
 
 ## Accuracy
 
-<img src="docs/comparison.png" alt="The same 20 test cells drawn by Lottie Blood and by lottie-web" width="100%">
+<img src="docs/comparison.png" alt="The same 25 test cells drawn by Lottie Blood and by lottie-web" width="100%">
 
-Six frames of each sample are compared with the SVG player of lottie-web 5.12.2 in Chromium. SSIM is 1 when two images are identical.
+Three to six frames of each sample are compared with the SVG player of lottie-web 5.12.2 in Chromium. SSIM is 1 when two images are identical.
 
 | Sample | Size | Lowest SSIM |
 |---|---|---|
 | `gatin` | 800×800 | 0.9997 |
 | `happy2016` | 1920×1080 | 0.9997 |
 | `adrock` | 690×913 | 0.9995 |
+| `images` | 600×600 | 0.9991 |
 | `bodymovin` | 1820×275 | 0.9983 |
 
-The picture above shows `features.json`, with one cell per feature. 19 of its 20 cells match. The first cell of the bottom row is an inverted mask, where lottie-web only covers the area right of and below the layer's origin.
+The picture above shows `features.json`, with one cell per feature. 23 of its 25 cells match. The other two are places where lottie-web itself is off:
+
+- **First cell of the fourth row:** an inverted mask, which lottie-web only applies right of and below the layer's origin.
+- **Last cell:** a repeater with a negative offset, where lottie-web draws two of the three copies on top of each other.
 
 ## Speed
 
-Measured on a laptop with an 8-thread Intel Tiger Lake processor.
+Measured on a laptop with an 8-thread Intel Tiger Lake processor. Browser times are the best of three runs.
 
 | Sample | Frames | To MP4, with encoding | In the browser, per frame |
 |---|---|---|---|
-| `gatin` | 80 | 0.6 s | 4.3 ms |
-| `bodymovin` | 103 | 0.9 s | 3.7 ms |
-| `happy2016` | 99 | 2.2 s | 8.8 ms |
-| `adrock` | 392 | 2.6 s | 2.4 ms |
+| `gatin` | 80 | 0.6 s | 4.7 ms |
+| `bodymovin` | 103 | 0.9 s | 4.0 ms |
+| `happy2016` | 99 | 2.2 s | 9.8 ms |
+| `adrock` | 392 | 2.6 s | 2.5 ms |
 
 Drawing alone takes about as long as lottie-web's canvas player, so size and running without a browser are the reasons to use this today, not raw speed.
 
@@ -135,10 +144,11 @@ blood test
 | `model.blood` | The animation model and the JSON parser |
 | `eval.blood` | Keyframes, easing and transforms |
 | `geom.blood` | Contours, trimming and dashes |
+| `picture.blood` | Image loading, scaling and sampling |
 | `render.blood` | Layers, masks, mattes and painting |
 | `main.blood` | The command line |
 | `web/` | WebAssembly exports, JavaScript player and demo |
-| `tools/` | Web build and image comparison |
+| `tools/` | Web build, sample generators and image comparison |
 
 To repeat the accuracy check, draw reference frames with `tools/reference.py`, which needs Chromium and lottie-web, then compare them:
 

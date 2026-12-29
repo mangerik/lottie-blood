@@ -34,10 +34,24 @@ priv fn pixels_of(doc: Doc, frame: u64, opaque: bool) -> Result<Vec<u8>, svg.Err
 
 priv fn load(path: str) -> Doc needs { std.sys.Fs } fails { Stop } {
     let text = std.sys.Fs.read_text(path) catch { e => fail Stop { message: "cannot read $path" } }
-    parse(text) catch {
+    let doc = parse(text) catch {
         Error.BadJson => fail Stop { message: "$path is not valid JSON" },
         Error.NotLottie => fail Stop { message: "$path is not a Lottie animation" },
     }
+    let folder = if path.contains("/") { path[0..(path.rfind("/") ?? 0) + 1] } else { "" }
+    doc.load_embedded()
+    for name in doc.missing() {
+        // A downloaded animation must not be able to pull in files from elsewhere on the disk.
+        if !stays_inside(name) { doc.warnings.push("image $name, outside the animation's folder"); continue }
+        let bytes = std.sys.Fs.read("$folder$name") catch { _ => { doc.warnings.push("image $name, which cannot be read"); continue } }
+        if !doc.set_image(name, bytes) { doc.warnings.push("image $name, which cannot be decoded") }
+    }
+    doc
+}
+
+/// Whether a relative path cannot leave the folder it starts in.
+pub fn stays_inside(path: str) -> bool {
+    !path.starts_with("/") && !path.contains("\\") && !path.contains(":") && !path.split("/").any { p => p == ".." }
 }
 
 priv fn save_frame(doc: Doc, n: u64, path: str) needs { std.sys.Fs } fails { Stop } {

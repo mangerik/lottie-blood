@@ -19,6 +19,7 @@ grad = lambda t, ty="gf", **e: {"ty": ty, "t": t, "o": k(100), "r": 1, "s": k([-
 tm = lambda m=1: {"ty": "tm", "s": an((0, 0), (60, 40)), "e": an((0, 30), (60, 100)), "o": an((0, 0), (60, 270)), "m": m}
 sq = lambda r: {"i": [[0, 0]] * 4, "o": [[0, 0]] * 4, "v": [[-r, -r], [r, -r], [r, r], [-r, r]], "c": True}
 mask = lambda mode, r, o=100, inv=False: {"mode": mode, "inv": inv, "pt": k(sq(r)), "o": k(o), "x": k(0)}
+rp = lambda n, p, o=None, m=1, **t: {"ty": "rp", "c": k(n), "o": o or k(0), "m": m, "tr": {"ty": "tr", "a": k([0, 0]), "p": k(p), "s": k([100, 100]), "r": k(0), "so": k(100), "eo": k(100), **t}}
 red, blue = fl(.9, .2, .2), fl(.1, .3, .8)
 cells = [
   dict(shapes=[gr(el(), grad(1))]), dict(shapes=[gr(rc(80, 80, 16), grad(2))]),
@@ -32,6 +33,10 @@ cells = [
   dict(shapes=[gr(el(), red)], masksProperties=[mask("a", 38), mask("s", 15, 60)]), dict(shapes=[gr(el(), red)], masksProperties=[mask("a", 20, inv=True)]),
   dict(shapes=[gr(rc(), blue)], tt=1), dict(shapes=[gr(rc(), blue)], tt=2), dict(shapes=[gr(rc(), blue)], tt=3),
   dict(shapes=[gr(rc(40, 40), red)], move=True),
+  dict(shapes=[gr(gr(el(20, (-30, 0)), red), rp(4, [18, 0]))]), dict(shapes=[gr(gr(rc(14, 14), blue, p=k([0, -32])), rp(8, [0, 0], r=k(45), so=k(100), eo=k(20)))]),
+  dict(shapes=[gr(rc(50, 50), red, rp(4, [6, 6], o=an((0, -1), (60, 1)), s=k([80, 80]), eo=k(40), m=2))]),
+  dict(shapes=[gr(star(1), {"ty": "rd", "r": an((0, 0), (60, 14))}, red)]),
+  dict(shapes=[gr(rc(16, 60), rp(3, [26, 0], o=k(-1)), tm(), {"ty": "rd", "r": k(6)}, st(5))]),
 ]
 layers, n = [], 0
 for i, c in enumerate(cells):
@@ -46,5 +51,5 @@ for i, c in enumerate(cells):
     n += 1
     if "masksProperties" in c: c["hasMask"] = True
     layers.append({**base, "ind": n, **c})
-json.dump({"v": "5.7.0", "fr": 30, "ip": 0, "op": 60, "w": 600, "h": 480, "nm": "features", "ddd": 0, "assets": [], "layers": layers},
+json.dump({"v": "5.7.0", "fr": 30, "ip": 0, "op": 60, "w": 600, "h": 600, "nm": "features", "ddd": 0, "assets": [], "layers": layers},
           open(os.path.join(os.path.dirname(__file__), "../samples/features.json"), "w"))

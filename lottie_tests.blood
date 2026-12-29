@@ -86,7 +86,7 @@ test "versions compare by number" {
 }
 
 test "unsupported features are reported" {
-    let doc = parse(file(r#"{"ty":"rp"}"#, ""))?
+    let doc = parse(file(r#"{"ty":"zz"}"#, ""))?
     assert doc.warnings.len() == 1
 }
 
@@ -101,4 +101,68 @@ test "straight motion paths ignore overshooting tangents" {
     let (x, y) = doc.layers[0].items[0].pos.xy(5.0)
     assert near(x, 10.0)
     assert near(y, 10.0)
+}
+
+test "a repeater draws each copy in its place" {
+    let shapes = r#"{"ty":"gr","it":[{"ty":"rc","p":{"k":[3,10]},"s":{"k":[4,4]},"r":{"k":0}},{"ty":"fl","c":{"k":[1,0,0,1]},"o":{"k":100}}]},{"ty":"rp","c":{"k":2},"o":{"k":0},"m":1,"tr":{"p":{"k":[10,0]},"so":{"k":100},"eo":{"k":0}}}"#
+    let c = first_frame(file(shapes, ""), 0.0)?
+    assert pixel(c, 3, 10) == 0xFF0000FFu32
+    // The last copy has faded out completely.
+    assert pixel(c, 13, 10) == 0u32
+    let d = first_frame(file(shapes.replace(r#""eo":{"k":0}"#, r#""eo":{"k":100}"#), ""), 0.0)?
+    assert pixel(d, 13, 10) == 0xFF0000FFu32
+    assert pixel(d, 8, 10) == 0u32
+}
+
+test "a repeater's scale adds up, and undoes itself" {
+    assert near(repeated(0.5, 2.0), 0.25)
+    assert near(repeated(0.5, 0.5), 0.75)
+    assert near(repeated(1.0, 7.0), 1.0)
+}
+
+test "rounding cuts corners but keeps sides" {
+    let c = Contour.rect(0.0, 0.0, 10.0, 10.0, 0.0)
+    c.round(2.0)
+    assert c.segs.len() == 8
+    let same_as = total_of(Contour.rect(0.0, 0.0, 10.0, 10.0, 2.0).lengths())
+    assert near(total_of(c.lengths()), same_as)
+}
+
+/// A 2x1 PNG: red, then blue at half opacity.
+priv fn tiny_png() -> Vec<u8> fails { image.Error } {
+    image.png_encode(image.Image { w: 2, h: 1, pixels: [255, 0, 0, 255, 0, 0, 255, 128] })?
+}
+
+priv const PICTURE: str = r#"{"v":"5.7.0","w":20,"h":10,"fr":10,"ip":0,"op":10,"assets":[{"id":"a","w":20,"h":10,"u":"images/","p":"a.png","e":0}],"layers":[{"ty":2,"refId":"a","ind":1,"ip":0,"op":10,"st":0,"ks":{}}]}"#
+
+test "an image outside the file is asked for, then drawn" {
+    let doc = parse(PICTURE)?
+    assert doc.missing() == ["images/a.png"]
+    assert !doc.set_image("images/a.png", [1, 2, 3])
+    assert !doc.set_image("other.png", tiny_png()?)
+    assert doc.set_image("images/a.png", tiny_png()?)
+    assert doc.missing().len() == 0
+    let r = Renderer.new(20, 10)
+    let c = r.draw(doc, 0.0)?
+    assert pixel(c, 1, 5) == 0xFF0000FFu32
+    assert pixel(c, 18, 5) == 0x80800000u32
+}
+
+test "an embedded image is read with the file" {
+    let uri = "data:image/png;base64,${std.enc.base64_str(tiny_png()?, .Standard)}"
+    let doc = parse(PICTURE.replace("images/", "").replace("a.png", uri))?
+    doc.load_embedded()
+    assert doc.missing().len() == 0
+    assert doc.warnings.len() == 0
+    assert doc.assets[0].mips.len() == 2
+    let broken = parse(PICTURE.replace("images/", "").replace("a.png", "data:image/png;base64,AAAA"))?
+    broken.load_embedded()
+    assert broken.warnings.len() == 1
+}
+
+test "image paths cannot leave the animation's folder" {
+    assert stays_inside("images/a.png")
+    assert !stays_inside("../a.png")
+    assert !stays_inside("/etc/a.png")
+    assert !stays_inside("file:///a.png")
 }

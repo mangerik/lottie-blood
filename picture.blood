@@ -1,0 +1,144 @@
+/// Image assets: loading, smaller copies for sharp downscaling, and sampling.
+namespace lottie
+
+/// Premultiplied RGBA8 pixels.
+pub struct Mip {
+    pub w: u64,
+    pub h: u64,
+    pub px: Vec<u8>,
+}
+
+/// Gives the asset its picture as straight RGBA. False when the size and the pixels disagree.
+pub fn Asset.set_pixels(mut a: Asset, w: u64, h: u64, move px: Vec<u8>) -> bool {
+    let n = px.len()
+    if w == 0 || h == 0 || w > 0xFFFF || h > 0xFFFF || n != w * h * 4 { return false }
+    let d = px.slice_mut(0, n)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let p = std.bytes.load_u32_le(d, i)
+        let alpha = p >> 24u32
+        if alpha < 255u32 { std.bytes.store_u32_le_slice(mut d, i, scale_px(p | 0xFF00_0000u32, alpha)) }
+        i += 4
+    }
+    a.mips = [Mip { w, h, px: move px }]
+    while a.mips[a.mips.len() - 1].w > 1 || a.mips[a.mips.len() - 1].h > 1 {
+        let next = a.mips[a.mips.len() - 1].halved()
+        a.mips.push(move next)
+    }
+    true
+}
+
+/// Decodes a PNG, JPEG or WebP into the asset. False when it cannot be read.
+///
+/// The parser leaves this to its caller, so the web build can use the browser's decoders and
+/// stay a third of the size.
+pub fn Asset.load(mut a: Asset, bytes: [u8]) -> bool {
+    let pic = image.decode(bytes, image.Caps.default()) catch { _ => return false }
+    let image.Image { w, h, pixels } = move pic
+    a.set_pixels(w.to_u64(), h.to_u64(), move pixels)
+}
+
+pub fn Asset.is_embedded(a: Asset) -> bool { a.path.starts_with("data:") }
+
+priv fn Asset.load_data_uri(mut a: Asset) -> bool {
+    let at = a.path.find(";base64,") catch { _ => return false }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(a.path[at + 8..a.path.len()]), .Standard) catch { _ => return false }
+    a.load(bytes)
+}
+
+/// Decodes the images kept inside the file. Ones that cannot be read are added to the warnings.
+pub fn Doc.load_embedded(mut d: Doc) {
+    for a in mut d.assets {
+        if a.is_embedded() && !a.load_data_uri() { d.warnings.push("embedded image `${a.id}`, which cannot be decoded") }
+    }
+}
+
+/// Paths of images that are kept outside the file and not loaded yet.
+pub fn Doc.missing(d: Doc) -> Vec<str> {
+    [a.path.clone() for a in d.assets if a.path != "" && !a.is_embedded() && a.mips.len() == 0]
+}
+
+/// Loads every asset kept at `path`. False when none is, or the image cannot be read.
+pub fn Doc.set_image(mut d: Doc, path: str, bytes: [u8]) -> bool {
+    let ok = false
+    for a in mut d.assets { if path != "" && a.path == path { ok = a.load(bytes) } }
+    ok
+}
+
+/// Half the size, rounded up. Each pixel is the average of four, repeating the last row and column.
+priv fn Mip.halved(m: Mip) -> Mip {
+    let w = (m.w + 1) / 2
+    let h = (m.h + 1) / 2
+    let px = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h {
+        let y1 = std.num.min<u64>(y * 2 + 1, m.h - 1)
+        for x in 0..w {
+            let x1 = std.num.min<u64>(x * 2 + 1, m.w - 1)
+            for k in 0..4u64 {
+                let sum = m.px[(y * 2 * m.w + x * 2) * 4 + k].to_u32() + m.px[(y * 2 * m.w + x1) * 4 + k].to_u32()
+                    + m.px[(y1 * m.w + x * 2) * 4 + k].to_u32() + m.px[(y1 * m.w + x1) * 4 + k].to_u32()
+                px.push(((sum + 2u32) / 4u32).to_u8())
+            }
+        }
+    }
+    Mip { w, h, px: move px }
+}
+
+/// `p` to `q`, `f` of 256 parts of the way.
+@inline
+@overflow(wrap)
+priv fn blend_px(p: u32, q: u32, f: u32) -> u32 {
+    let g = 256u32 - f
+    let rb = ((p & 0x00FF_00FFu32) * g + (q & 0x00FF_00FFu32) * f + 0x0080_0080u32) >> 8u32
+    let ga = ((p >> 8u32) & 0x00FF_00FFu32) * g + ((q >> 8u32) & 0x00FF_00FFu32) * f + 0x0080_0080u32
+    (rb & 0x00FF_00FFu32) | (ga & 0xFF00_FF00u32)
+}
+
+/// Paints an image over `dst` wherever `cover` has alpha. `inv` maps canvas to full-size image pixels.
+priv fn texture(mut dst: Vec<u8>, cover: Sheet, inv: svg.Transform, mips: [Mip]) {
+    let o = inv.apply(0.0, 0.0)
+    let ex = inv.apply(1.0, 0.0)
+    let ey = inv.apply(0.0, 1.0)
+    // Image pixels per canvas pixel picks the copy to read: each level covers four times the area.
+    let area = std.f64.abs((ex.x - o.x) * (ey.y - o.y) - (ex.y - o.y) * (ey.x - o.x))
+    let level: u64 = 0
+    let shrink: f64 = 1.0
+    while level + 1 < mips.len() && area > shrink * shrink * 2.0 { level += 1; shrink = shrink * 2.0 }
+    let mip = mips[level]
+    let right = (mip.w - 1).to_f64()
+    let bottom = (mip.h - 1).to_f64()
+    let dx = (ex.x - o.x) / shrink
+    let dy = (ex.y - o.y) / shrink
+    let b = cover.used
+    let width = cover.c.width
+    let d = dst.slice_mut(0, dst.len())
+    let s = mip.px.view_of()
+    for y in b.y0..b.y1 {
+        let start = inv.apply(b.x0.to_f64() + 0.5, y.to_f64() + 0.5)
+        let u0 = start.x / shrink - 0.5
+        let v0 = start.y / shrink - 0.5
+        for x in b.x0..b.x1 {
+            let i = (y * width + x) * 4
+            let c = std.bytes.load_u32_le(cover.c.pixels, i) >> 24u32
+            if c == 0u32 { continue }
+            let along = (x - b.x0).to_f64()
+            let u = std.num.clamp<f64>(u0 + dx * along, 0.0, right)
+            let v = std.num.clamp<f64>(v0 + dy * along, 0.0, bottom)
+            let iu = u.to_u64()
+            let iv = v.to_u64()
+            let fu = ((u - iu.to_f64()) * 256.0).to_u32()
+            let fv = ((v - iv.to_f64()) * 256.0).to_u32()
+            let a = (iv * mip.w + iu) * 4
+            let p = std.bytes.load_u32_le(s, a)
+            if fu != 0u32 || fv != 0u32 {
+                let step: u64 = if iu + 1 < mip.w { 4 } else { 0 }
+                let below = if iv + 1 < mip.h { a + mip.w * 4 } else { a }
+                p = blend_px(
+                    blend_px(p, std.bytes.load_u32_le(s, a + step), fu),
+                    blend_px(std.bytes.load_u32_le(s, below), std.bytes.load_u32_le(s, below + step), fu), fv)
+            }
+            let q = if c == 255u32 { p } else { scale_px(p, c) }
+            std.bytes.store_u32_le_slice(mut d, i, if (q >> 24u32) == 255u32 { q } else { over_px(std.bytes.load_u32_le(d, i), q) })
+        }
+    }
+}

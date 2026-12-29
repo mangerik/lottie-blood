@@ -6,7 +6,7 @@ blood build lottie_web --release --opt 3 --emit cdylib --target wasm32-unknown-u
 python3 - <<'P'
 import base64, json
 read = lambda p: open(p, encoding="utf-8").read()
-names = {"Ninja": "adrock", "2016": "happy2016", "Gatin": "gatin", "Features": "features"}
+names = {"Ninja": "adrock", "2016": "happy2016", "Gatin": "gatin", "Features": "features", "Images": "images"}
 data = json.dumps({k: read(f"samples/{v}.json") for k, v in names.items()}, ensure_ascii=False).replace("<", "\\u003c")
 page = read("web/demo.html").replace("@PLAYER@", read("web/player.js").replace("export class", "class"))
 page = page.replace("@WASM@", base64.b64encode(open("build/lottie.wasm", "rb").read()).decode()).replace("@SAMPLES@", data)

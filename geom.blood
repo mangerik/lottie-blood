@@ -182,6 +182,46 @@ pub fn Contour.transform(mut c: Contour, m: svg.Transform) {
     }
 }
 
+/// Rounds corners between straight sides, as the Round Corners modifier does.
+pub fn Contour.round(mut c: Contour, radius: f64) {
+    let n = c.segs.len()
+    if n == 0 || radius <= 0.0 { return }
+    for i in 1..n {
+        // A trim that wraps around leaves separate pieces, with no corner between them.
+        if !same(c.segs[i - 1].x3, c.segs[i].x0) || !same(c.segs[i - 1].y3, c.segs[i].y0) { return }
+    }
+    let count = if c.closed { n } else { n + 1 }
+    let v: Vec<f64> = []
+    for i in 0..count {
+        let after = c.segs[i % n]
+        let before = c.segs[(i + n - 1) % n]
+        let end = !c.closed && (i == 0 || i == n)
+        let x = if i < n { after.x0 } else { before.x3 }
+        let y = if i < n { after.y0 } else { before.y3 }
+        let ix = if !c.closed && i == 0 { 0.0 } else { before.x2 - x }
+        let iy = if !c.closed && i == 0 { 0.0 } else { before.y2 - y }
+        let ox = if i < n { after.x1 - x } else { 0.0 }
+        let oy = if i < n { after.y1 - y } else { 0.0 }
+        if end || !same(ix, 0.0) || !same(iy, 0.0) || !same(ox, 0.0) || !same(oy, 0.0) {
+            vertex(mut v, x, y, ix, iy, ox, oy)
+            continue
+        }
+        let (ax, ay) = toward(x, y, before.x0, before.y0, radius)
+        let (bx, by) = toward(x, y, after.x3, after.y3, radius)
+        vertex(mut v, x + ax, y + ay, 0.0, 0.0, -ax * KAPPA, -ay * KAPPA)
+        vertex(mut v, x + bx, y + by, -bx * KAPPA, -by * KAPPA, 0.0, 0.0)
+    }
+    c = Contour.from_vertices(v, c.closed)
+}
+
+/// The step from one point toward another, at most `radius` long and at most half way.
+priv fn toward(x: f64, y: f64, tx: f64, ty: f64, radius: f64) -> (f64, f64) {
+    let d = dist(x, y, tx, ty)
+    if d <= 0.0 { return (0.0, 0.0) }
+    let k = std.num.min<f64>(d / 2.0, radius) / d
+    ((tx - x) * k, (ty - y) * k)
+}
+
 priv const LENGTH_STEPS: u64 = 40
 
 pub fn Contour.lengths(c: Contour) -> Vec<f64> {

@@ -37,7 +37,7 @@ pub struct Xform {
 }
 
 @derive(Copy, Eq)
-pub enum Kind { Group, Path, Ellipse, Rect, Star, Fill, Stroke, Trim, Other }
+pub enum Kind { Group, Path, Ellipse, Rect, Star, Fill, Stroke, Trim, Round, Repeat, Other }
 
 /// One entry of a shape layer. Which properties matter depends on `kind`.
 pub struct Item {
@@ -76,6 +76,11 @@ pub struct Item {
     pub end: Prop,
     pub offset: Prop,
     pub sequential: bool,
+    /// Repeater: how many copies, whether later ones go on top, and opacity at both ends.
+    pub copies: Prop,
+    pub stack_up: bool,
+    pub first_opacity: Prop,
+    pub last_opacity: Prop,
 }
 
 @derive(Copy, Eq)
@@ -111,9 +116,16 @@ pub struct Layer {
     pub remap: Prop,
 }
 
+/// A precomp when it has layers, or else an image.
 pub struct Asset {
     pub id: str,
     pub layers: Vec<Layer>,
+    pub w: f64,
+    pub h: f64,
+    /// A `data:` URI, or where the image is relative to the file. Empty for a precomp.
+    pub path: str,
+    /// The image at full size, then halved again and again. Empty until it is loaded.
+    pub mips: Vec<Mip>,
 }
 
 pub struct Doc {
@@ -312,6 +324,7 @@ priv fn Item.empty(kind: Kind) -> Item {
         gradient: 0, stops: Prop.none(), stop_count: 0,
         g_start: Prop.pair(0.0, 0.0), g_end: Prop.pair(0.0, 0.0),
         start: Prop.of(0.0), end: Prop.of(100.0), offset: Prop.of(0.0), sequential: false,
+        copies: Prop.of(0.0), stack_up: false, first_opacity: Prop.of(100.0), last_opacity: Prop.of(100.0),
     }
 }
 
@@ -367,12 +380,13 @@ priv fn parse_item(o: std.json.Value, mut c: Ctx) -> Item {
         else if ty == "fl" || ty == "gf" { .Fill }
         else if ty == "st" || ty == "gs" { .Stroke }
         else if ty == "tm" { .Trim }
+        else if ty == "rd" { .Round }
+        else if ty == "rp" { .Repeat }
         else { .Other }
     let it = Item.empty(kind)
     // `mm` (merge paths) is ignored by the lottie-web SVG player too.
     if kind == .Other && ty != "tr" && !flag_of(o, "hd") {
-        warn(mut c, if ty == "mm" { "merge paths" } else if ty == "rp" { "repeaters" }
-            else if ty == "rd" { "rounded corners" } else { "shape type `$ty`" })
+        warn(mut c, if ty == "mm" { "merge paths" } else { "shape type `$ty`" })
     }
     it.reversed = int_of(o, "d", 1) == 3
     if kind == .Group {
@@ -408,6 +422,17 @@ priv fn parse_item(o: std.json.Value, mut c: Ctx) -> Item {
         it.end = prop_at(o, "e", mut c, Prop.of(100.0))
         it.offset = prop_at(o, "o", mut c, Prop.of(0.0))
         it.sequential = int_of(o, "m", 1) == 2
+    } else if kind == .Round {
+        it.round = prop_at(o, "r", mut c, Prop.of(0.0))
+    } else if kind == .Repeat {
+        it.copies = prop_at(o, "c", mut c, Prop.of(0.0))
+        it.offset = prop_at(o, "o", mut c, Prop.of(0.0))
+        it.stack_up = int_of(o, "m", 1) == 2
+        if o.get_view("tr") is .Some(tr) {
+            it.tr = parse_xform(tr, mut c)
+            it.first_opacity = prop_at(tr, "so", mut c, Prop.of(100.0))
+            it.last_opacity = prop_at(tr, "eo", mut c, Prop.of(100.0))
+        }
     }
     it
 }
@@ -443,7 +468,6 @@ priv fn hex_color(s: str) -> Vec<f64> {
 
 priv fn parse_layer(o: std.json.Value, fps: f64, mut c: Ctx) -> Layer {
     let ty = std.num.max<i64>(int_of(o, "ty", 3), 0).to_u64()
-    if ty == 2 { warn(mut c, "image layers") }
     if ty == 5 { warn(mut c, "text layers") }
     if ty > 5 { warn(mut c, "layer type $ty") }
     if flag_of(o, "ao") { warn(mut c, "auto-orient") }
@@ -510,6 +534,17 @@ priv fn parse_layers(o: std.json.Value, fps: f64, mut c: Ctx) -> Vec<Layer> {
     out
 }
 
+priv fn parse_asset(o: std.json.Value, fps: f64, mut c: Ctx) -> Asset {
+    let a = Asset {
+        id: text_of(o, "id"), layers: parse_layers(o, fps, mut c),
+        w: num_of(o, "w", 0.0), h: num_of(o, "h", 0.0), path: "", mips: [],
+    }
+    let file = text_of(o, "p")
+    if file == "" || o.get_view("layers") is .Some(_) { return a }
+    a.path = if flag_of(o, "e") || file.starts_with("data:") { file } else { "${text_of(o, "u")}$file" }
+    a
+}
+
 /// Whether `version` ("4.1.7") is older than `major.minor.patch`.
 pub fn older_than(version: str, major: u64, minor: u64, patch: u64) -> bool {
     let parts: Vec<u64> = []
@@ -532,7 +567,7 @@ pub fn parse(text: str) -> Doc fails { Error } {
     if root.get_view("assets") is .Some(list) {
         for k in 0..list.len() {
             if list.at_view(k) is .Some(a) {
-                assets.push(Asset { id: text_of(a, "id"), layers: parse_layers(a, fps, mut c) })
+                assets.push(parse_asset(a, fps, mut c))
             }
         }
     }
