@@ -95,6 +95,7 @@ pub struct Mask {
 }
 
 pub struct Layer {
+    pub name: str,
     pub ty: u64,
     pub ind: i64,
     pub parent: i64,
@@ -114,6 +115,7 @@ pub struct Layer {
     pub color: Vec<f64>,
     pub has_remap: bool,
     pub remap: Prop,
+    pub text: Text,
 }
 
 /// A precomp when it has layers, or else an image.
@@ -136,6 +138,8 @@ pub struct Doc {
     pub op: f64,
     pub layers: Vec<Layer>,
     pub assets: Vec<Asset>,
+    pub fonts: Vec<FontRef>,
+    pub chars: Vec<Char>,
     /// Features the file uses that this renderer ignores.
     pub warnings: Vec<str>,
 }
@@ -149,8 +153,9 @@ priv struct Ctx {
 }
 
 priv fn warn(mut c: Ctx, text: str) {
-    for w in c.warnings { if w == text { return } }
-    c.warnings.push(text.clone())
+    let line = "$text not supported, ignored"
+    for w in c.warnings { if w == line { return } }
+    c.warnings.push(move line)
 }
 
 pub fn Prop.of(v: f64) -> Prop { Prop { keys: [], fixed: [v] } }
@@ -466,19 +471,95 @@ priv fn hex_color(s: str) -> Vec<f64> {
     ]
 }
 
-priv fn parse_layer(o: std.json.Value, fps: f64, mut c: Ctx) -> Layer {
-    let ty = std.num.max<i64>(int_of(o, "ty", 3), 0).to_u64()
-    if ty == 5 { warn(mut c, "text layers") }
-    if ty > 5 { warn(mut c, "layer type $ty") }
-    if flag_of(o, "ao") { warn(mut c, "auto-orient") }
-    if num_of(o, "bm", 0.0) != 0.0 { warn(mut c, "blend modes") }
-    if o.get_view("ef") is .Some(ef) { if ef.len() > 0 { warn(mut c, "layer effects") } }
+priv fn parse_items(o: std.json.Value, mut c: Ctx) -> Vec<Item> {
     let items: Vec<Item> = []
     if o.get_view("shapes") is .Some(list) {
         for k in 0..list.len() {
             if list.at_view(k) is .Some(s) { items.push(parse_item(s, mut c)) }
         }
     }
+    items
+}
+
+/// An RGB color, from 0 to 1. Some old files use 0 to 255.
+priv fn color_at(o: std.json.Value, key: str) -> Vec<f64> {
+    let v = numbers_at(o, key)
+    if v.len() < 3 { return [] }
+    let k = if v[0] > 1.0 || v[1] > 1.0 || v[2] > 1.0 { 255.0 } else { 1.0 }
+    [v[0] / k, v[1] / k, v[2] / k]
+}
+
+priv fn parse_style(o: std.json.Value, t: f64) -> TextStyle {
+    let size = numbers_at(o, "sz")
+    let corner = numbers_at(o, "ps")
+    let box: Vec<f64> = if size.len() == 2 { [pick(corner, 0, 0.0), if corner.len() > 1 { corner[1] } else { 0.0 }, size[0], size[1]] } else { [] }
+    TextStyle {
+        t, text: text_of(o, "t"), font: text_of(o, "f"), size: num_of(o, "s", 12.0),
+        align: std.num.max<i64>(int_of(o, "j", 0), 0).to_u64(), tracking: num_of(o, "tr", 0.0),
+        line_height: num_of(o, "lh", 0.0), rise: num_of(o, "ls", 0.0),
+        fill: color_at(o, "fc"), stroke: color_at(o, "sc"), stroke_width: num_of(o, "sw", 0.0),
+        box: move box, fit: false, max_width: 0.0,
+    }
+}
+
+priv fn maybe_prop(o: std.json.Value, key: str, mut c: Ctx) -> Option<Prop> {
+    if o.get_view(key) is .Some(v) {
+        let p = parse_prop(v, mut c)
+        if p.keys.len() > 0 || p.fixed.len() > 0 { return .Some(move p) }
+    }
+    .None
+}
+
+priv fn parse_animator(sel: std.json.Value, a: std.json.Value, mut c: Ctx) -> Animator {
+    if int_of(sel, "t", 0) != 0 { warn(mut c, "text selectors driven by expressions") }
+    for key in ["rx", "ry"] { if a.get_view(key) is .Some(_) { warn(mut c, "3D text rotation") } }
+    for key in ["fh", "fs", "fb", "bl"] { if a.get_view(key) is .Some(_) { warn(mut c, "text hue, saturation, brightness or blur") } }
+    Animator {
+        start: prop_at(sel, "s", mut c, Prop.of(0.0)), end: maybe_prop(sel, "e", mut c),
+        offset: prop_at(sel, "o", mut c, Prop.of(0.0)), amount: prop_at(sel, "a", mut c, Prop.of(100.0)),
+        ease_low: prop_at(sel, "ne", mut c, Prop.of(0.0)), ease_high: prop_at(sel, "xe", mut c, Prop.of(0.0)),
+        smooth: prop_at(sel, "sm", mut c, Prop.of(100.0)),
+        based_on: std.num.max<i64>(int_of(sel, "b", 1), 0).to_u64(), shape: std.num.max<i64>(int_of(sel, "sh", 1), 0).to_u64(),
+        by_index: int_of(sel, "r", 1) == 2, random: flag_of(sel, "rn"),
+        pos: maybe_prop(a, "p", mut c), anchor: maybe_prop(a, "a", mut c), scale: maybe_prop(a, "s", mut c), rot: maybe_prop(a, "r", mut c),
+        skew: maybe_prop(a, "sk", mut c), skew_axis: maybe_prop(a, "sa", mut c), opacity: maybe_prop(a, "o", mut c), tracking: maybe_prop(a, "t", mut c),
+        fill: maybe_prop(a, "fc", mut c), stroke: maybe_prop(a, "sc", mut c), stroke_width: maybe_prop(a, "sw", mut c),
+    }
+}
+
+priv fn parse_text(o: std.json.Value, mut c: Ctx) -> Text {
+    let x = Text.none()
+    let .Some(t) = o.get_view("t") else { return x }
+    if t.get_view("d") is .Some(d) {
+        if d.get_view("k") is .Some(keys) {
+            for i in 0..keys.len() {
+                if keys.at_view(i) is .Some(key) { if key.get_view("s") is .Some(s) { x.styles.push(parse_style(s, num_of(key, "t", 0.0))) } }
+            }
+        }
+        if d.get_view("x") is .Some(e) { if e.is_str() { warn(mut c, "expressions") } }
+    }
+    if t.get_view("p") is .Some(p) { if p.get_view("m") is .Some(_) { warn(mut c, "text on a path") } }
+    if t.get_view("m") is .Some(m) {
+        x.group = std.num.max<i64>(int_of(m, "g", 1), 1).to_u64()
+        x.group_align = prop_at(m, "a", mut c, Prop.pair(0.0, 0.0))
+    }
+    if t.get_view("a") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(a) {
+                if a.get_view("s") is .Some(sel) { if a.get_view("a") is .Some(what) { x.animators.push(parse_animator(sel, what, mut c)) } }
+            }
+        }
+    }
+    x
+}
+
+priv fn parse_layer(o: std.json.Value, fps: f64, mut c: Ctx) -> Layer {
+    let ty = std.num.max<i64>(int_of(o, "ty", 3), 0).to_u64()
+    if ty > 5 { warn(mut c, "layer type $ty") }
+    if flag_of(o, "ao") { warn(mut c, "auto-orient") }
+    if num_of(o, "bm", 0.0) != 0.0 { warn(mut c, "blend modes") }
+    if o.get_view("ef") is .Some(ef) { if ef.len() > 0 { warn(mut c, "layer effects") } }
+    let items = parse_items(o, mut c)
     let masks: Vec<Mask> = []
     if o.get_view("masksProperties") is .Some(list) {
         for k in 0..list.len() {
@@ -509,7 +590,7 @@ priv fn parse_layer(o: std.json.Value, fps: f64, mut c: Ctx) -> Layer {
     let solid = ty == 1
     let stretch = num_of(o, "sr", 1.0)
     Layer {
-        ty,
+        name: text_of(o, "nm"), ty,
         ind: int_of(o, "ind", -1), parent: int_of(o, "parent", -1),
         ip: num_of(o, "ip", 0.0), op: num_of(o, "op", 0.0), st: num_of(o, "st", 0.0),
         stretch: if stretch == 0.0 { 1.0 } else { stretch },
@@ -521,6 +602,7 @@ priv fn parse_layer(o: std.json.Value, fps: f64, mut c: Ctx) -> Layer {
         h: num_of(o, if solid { "sh" } else { "h" }, 0.0),
         color: hex_color(text_of(o, "sc")),
         has_remap, remap: move remap,
+        text: if ty == 5 { parse_text(o, mut c) } else { Text.none() },
     }
 }
 
@@ -571,10 +653,30 @@ pub fn parse(text: str) -> Doc fails { Error } {
             }
         }
     }
+    let fonts: Vec<FontRef> = []
+    if root.get_view("fonts") is .Some(set) {
+        if set.get_view("list") is .Some(list) {
+            for k in 0..list.len() {
+                if list.at_view(k) is .Some(f) {
+                    fonts.push(FontRef { name: text_of(f, "fName"), family: text_of(f, "fFamily"), style: text_of(f, "fStyle"), ascent: num_of(f, "ascent", 0.0), file: .None })
+                }
+            }
+        }
+    }
+    let chars: Vec<Char> = []
+    if root.get_view("chars") is .Some(list) {
+        for k in 0..list.len() {
+            if list.at_view(k) is .Some(ch) {
+                let items: Vec<Item> = []
+                if ch.get_view("data") is .Some(data) { items = parse_items(data, mut c) }
+                chars.push(Char { ch: text_of(ch, "ch"), family: text_of(ch, "fFamily"), style: text_of(ch, "style"), w: num_of(ch, "w", 0.0), items: move items })
+            }
+        }
+    }
     let Ctx { warnings, .. } = move c
     Doc {
         w: w.to_u64(), h: h.to_u64(), fps,
         ip: num_of(root, "ip", 0.0), op: num_of(root, "op", 0.0),
-        layers: move layers, assets: move assets, warnings: move warnings,
+        layers: move layers, assets: move assets, fonts: move fonts, chars: move chars, warnings: move warnings,
     }
 }

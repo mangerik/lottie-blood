@@ -1,0 +1,242 @@
+/// TrueType outlines: enough of the format to place and draw single characters.
+namespace lottie
+
+/// A parsed font file. Reads past the end of a damaged file give zeros, never a trap.
+pub struct Font {
+    data: Vec<u8>,
+    upem: f64,
+    /// Ascent for a text size of 1.
+    pub ascent: f64,
+    glyphs: u64,
+    long_loca: bool,
+    loca: u64,
+    glyf: u64,
+    hmtx: u64,
+    metrics: u64,
+    cmap: u64,
+    cmap_wide: bool,
+}
+
+priv fn u16_at(d: [u8], at: u64) -> u64 {
+    if at + 2 > d.len() { return 0 }
+    d[at].to_u64() * 256 + d[at + 1].to_u64()
+}
+priv fn u32_at(d: [u8], at: u64) -> u64 { u16_at(d, at) * 65536 + u16_at(d, at + 2) }
+priv fn i16_at(d: [u8], at: u64) -> f64 { signed(u16_at(d, at), 65536) }
+priv fn signed(v: u64, range: u64) -> f64 { if v * 2 >= range { v.to_f64() - range.to_f64() } else { v.to_f64() } }
+
+priv fn table_at(d: [u8], base: u64, tag: str) -> u64 {
+    let want = u32_at(std.bytes.of_str(tag), 0)
+    for i in 0..u16_at(d, base + 4) {
+        let at = base + 12 + i * 16
+        if u32_at(d, at) == want { return u32_at(d, at + 8) }
+    }
+    0
+}
+
+/// Reads a `.ttf`, or the first font of a `.ttc`. None for other formats, including CFF outlines.
+pub fn Font.parse(move data: Vec<u8>) -> Option<Font> {
+    let base: u64 = if u32_at(data, 0) == 0x7474_6366 { u32_at(data, 12) } else { 0 }
+    let head = table_at(data, base, "head")
+    let hhea = table_at(data, base, "hhea")
+    let maxp = table_at(data, base, "maxp")
+    let loca = table_at(data, base, "loca")
+    let glyf = table_at(data, base, "glyf")
+    let hmtx = table_at(data, base, "hmtx")
+    let maps = table_at(data, base, "cmap")
+    if head == 0 || hhea == 0 || maxp == 0 || loca == 0 || glyf == 0 || hmtx == 0 || maps == 0 { return .None }
+    let upem = u16_at(data, head + 18).to_f64()
+    if upem < 16.0 { return .None }
+    let narrow: u64 = 0
+    let wide: u64 = 0
+    for i in 0..u16_at(data, maps + 2) {
+        let at = maps + u32_at(data, maps + 4 + i * 8 + 4)
+        let format = u16_at(data, at)
+        if format == 4 { narrow = at }
+        if format == 12 { wide = at }
+    }
+    if narrow == 0 && wide == 0 { return .None }
+    let ascent = i16_at(data, hhea + 4) / upem
+    let glyphs = u16_at(data, maxp + 4)
+    let long_loca = u16_at(data, head + 50) != 0
+    let metrics = u16_at(data, hhea + 34)
+    .Some(Font {
+        data: move data, upem, ascent, glyphs, long_loca, loca, glyf, hmtx, metrics,
+        cmap: if wide != 0 { wide } else { narrow }, cmap_wide: wide != 0,
+    })
+}
+
+/// The glyph for a character, or 0 when the font has none.
+pub fn Font.glyph(f: Font, code: u32) -> u64 {
+    let d = f.data.view_of()
+    let c = code.to_u64()
+    if f.cmap_wide {
+        for i in 0..std.num.min<u64>(u32_at(d, f.cmap + 12), 100000) {
+            let at = f.cmap + 16 + i * 12
+            let first = u32_at(d, at)
+            if c < first { break }
+            if c <= u32_at(d, at + 4) { return u32_at(d, at + 8) + c - first }
+        }
+        return 0
+    }
+    if c > 0xFFFF { return 0 }
+    let twice = u16_at(d, f.cmap + 6)
+    let ends = f.cmap + 14
+    let starts = ends + twice + 2
+    for i in 0..twice / 2 {
+        if u16_at(d, ends + i * 2) < c { continue }
+        let start = u16_at(d, starts + i * 2)
+        if c < start { return 0 }
+        let delta = u16_at(d, starts + twice + i * 2)
+        let slot = starts + twice * 2 + i * 2
+        let range = u16_at(d, slot)
+        if range == 0 { return (c + delta) % 65536 }
+        let g = u16_at(d, slot + range + (c - start) * 2)
+        return if g == 0 { 0 } else { (g + delta) % 65536 }
+    }
+    0
+}
+
+/// Advance width of a glyph for a text size of 1.
+pub fn Font.advance(f: Font, glyph: u64) -> f64 {
+    if f.metrics == 0 { return 0.0 }
+    u16_at(f.data, f.hmtx + std.num.min<u64>(glyph, f.metrics - 1) * 4).to_f64() / f.upem
+}
+
+/// The outline of a glyph for a text size of 1, with y pointing down.
+pub fn Font.outline(f: Font, glyph: u64) -> Vec<Contour> {
+    let out: Vec<Contour> = []
+    f.gather(glyph, 0, mut out)
+    let k = 1.0 / f.upem
+    for c in mut out { c.transform(svg.tf_scale(k, -k)) }
+    out
+}
+
+@derive(Copy)
+priv struct Dot { x: f64, y: f64, on: bool }
+
+priv fn middle(a: Dot, b: Dot) -> Dot { Dot { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0, on: true } }
+
+priv fn Font.gather(f: Font, glyph: u64, depth: u64, mut out: Vec<Contour>) {
+    if glyph >= f.glyphs || depth > 6 || out.len() > 5000 { return }
+    let d = f.data.view_of()
+    let from = if f.long_loca { u32_at(d, f.loca + glyph * 4) } else { u16_at(d, f.loca + glyph * 2) * 2 }
+    let to = if f.long_loca { u32_at(d, f.loca + glyph * 4 + 4) } else { u16_at(d, f.loca + glyph * 2 + 2) * 2 }
+    if to <= from { return }
+    let at = f.glyf + from
+    let count = i16_at(d, at)
+    if count < 0.0 { f.parts(at + 10, depth, mut out); return }
+    let n = count.to_u64()
+    if n == 0 { return }
+    let ends = at + 10
+    let total = u16_at(d, ends + (n - 1) * 2) + 1
+    let p = ends + n * 2 + 2 + u16_at(d, ends + n * 2)
+    let flags: Vec<u8> = []
+    while flags.len() < total {
+        if p >= d.len() { return }
+        let flag = d[p]
+        p += 1
+        flags.push(flag)
+        if (flag & 8u8) != 0u8 && p < d.len() {
+            for _ in 0..d[p].to_u64() { if flags.len() < total { flags.push(flag) } }
+            p += 1
+        }
+    }
+    let dots = Vec.with_capacity<Dot>(total)
+    let x: f64 = 0.0
+    for flag in flags {
+        x += step_of(d, mut p, (flag & 2u8) != 0u8, (flag & 16u8) != 0u8)
+        dots.push(Dot { x, y: 0.0, on: (flag & 1u8) != 0u8 })
+    }
+    let y: f64 = 0.0
+    for i in 0..total {
+        y += step_of(d, mut p, (flags[i] & 4u8) != 0u8, (flags[i] & 32u8) != 0u8)
+        dots[i].y = y
+    }
+    let first: u64 = 0
+    for c in 0..n {
+        let last = u16_at(d, ends + c * 2) + 1
+        if last > total || last < first { return }
+        if last - first >= 2 { out.push(contour_of(dots[first..last])) }
+        first = last
+    }
+}
+
+/// One coordinate step. `short` ones are a byte with the sign in `same`.
+priv fn step_of(d: [u8], mut p: u64, short: bool, same: bool) -> f64 {
+    if short {
+        let v = if p < d.len() { d[p].to_f64() } else { 0.0 }
+        p += 1
+        return if same { v } else { -v }
+    }
+    if same { return 0.0 }
+    let v = i16_at(d, p)
+    p += 2
+    v
+}
+
+/// Joins on-curve and off-curve points. Two off-curve points in a row have an on-curve one between.
+priv fn contour_of(dots: [Dot]) -> Contour {
+    let n = dots.len()
+    let begin: u64 = 0
+    while begin < n && !dots[begin].on { begin += 1 }
+    let start = if begin < n { dots[begin] } else { middle(dots[0], dots[n - 1]) }
+    if begin == n { begin = n - 1 }
+    let segs: Vec<Cubic> = []
+    let pen = start
+    let bend: Option<Dot> = .None
+    for i in 1..=n {
+        let q = if i == n { start } else { dots[(begin + i) % n] }
+        let goal = q
+        if bend is .Some(b) {
+            goal = if q.on { q } else { middle(b, q) }
+            segs.push(Cubic {
+                x0: pen.x, y0: pen.y,
+                x1: pen.x + (b.x - pen.x) * 2.0 / 3.0, y1: pen.y + (b.y - pen.y) * 2.0 / 3.0,
+                x2: goal.x + (b.x - goal.x) * 2.0 / 3.0, y2: goal.y + (b.y - goal.y) * 2.0 / 3.0,
+                x3: goal.x, y3: goal.y,
+            })
+            pen = goal
+        } else if q.on {
+            segs.push(Cubic { x0: pen.x, y0: pen.y, x1: pen.x, y1: pen.y, x2: q.x, y2: q.y, x3: q.x, y3: q.y })
+            pen = q
+        }
+        bend = if q.on { .None } else { .Some(q) }
+    }
+    Contour { segs: move segs, closed: true }
+}
+
+/// Draws a glyph made of other glyphs, such as an accented letter.
+priv fn Font.parts(f: Font, start: u64, depth: u64, mut out: Vec<Contour>) {
+    let d = f.data.view_of()
+    let p = start
+    for _ in 0..64 {
+        let flags = u16_at(d, p)
+        let glyph = u16_at(d, p + 2)
+        p += 4
+        let dx: f64 = 0.0
+        let dy: f64 = 0.0
+        if (flags & 1) != 0 {
+            dx = i16_at(d, p); dy = i16_at(d, p + 2); p += 4
+        } else {
+            let both = u16_at(d, p)
+            dx = signed(both / 256, 256); dy = signed(both % 256, 256); p += 2
+        }
+        // Without this flag the numbers are point indexes to line up, which fonts hardly use.
+        if (flags & 2) == 0 { dx = 0.0; dy = 0.0 }
+        let m = svg.tf_identity()
+        if (flags & 8) != 0 {
+            let s = i16_at(d, p) / 16384.0
+            m = svg.tf_scale(s, s); p += 2
+        } else if (flags & 64) != 0 {
+            m = svg.tf_scale(i16_at(d, p) / 16384.0, i16_at(d, p + 2) / 16384.0); p += 4
+        } else if (flags & 128) != 0 {
+            m = svg.Transform { a: i16_at(d, p) / 16384.0, b: i16_at(d, p + 2) / 16384.0, c: i16_at(d, p + 4) / 16384.0, d: i16_at(d, p + 6) / 16384.0, e: 0.0, f: 0.0 }
+            p += 8
+        }
+        let from = out.len()
+        f.gather(glyph, depth + 1, mut out)
+        for i in from..out.len() { out[i].transform(svg.tf_mul(svg.tf_translate(dx, dy), m)) }
+        if (flags & 32) == 0 { break }
+    }
+}

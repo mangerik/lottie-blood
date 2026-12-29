@@ -1,0 +1,438 @@
+/// Text layers: the model, line layout, animators that move letters one by one, and drawing.
+/// Positions follow lottie-web, including where it rounds oddly, so files look the same in both.
+namespace lottie
+
+/// The text and its style from one moment on.
+pub struct TextStyle {
+    pub t: f64,
+    pub text: str,
+    pub font: str,
+    pub size: f64,
+    /// 0 = left, 1 = right, 2 = centered.
+    pub align: u64,
+    pub tracking: f64,
+    pub line_height: f64,
+    pub rise: f64,
+    /// RGB, or empty for none.
+    pub fill: Vec<f64>,
+    pub stroke: Vec<f64>,
+    pub stroke_width: f64,
+    /// A text box: x, y, width, height. Empty for text that only breaks where told to.
+    pub box: Vec<f64>,
+    /// Shrinks the text until it fits: into the box, or into `max_width` without one.
+    pub fit: bool,
+    pub max_width: f64,
+}
+
+/// Changes to letters, weighted by a selector.
+pub struct Animator {
+    pub start: Prop, pub end: Option<Prop>, pub offset: Prop, pub amount: Prop,
+    pub ease_low: Prop, pub ease_high: Prop, pub smooth: Prop,
+    /// 1 = every character, 2 = without spaces, 3 = words, 4 = lines.
+    pub based_on: u64,
+    pub shape: u64,
+    pub by_index: bool,
+    pub random: bool,
+    pub pos: Option<Prop>, pub anchor: Option<Prop>, pub scale: Option<Prop>, pub rot: Option<Prop>,
+    pub skew: Option<Prop>, pub skew_axis: Option<Prop>, pub opacity: Option<Prop>, pub tracking: Option<Prop>,
+    pub fill: Option<Prop>, pub stroke: Option<Prop>, pub stroke_width: Option<Prop>,
+}
+
+pub struct Text {
+    pub styles: Vec<TextStyle>,
+    pub animators: Vec<Animator>,
+    /// What animators turn letters around: 1 = letters, 2 = words, 3 = lines, 4 = everything.
+    pub group: u64,
+    pub group_align: Prop,
+}
+
+/// A font the file names, and its outlines once they are supplied.
+pub struct FontRef {
+    pub name: str,
+    pub family: str,
+    pub style: str,
+    pub ascent: f64,
+    pub file: Option<Font>,
+}
+
+/// A character drawn as shapes inside the file, at a text size of 100.
+pub struct Char {
+    pub ch: str,
+    pub family: str,
+    pub style: str,
+    pub w: f64,
+    pub items: Vec<Item>,
+}
+
+priv struct Letter {
+    code: u32,
+    line: u64,
+    breaks: bool,
+    width: f64,
+    /// Size of the letter's group, its start within the group, and the group's number.
+    span: f64,
+    add: f64,
+    /// Which unit of each animator's selector this letter belongs to.
+    unit: Vec<u64>,
+    shift: f64,
+}
+
+priv struct Lines {
+    size: f64,
+    line_height: f64,
+    letters: Vec<Letter>,
+    widths: Vec<f64>,
+    width: f64,
+    units: Vec<u64>,
+}
+
+pub fn Text.none() -> Text { Text { styles: [], animators: [], group: 1, group_align: Prop.pair(0.0, 0.0) } }
+
+priv fn Text.at(x: Text, t: f64) -> u64 {
+    let i: u64 = 0
+    while i + 1 < x.styles.len() && x.styles[i + 1].t <= t { i += 1 }
+    i
+}
+
+pub fn Doc.font_index(d: Doc, name: str) -> Option<u64> {
+    for i in 0..d.fonts.len() { if d.fonts[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn Doc.char_index(d: Doc, f: FontRef, code: u32) -> Option<u64> {
+    if d.chars.len() == 0 { return .None }
+    let ch = std.text.from_scalar(code)
+    for i in 0..d.chars.len() {
+        if d.chars[i].ch == ch && d.chars[i].family == f.family && d.chars[i].style == f.style { return .Some(i) }
+    }
+    .None
+}
+
+/// Width of a character for a text size of 1. A supplied font wins over shapes in the file.
+priv fn Doc.advance(d: Doc, f: FontRef, code: u32) -> f64 {
+    if f.file is .Some(font) { return font.advance(font.glyph(code)) }
+    if d.char_index(f, code) is .Some(i) { d.chars[i].w / 100.0 } else { 0.0 }
+}
+
+/// Names of the fonts that text needs and that are neither supplied nor in the file as shapes.
+pub fn Doc.missing_fonts(d: Doc) -> Vec<str> {
+    let out: Vec<str> = []
+    d.fonts_wanted(d.layers, mut out)
+    for a in d.assets { d.fonts_wanted(a.layers, mut out) }
+    out
+}
+
+priv fn Doc.fonts_wanted(d: Doc, list: [Layer], mut out: Vec<str>) {
+    for l in list {
+        for s in l.text.styles {
+            if s.text == "" || (out.any { n => n == s.font }) { continue }
+            if d.font_index(s.font) is .Some(i) {
+                if d.fonts[i].file is .Some(_) { continue }
+                let covered = true
+                for c in s.text.chars() { if c >= 33u32 && d.char_index(d.fonts[i], c) is .None { covered = false } }
+                if covered { continue }
+            }
+            out.push(s.font.clone())
+        }
+    }
+}
+
+/// Supplies the font file for the font called `name` in the animation.
+pub fn Doc.set_font(mut d: Doc, name: str, move bytes: Vec<u8>) -> bool {
+    let .Some(font) = Font.parse(move bytes) else { return false }
+    let i = d.font_index(name) ?? return false
+    if d.fonts[i].ascent == 0.0 { d.fonts[i].ascent = font.ascent * 100.0 }
+    d.fonts[i].file = .Some(move font)
+    true
+}
+
+priv fn is_break(c: u32) -> bool { c == 13u32 || c == 3u32 || c == 10u32 }
+
+/// Breaks lines that are too wide for a box, at the last space when there is one.
+priv fn wrap(d: Doc, f: FontRef, text: [u32], size: f64, tracking: f64, limit: f64, line: f64) -> (Vec<u32>, f64) {
+    let out: Vec<u32> = [c for c in text]
+    let height: f64 = 0.0
+    let x: f64 = 0.0
+    let space: Option<u64> = .None
+    let i: u64 = 0
+    while i < out.len() {
+        let c = out[i]
+        let w: f64 = 0.0
+        if c == 32u32 { space = .Some(i) }
+        if is_break(c) { x = 0.0; height += line; space = .None } else { w = d.advance(f, c) * size }
+        if x + w > limit && c != 32u32 && x > 0.0 {
+            if space is .Some(at) { i = at; out[at] = 13u32 } else { out.insert(i, 13u32) catch { _ => {} } }
+            height += line
+            space = .None
+            x = 0.0
+        } else {
+            x += w + tracking
+        }
+        i += 1
+    }
+    (move out, height + f.ascent * size / 100.0)
+}
+
+priv fn lay_out(d: Doc, f: FontRef, x: Text, s: TextStyle) -> Lines {
+    let text: Vec<u32> = []
+    for c in s.text.chars() { let code: u32 = c; text.push(code) }
+    let size = s.size
+    let height = if s.line_height > 0.0 { s.line_height } else { size * 1.2 }
+    if s.box.len() == 4 {
+        loop {
+            let (broken, tall) = wrap(d, f, text, size, s.tracking / 1000.0 * size, s.box[2], height)
+            if s.fit && tall > s.box[3] && size > 4.0 {
+                size -= 1.0
+                height = if s.line_height > 0.0 { size * s.line_height / s.size } else { size * 1.2 }
+                continue
+            }
+            text = move broken
+            break
+        }
+    }
+    let lines = place(d, f, x, text, size, height, s.tracking / 1000.0 * size)
+    if s.fit && s.box.len() == 0 && s.max_width > 0.0 && lines.width > s.max_width {
+        let k = s.max_width / lines.width
+        return place(d, f, x, text, size * k, height * k, s.tracking / 1000.0 * size * k)
+    }
+    lines
+}
+
+priv fn place(d: Doc, f: FontRef, x: Text, text: [u32], size: f64, line_height: f64, gap: f64) -> Lines {
+    let letters: Vec<Letter> = []
+    let widths: Vec<f64> = []
+    let widest: f64 = 0.0
+    let pen = -gap
+    let trailing: f64 = 0.0
+    let line: u64 = 0
+    let sum: f64 = 0.0
+    let open: u64 = 0
+    let n = text.len()
+    for i in 0..n {
+        let c = text[i]
+        let breaks = is_break(c)
+        let w = if breaks { 0.0 } else { d.advance(f, c) * size }
+        if breaks {
+            trailing = 0.0
+            widths.push(pen)
+            widest = std.num.max<f64>(widest, pen)
+            pen = -2.0 * gap
+            line += 1
+        }
+        if c == 32u32 { trailing += w + gap } else { pen += w + gap + trailing; trailing = 0.0 }
+        letters.push(Letter { code: c, line, breaks, width: w, span: w, add: 0.0, unit: [], shift: 0.0 })
+        if x.group == 2 || x.group == 3 {
+            letters[i].add = sum
+            sum += w
+            let ends = breaks || (x.group == 2 && c == 32u32)
+            if ends || i == n - 1 {
+                if ends { sum -= w }
+                for k in open..i + 1 { letters[k].span = sum }
+                open = i + 1
+                sum = 0.0
+            }
+        }
+    }
+    widths.push(pen)
+    widest = std.num.max<f64>(widest, pen)
+    let units: Vec<u64> = []
+    for a in x.animators {
+        let count: u64 = 0
+        for i in 0..n {
+            let c = letters[i].code
+            let breaks = letters[i].breaks
+            letters[i].unit.push(count)
+            let next = (a.based_on == 1 && !breaks) || (a.based_on == 2 && !breaks && c != 32u32)
+                || (a.based_on == 3 && (breaks || c == 32u32 || i == n - 1)) || (a.based_on == 4 && (breaks || i == n - 1))
+            if next { count += 1 }
+        }
+        if a.random && count > 1 { shuffle(mut letters, units.len(), count) }
+        units.push(count)
+    }
+    Lines { size, line_height, letters: move letters, widths: move widths, width: widest, units: move units }
+}
+
+/// Reorders units by a fixed scramble, so every frame and every run agree.
+@overflow(wrap)
+priv fn shuffle(mut letters: Vec<Letter>, which: u64, count: u64) {
+    let order: Vec<u64> = [i for i in 0..count]
+    let seed: u64 = 0x9E37_79B9
+    let i = count - 1
+    while i > 0 {
+        seed = (seed * 1103515245 + 12345) & 0x7FFF_FFFF
+        let j = (seed >> 8) % (i + 1)
+        let keep = order[i]
+        order[i] = order[j]
+        order[j] = keep
+        i -= 1
+    }
+    for l in mut letters { if l.unit[which] < count { l.unit[which] = order[l.unit[which]] } }
+}
+
+/// How strongly the animator applies to unit `index` of `count`, normally from 0 to 1.
+priv fn Animator.weight(a: Animator, index: u64, count: u64, t: f64) -> f64 {
+    if count == 0 { return 0.0 }
+    let per = if a.by_index { 1.0 } else { 100.0 / count.to_f64() }
+    let shift = a.offset.num(t) / per
+    let s = a.start.num(t) / per + shift
+    let e = (if a.end is .Some(p) { p.num(t) } else if a.by_index { count.to_f64() } else { 100.0 }) / per + shift
+    if s > e { let x = s; s = e; e = x }
+    let i = index.to_f64()
+    let len = e - s
+    let low = a.ease_low.num(t) / 100.0
+    let high = a.ease_high.num(t) / 100.0
+    let ramp = if len == 0.0 { 0.0 } else { std.num.clamp<f64>(0.5 / len + (i - s) / len, 0.0, 1.0) }
+    let v: f64 = 0.0
+    if a.shape == 2 {
+        v = if len == 0.0 { if i >= e { 1.0 } else { 0.0 } } else { ramp }
+    } else if a.shape == 3 {
+        v = if len == 0.0 { if i >= e { 0.0 } else { 1.0 } } else { 1.0 - ramp }
+    } else if a.shape == 4 {
+        v = if ramp < 0.5 { ramp * 2.0 } else { 1.0 - 2.0 * (ramp - 0.5) }
+        if len == 0.0 { v = 0.0 }
+    } else if a.shape == 5 && len > 0.0 {
+        let u = std.num.clamp<f64>(i + 0.5 - s, 0.0, len) - len / 2.0
+        v = std.f64.sqrt(std.num.max<f64>(1.0 - u * u / (len * len / 4.0), 0.0))
+    } else if a.shape == 6 && len > 0.0 {
+        let u = std.num.clamp<f64>(i + 0.5 - s, 0.0, len)
+        v = (1.0 + std.f64.cos(std.f64.PI + 2.0 * std.f64.PI * u / len)) / 2.0
+    } else if a.shape < 2 && i >= std.f64.floor(s) {
+        v = std.num.clamp<f64>(if i < s { std.num.min<f64>(e, 1.0) - (s - i) } else { e - i }, 0.0, 1.0)
+    }
+    v = ease(std.num.max<f64>(low, 0.0), std.num.max<f64>(-low, 0.0),
+        1.0 - std.num.max<f64>(high, 0.0), 1.0 + std.num.min<f64>(high, 0.0), v)
+    let smooth = a.smooth.num(t) / 100.0
+    if smooth < 1.0 {
+        if smooth <= 0.0 { smooth = 1e-8 }
+        v = std.num.clamp<f64>((v - (0.5 - 0.5 * smooth)) / smooth, 0.0, 1.0)
+    }
+    v * a.amount.num(t) / 100.0
+}
+
+priv fn toward_color(mut c: Vec<f64>, to: [f64], k: f64) {
+    for i in 0..3u64 { if i < c.len() && i < to.len() { c[i] += (to[i] - c[i]) * k } }
+}
+
+/// Tracking set by animators widens each line, which moves aligned text.
+priv fn shift_lines(mut n: Lines, x: Text, s: TextStyle, t: f64) {
+    if s.align != 1 && s.align != 2 { return }
+    let side = if s.align == 2 { -0.5 } else { -1.0 }
+    let extra: Vec<f64> = [0.0 for _ in 0..n.widths.len()]
+    for l in n.letters {
+        if l.breaks { continue }
+        for a in 0..x.animators.len() {
+            if x.animators[a].tracking is .Some(p) { extra[l.line] += p.num(t) * x.animators[a].weight(l.unit[a], n.units[a], t) * side }
+        }
+    }
+    if s.align == 2 {
+        // Tracking also comes before a line's first letter, so the middle is half a step further.
+        for a in x.animators { if a.tracking is .Some(p) { for e in mut extra { if e != 0.0 { e += p.num(t) * side } } } }
+    }
+    for l in mut n.letters { l.shift = extra[l.line] }
+}
+
+pub fn Renderer.text(mut r: Renderer, d: Doc, x: Text, t: f64, m: svg.Transform, mut out: Sheet) fails { svg.Error } {
+    if x.styles.len() == 0 { return }
+    let s = x.styles[x.at(t)]
+    let .Some(which) = d.font_index(s.font) else { return }
+    let f = d.fonts[which]
+    let n = lay_out(d, f, x, s)
+    shift_lines(mut n, x, s, t)
+    let gap = s.tracking / 1000.0 * n.size
+    let (gx, gy) = x.group_align.xy(t)
+    let cap = 1.2 * n.size * 0.714 * gy * 0.01
+    let slack: f64 = if s.align == 1 { 1.0 } else if s.align == 2 { 0.5 } else { 0.0 }
+    let pen: f64 = 0.0
+    let down: f64 = 0.0
+    let first = true
+    for l in n.letters {
+        if l.breaks {
+            pen = 0.0
+            down += n.line_height + (if first { 1.0 } else { 0.0 })
+            first = false
+            continue
+        }
+        let w: Vec<f64> = [x.animators[a].weight(l.unit[a], n.units[a], t) for a in 0..x.animators.len()]
+        let center = l.span / 2.0 - l.add
+        let mid = gx * l.span * 0.005
+        let k = svg.tf_translate(-center - mid, -cap)
+        let fill = s.fill.clone()
+        let stroke = s.stroke.clone()
+        let stroke_width = s.stroke_width
+        let opacity: f64 = 1.0
+        for a in 0..w.len() {
+            if x.animators[a].tracking is .Some(p) { if pen != 0.0 || s.align != 0 { pen += p.num(t) * w[a] } }
+            if x.animators[a].anchor is .Some(p) { let (ax, ay) = p.xy(t); k = svg.tf_mul(svg.tf_translate(-ax * w[a], -ay * w[a]), k) }
+        }
+        for a in 0..w.len() {
+            if x.animators[a].scale is .Some(p) {
+                let (sx, sy) = p.xy(t)
+                k = svg.tf_mul(svg.tf_scale(1.0 + (sx / 100.0 - 1.0) * w[a], 1.0 + (sy / 100.0 - 1.0) * w[a]), k)
+            }
+        }
+        for a in 0..w.len() {
+            let an = x.animators[a]
+            if an.skew is .Some(p) {
+                let axis = if an.skew_axis is .Some(q) { q.num(t) * w[a] } else { 0.0 }
+                k = svg.tf_mul(svg.tf_rotate_deg(axis), k)
+                k = svg.tf_mul(svg.tf_skew_x_deg(-p.num(t) * w[a]), k)
+                k = svg.tf_mul(svg.tf_rotate_deg(-axis), k)
+            }
+            if an.rot is .Some(p) { k = svg.tf_mul(svg.tf_rotate_deg(p.num(t) * w[a]), k) }
+            if an.opacity is .Some(p) { opacity += (p.num(t) / 100.0 * w[a] - opacity) * w[a] }
+            if an.stroke_width is .Some(p) { stroke_width += p.num(t) * w[a] }
+            if an.fill is .Some(p) { toward_color(mut fill, p.at(t), w[a]) }
+            if an.stroke is .Some(p) { toward_color(mut stroke, p.at(t), w[a]) }
+        }
+        for a in 0..w.len() {
+            if x.animators[a].pos is .Some(p) { let (px, py) = p.xy(t); k = svg.tf_mul(svg.tf_translate(px * w[a], py * w[a]), k) }
+        }
+        let left = pen + center + mid
+        let top = down + cap - s.rise
+        if s.box.len() == 4 { left += s.box[0]; top += s.box[1] + f.ascent * n.size / 100.0 }
+        if s.align == 1 || s.align == 2 {
+            // Boxed text lines up with the box, and other text with the layer's origin.
+            let room = if s.box.len() == 4 { s.box[2] } else { 0.0 }
+            left += l.shift + (room - n.widths[l.line]) * slack
+        }
+        k = svg.tf_mul(svg.tf_translate(left, top), k)
+        pen += l.width + gap
+        if opacity > 0.0 { r.letter(d, f, l.code, n.size, svg.tf_mul(m, k), fill, stroke, stroke_width, opacity, t, mut out)? }
+    }
+}
+
+priv fn Renderer.letter(mut r: Renderer, d: Doc, f: FontRef, code: u32, size: f64, m: svg.Transform, fill: [f64], stroke: [f64], width: f64, opacity: f64, t: f64, mut out: Sheet) fails { svg.Error } {
+    let shapes: Vec<Contour> = []
+    let scale = size
+    if f.file is .Some(font) {
+        shapes = font.outline(font.glyph(code))
+    } else if d.char_index(f, code) is .Some(i) {
+        collect(d.chars[i].items, d.chars[i].items.len(), t, mut shapes)
+        scale = size / 100.0
+    }
+    if shapes.len() == 0 { return }
+    for c in mut shapes { c.transform(svg.tf_scale(scale, scale)) }
+    let lined = stroke.len() >= 3 && width > 0.0
+    if lined && opacity < 1.0 {
+        // Fade fill and outline as one.
+        let own = r.grab()?
+        r.letter_paint(shapes, m, fill, stroke, width, 1.0, mut own)
+        over(mut out, own, std.num.clamp<f64>(opacity, 0.0, 1.0))
+        r.spare.push(move own)
+    } else {
+        r.letter_paint(shapes, m, fill, stroke[0..if lined { stroke.len() } else { 0 }], width, opacity, mut out)
+    }
+}
+
+priv fn Renderer.letter_paint(mut r: Renderer, shapes: [Contour], m: svg.Transform, fill: [f64], stroke: [f64], width: f64, opacity: f64, mut out: Sheet) {
+    if fill.len() >= 3 {
+        to_path(shapes, mut r.path)
+        r.fill(m, .NonZero, premul(fill, 0, opacity), mut out)
+    }
+    if stroke.len() >= 3 {
+        to_path(shapes, mut r.outline)
+        let style = svg.StrokeStyle { width, cap: .Butt, join: .Round, miter_limit: 4.0 }
+        svg.expand_stroke(r.outline, style, 0.1 / std.num.max<f64>(m.max_scale(), 0.0001), mut r.stroke, mut r.path)
+        r.fill(m, .NonZero, premul(stroke, 0, opacity), mut out)
+    }
+}

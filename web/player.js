@@ -66,12 +66,23 @@ export class LottiePlayer extends EventTarget {
 
   /** Gives image `id` its picture as straight RGBA, without drawing. Returns whether it fits. */
   setPixels(id, width, height, rgba) {
-    const name = new TextEncoder().encode(id), size = name.length + rgba.length, at = this.#m.alloc(size);
+    return this.#give(id, rgba, (at, n, data, size) => this.#m.e.lottie_image(this.#handle, at, n, width, height, data, size));
+  }
+
+  /** Supplies the TrueType file for one of `info.fonts`, and draws. Returns whether it could be read. */
+  setFont(name, bytes) {
+    const ok = this.#give(name, new Uint8Array(bytes), (at, n, data, size) => this.#m.e.lottie_font(this.#handle, at, n, data, size));
+    if (ok) this.draw();
+    return ok;
+  }
+
+  #give(name, data, call) {
+    const key = new TextEncoder().encode(name), size = key.length + data.length, at = this.#m.alloc(size);
     let ok;
     try {
-      this.#m.view(at, name.length).set(name);
-      this.#m.view(at + name.length, rgba.length).set(rgba);
-      ok = !!this.#m.e.lottie_image(this.#handle, at, name.length, width, height, at + name.length, rgba.length);
+      this.#m.view(at, key.length).set(key);
+      this.#m.view(at + key.length, data.length).set(data);
+      ok = !!call(at, key.length, at + key.length, data.length);
     } finally { this.#m.free(at, size); }
     if (ok) this.info = this.#readInfo();
     return ok;

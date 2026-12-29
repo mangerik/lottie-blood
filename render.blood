@@ -17,7 +17,7 @@ priv fn Box.join(a: Box, b: Box) -> Box {
 }
 
 /// A canvas and the part of it in use. Everything outside `used` is transparent.
-priv struct Sheet {
+pub struct Sheet {
     c: svg.Canvas,
     used: Box,
 }
@@ -50,7 +50,7 @@ pub fn Renderer.new(w: u64, h: u64) -> Renderer {
 }
 
 /// A transparent sheet.
-priv fn Renderer.grab(mut r: Renderer) -> Sheet fails { svg.Error } {
+pub fn Renderer.grab(mut r: Renderer) -> Sheet fails { svg.Error } {
     if r.spare.len() > 0 {
         let sheet = r.spare.pop() catch { _ => return Sheet { c: svg.canvas_try_new(r.w, r.h)?, used: Box.none() } }
         fill_box(mut sheet.c.pixels, r.w, sheet.used, 0u32)
@@ -79,7 +79,7 @@ priv fn Renderer.reach(r: Renderer, path: svg.PathBuf, m: svg.Transform) -> Box 
 }
 
 /// Fills the current path onto `out`.
-priv fn Renderer.fill(mut r: Renderer, m: svg.Transform, rule: svg.FillRule, color: u32, mut out: Sheet) {
+pub fn Renderer.fill(mut r: Renderer, m: svg.Transform, rule: svg.FillRule, color: u32, mut out: Sheet) {
     let box = r.reach(r.path, m)
     if box.x1 <= box.x0 { return }
     out.used = out.used.join(box)
@@ -144,7 +144,7 @@ priv fn world(list: [Layer], i: u64, t: f64) -> svg.Transform {
 priv fn Renderer.layer(mut r: Renderer, doc: Doc, list: [Layer], i: u64, t: f64, outer: svg.Transform, depth: u64, mut out: Sheet) fails { svg.Error } {
     let l = list[i]
     if l.hidden || t < l.ip || t >= l.op { return }
-    let drawable = l.ty == 0 || l.ty == 1 || l.ty == 2 || l.ty == 4
+    let drawable = l.ty == 0 || l.ty == 1 || l.ty == 2 || l.ty == 4 || l.ty == 5
     if !drawable { return }
     let opacity = std.num.clamp<f64>(l.tr.opacity.num(t) / 100.0, 0.0, 1.0)
     if opacity <= 0.0 { return }
@@ -199,6 +199,8 @@ priv fn Renderer.content(mut r: Renderer, doc: Doc, l: Layer, t: f64, m: svg.Tra
     } else if l.ty == 1 {
         to_path([boxed(l.w, l.h, m)], mut r.path)
         r.fill(svg.tf_identity(), .NonZero, premul(l.color, 0, 1.0), mut out)
+    } else if l.ty == 5 {
+        r.text(doc, l.text, t, m, mut out)?
     } else if l.ty == 2 {
         for a in doc.assets {
             if a.id == l.asset { r.picture(a, m, mut out)?; break }

@@ -35,6 +35,8 @@ priv struct Info {
     warnings: Vec<str>,
     /// Images still to be given to `lottie_image`.
     images: Vec<Picture>,
+    /// Fonts still to be given to `lottie_font`.
+    fonts: Vec<str>,
 }
 
 /// `path` is empty when the image is inside the file.
@@ -56,7 +58,7 @@ pub fn info(player: u64, mut out: [u8]) -> u32 {
         std.json.encode(Info {
             width: p.doc.w, height: p.doc.h, fps: p.doc.fps,
             frames: p.doc.frames(), warnings: p.doc.warnings.clone(),
-            images: pictures(p.doc),
+            images: pictures(p.doc), fonts: p.doc.missing_fonts(),
         })
     } ?? ""
     let bytes = std.bytes.of_str(text)
@@ -77,6 +79,13 @@ pub fn set_image(player: u64, id: [u8], width: u32, height: u32, rgba: [u8]) -> 
         }
         ok
     } ?? false
+}
+
+/// Supplies the TrueType file for the font called `name`.
+@export("lottie_font")
+pub fn set_font(player: u64, name: [u8], file: [u8]) -> bool {
+    let key = std.bytes.to_str(name) catch { _ => return false }
+    std.hot.try_with_box_mut<Player, bool>(player) { mut p => p.doc.set_font(key, file.to_vec()) } ?? false
 }
 
 /// Changes the size frames are drawn at.

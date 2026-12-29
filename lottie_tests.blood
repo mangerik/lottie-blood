@@ -166,3 +166,49 @@ test "image paths cannot leave the animation's folder" {
     assert !stays_inside("/etc/a.png")
     assert !stays_inside("file:///a.png")
 }
+
+/// Two square letters, `a` and `b`, 100 wide with a 50 wide box, plus one text layer.
+priv fn text_file(style: str, animators: str) -> str {
+    let letter = r#"{"ch":"@","size":100,"style":"R","w":100,"fFamily":"F","data":{"shapes":[{"ty":"gr","it":[{"ty":"sh","ks":{"k":{"c":true,"v":[[0,0],[50,0],[50,-50],[0,-50]],"i":[[0,0],[0,0],[0,0],[0,0]],"o":[[0,0],[0,0],[0,0],[0,0]]}}}]}]}}"#
+    r#"{"v":"5.7.0","w":40,"h":40,"fr":10,"ip":0,"op":10,"fonts":{"list":[{"fName":"F-R","fFamily":"F","fStyle":"R","ascent":70}]},"chars":[A,B,{"ch":" ","style":"R","w":50,"fFamily":"F","data":{}}],"layers":[{"ty":5,"ind":1,"ip":0,"op":10,"st":0,"ks":{"p":{"k":[0,20]}},"t":{"d":{"k":[{"t":0,"s":{"s":10,"f":"F-R","tr":0,"lh":12,"fc":[1,0,0],STYLE}}]},"m":{"g":1,"a":{"k":[0,0]}},"a":[MOVES]}}]}"#
+        .replace("A,B", "${letter.replace("@", "a")},${letter.replace("@", "b")}").replace("STYLE", style).replace("MOVES", animators)
+}
+
+test "letters follow each other and line breaks go down" {
+    let c = first_frame(text_file(r#""t":"ab\ra","j":0"#, ""), 0.0)?
+    assert pixel(c, 2, 17) == 0xFF0000FFu32
+    assert pixel(c, 7, 17) == 0u32
+    assert pixel(c, 12, 17) == 0xFF0000FFu32
+    assert pixel(c, 2, 30) == 0xFF0000FFu32
+}
+
+test "a box breaks lines at spaces" {
+    let doc = parse(text_file(r#""t":"aa bb ab","j":0,"sz":[26,100],"ps":[0,-10]"#, ""))?
+    let n = lay_out(doc, doc.fonts[0], doc.layers[0].text, doc.layers[0].text.styles[0])
+    assert n.widths.len() == 3
+    // A box narrower than one letter still ends.
+    let thin = parse(text_file(r#""t":"abab","j":0,"sz":[3,100]"#, ""))?
+    assert lay_out(thin, thin.fonts[0], thin.layers[0].text, thin.layers[0].text.styles[0]).widths.len() == 4
+}
+
+test "an animator reaches letters in turn" {
+    let half = r#"{"s":{"b":1,"sh":1,"s":{"k":0},"e":{"k":50},"r":1,"a":{"k":100}},"a":{"o":{"k":0}}}"#
+    let c = first_frame(text_file(r#""t":"ab","j":0"#, half), 0.0)?
+    assert pixel(c, 2, 17) == 0u32
+    assert pixel(c, 12, 17) == 0xFF0000FFu32
+}
+
+test "text says which fonts it still needs" {
+    let doc = parse(text_file(r#""t":"ab","j":0"#, ""))?
+    assert doc.missing_fonts().len() == 0
+    let other = parse(text_file(r#""t":"xyz","j":0"#, ""))?
+    assert other.missing_fonts() == ["F-R"]
+    assert !other.set_font("F-R", [1, 2, 3])
+}
+
+test "a damaged font file is refused, not trusted" {
+    let junk: Vec<u8> = []
+    for i in 0..4000u64 { junk.push((i * 37 % 251).to_u8()) }
+    assert Font.parse(junk) is .None
+    assert Font.parse([]) is .None
+}

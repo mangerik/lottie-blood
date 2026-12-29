@@ -5,6 +5,8 @@ priv const USAGE: str = "usage:
   lottie info FILE.json
   lottie frame FILE.json N OUT.png
   lottie render FILE.json OUT.mp4|OUT.webm|OUT.gif
+options:
+  --font NAME=FILE.ttf   use this file for the font called NAME in the animation
 WebM keeps transparency. MP4 and GIF are drawn on white. render needs ffmpeg.
 "
 
@@ -32,7 +34,44 @@ priv fn pixels_of(doc: Doc, frame: u64, opaque: bool) -> Result<Vec<u8>, svg.Err
     }
 }
 
-priv fn load(path: str) -> Doc needs { std.sys.Fs } fails { Stop } {
+/// A font given on the command line.
+pub struct FontFile { name: str, path: str }
+
+/// Asks fontconfig for the installed font closest to `f`: its file and its real name.
+priv fn installed(f: FontRef) -> Option<(str, str)> needs { std.sys.Process } {
+    let c = std.sys.command("fc-match")
+    for a in ["-f", "%{file}\n%{family[0]} %{style[0]}", "${f.family}:style=${f.style}:fontformat=TrueType"] { std.sys.arg(mut c, a) }
+    let out = std.sys.run_bytes(c, 65536) catch { _ => return .None }
+    if !(out.status is .Code(0)) { return .None }
+    let text = std.text.from_utf8_lossy(out.stdout)
+    let lines = text.lines()
+    if lines.len() < 2 { return .None }
+    .Some((lines[0].clone(), lines[1].clone()))
+}
+
+/// Finds a file for every font the text needs: one that was given, else the closest installed one.
+priv fn load_fonts(mut doc: Doc, given: [FontFile]) needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    for g in given {
+        let bytes = std.sys.Fs.read(g.path) catch { _ => fail Stop { message: "cannot read ${g.path}" } }
+        if doc.font_index(g.name) is .None { fail Stop { message: "the animation has no font called ${g.name}" } }
+        if !doc.set_font(g.name, move bytes) { fail Stop { message: "${g.path} is not a TrueType font" } }
+    }
+    for name in doc.missing_fonts() {
+        let found: Option<(str, str)> = if doc.font_index(name) is .Some(i) { installed(doc.fonts[i]) } else { .None }
+        if found is .Some(pair) {
+            let (path, real) = pair
+            let bytes = std.sys.Fs.read(path) catch { _ => { doc.warnings.push("font $name, whose file cannot be read"); continue } }
+            if doc.set_font(name, move bytes) {
+                let i = doc.font_index(name) ?? 0
+                if real != "${doc.fonts[i].family} ${doc.fonts[i].style}" { doc.warnings.push("font $name is not installed, drawn with $real") }
+                continue
+            }
+        }
+        doc.warnings.push("text in font $name, which was not found. Give it with --font")
+    }
+}
+
+priv fn load(path: str, given: [FontFile]) -> Doc needs { std.sys.Fs, std.sys.Process } fails { Stop } {
     let text = std.sys.Fs.read_text(path) catch { e => fail Stop { message: "cannot read $path" } }
     let doc = parse(text) catch {
         Error.BadJson => fail Stop { message: "$path is not valid JSON" },
@@ -46,6 +85,7 @@ priv fn load(path: str) -> Doc needs { std.sys.Fs } fails { Stop } {
         let bytes = std.sys.Fs.read("$folder$name") catch { _ => { doc.warnings.push("image $name, which cannot be read"); continue } }
         if !doc.set_image(name, bytes) { doc.warnings.push("image $name, which cannot be decoded") }
     }
+    load_fonts(mut doc, given)?
     doc
 }
 
@@ -108,25 +148,43 @@ priv fn render(doc: Doc, path: str) needs { std.sys.Process, std.tasks.Tasks } f
 }
 
 priv fn warn_all(doc: Doc) needs { std.sys.Stdio } {
-    for w in doc.warnings { std.sys.Stdio.eprintln("not supported, ignored: $w") }
+    for w in doc.warnings { std.sys.Stdio.eprintln("warning: $w") }
 }
 
-priv fn run(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
+/// Splits `NAME=VALUE`.
+priv fn pair_of(text: str, option: str) -> FontFile fails { Stop } {
+    let p = text.split_once("=") catch { _ => fail Stop { message: "$option needs NAME=VALUE" } }
+    FontFile { name: p.before.clone(), path: p.after.clone() }
+}
+
+priv fn run(all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
+    let a: Vec<str> = []
+    let fonts: Vec<FontFile> = []
+    let at: u64 = 0
+    while at < all.len() {
+        if all[at] == "--font" && at + 1 < all.len() {
+            fonts.push(pair_of(all[at + 1], "--font")?)
+            at += 2
+            continue
+        }
+        a.push(all[at].clone())
+        at += 1
+    }
     if a.len() == 2 && a[0] == "info" {
-        let doc = load(a[1])?
+        let doc = load(a[1], fonts)?
         std.sys.Stdio.write_out("${doc.w}x${doc.h}, ${doc.fps} fps, ${doc.frames()} frames, ${doc.layers.len()} layers\n")?
-        for w in doc.warnings { std.sys.Stdio.write_out("not supported, ignored: $w\n")? }
+        for w in doc.warnings { std.sys.Stdio.write_out("warning: $w\n")? }
         return 0
     }
     if a.len() == 4 && a[0] == "frame" {
         let n = std.num.parse_u64(a[2]) catch { _ => fail Stop { message: "N must be a frame number" } }
-        let doc = load(a[1])?
+        let doc = load(a[1], fonts)?
         warn_all(doc)
         save_frame(doc, n, a[3])?
         return 0
     }
     if a.len() == 3 && a[0] == "render" {
-        let doc = load(a[1])?
+        let doc = load(a[1], fonts)?
         warn_all(doc)
         render(doc, a[2])?
         return 0
