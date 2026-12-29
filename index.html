@@ -78,7 +78,7 @@ class LottieModule {
 }
 
 class LottiePlayer extends EventTarget {
-  #m; #handle = 0n; #pixels = 0; #size = 0; #timer = 0; #last = 0; #canvas; #ctx; #text;
+  #m; #handle = 0n; #pixels = 0; #size = 0; #timer = 0; #last = null; #canvas; #ctx; #text;
   frame = 0; speed = 1; loop = true; playing = false;
 
   constructor(module, canvas, json, { width = 0, height = 0 } = {}) {
@@ -197,9 +197,11 @@ class LottiePlayer extends EventTarget {
   play() {
     if (this.playing || !this.info.frames) return;
     if (!this.loop && this.frame >= this.info.frames - 1) this.frame = 0;
-    this.playing = true; this.#last = performance.now();
+    this.playing = true;
+    // The clock starts at the first step: its time can be earlier than the call to play().
+    this.#last = null;
     const step = now => {
-      const next = this.frame + (now - this.#last) / 1000 * this.info.fps * this.speed;
+      const next = this.frame + (now - (this.#last ?? now)) / 1000 * this.info.fps * this.speed;
       this.#last = now;
       if (next >= this.info.frames && !this.loop) { this.pause(); this.seek(this.info.frames - 1); return; }
       this.frame = next % this.info.frames;
