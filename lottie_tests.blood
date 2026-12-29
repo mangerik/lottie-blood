@@ -263,3 +263,42 @@ test "a damaged font file is refused, not trusted" {
     assert Font.parse(junk) is .None
     assert Font.parse([]) is .None
 }
+
+test "blending follows the compositing formulas" {
+    assert near(blend_one(0.5, 0.5, 1), 0.25)
+    assert near(blend_one(0.5, 0.5, 2), 0.75)
+    assert near(blend_one(0.8, 0.3, 10), 0.5)
+    assert near(blend_one(0.0, 1.0, 6), 0.0)
+    assert near(blend_one(1.0, 0.0, 7), 1.0)
+    // Luminosity keeps the brightness of the layer on top.
+    let c = blend_hue((0.9, 0.2, 0.1), (0.5, 0.5, 0.5), 15)
+    assert near(luma_of(c), 0.5)
+}
+
+test "a layer multiplies with what is below it" {
+    let two = file(RED_BOX, r#","bm":1"#).replace("]}]}", r#"]},{"ty":1,"ind":2,"ip":0,"op":10,"st":0,"ks":{},"sw":20,"sh":20,"sc":"@808080"}]}"#).replace("@", "#")
+    let c = first_frame(two, 0.0)?
+    assert pixel(c, 10, 10) == 0xFF000080u32
+    assert pixel(c, 1, 1) == 0xFF808080u32
+}
+
+test "a blur spreads color but keeps its amount" {
+    let soft = r#","ef":[{"ty":29,"ef":[{"v":{"k":5}},{"v":{"k":1}},{"v":{"k":0}}]}]"#
+    let sharp = first_frame(file(RED_BOX, ""), 0.0)?
+    let blurred = first_frame(file(RED_BOX, soft), 0.0)?
+    assert pixel(sharp, 4, 10) == 0u32
+    assert pixel(blurred, 4, 10) != 0u32
+    let before: u64 = 0
+    let after: u64 = 0
+    for i in 0..400u64 {
+        before += (pixel(sharp, i % 20, i / 20) >> 24u32).to_u64()
+        after += (pixel(blurred, i % 20, i / 20) >> 24u32).to_u64()
+    }
+    assert std.f64.abs(before.to_f64() - after.to_f64()) < before.to_f64() * 0.02
+}
+
+test "a fill effect recolors and a disabled one does not" {
+    let paint = r#","ef":[{"ty":21,"en":1,"ef":[{"v":{"k":0}},{"v":{"k":0}},{"v":{"k":[0,0,1,1]}},{"v":{"k":0}},{"v":{"k":0}},{"v":{"k":0}},{"v":{"k":1}}]}]"#
+    assert pixel(first_frame(file(RED_BOX, paint), 0.0)?, 10, 10) == 0xFFFF0000u32
+    assert pixel(first_frame(file(RED_BOX, paint.replace("\"en\":1", "\"en\":0")), 0.0)?, 10, 10) == 0xFF0000FFu32
+}

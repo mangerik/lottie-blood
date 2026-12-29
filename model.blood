@@ -116,6 +116,8 @@ pub struct Layer {
     pub has_remap: bool,
     pub remap: Prop,
     pub text: Text,
+    pub blend: u64,
+    pub effects: Vec<Effect>,
 }
 
 /// A precomp when it has layers, or else an image.
@@ -553,12 +555,37 @@ priv fn parse_text(o: std.json.Value, mut c: Ctx) -> Text {
     x
 }
 
+priv fn parse_effects(o: std.json.Value, mut c: Ctx) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    let .Some(list) = o.get_view("ef") else { return out }
+    for i in 0..list.len() {
+        let .Some(e) = list.at_view(i) else { continue }
+        if e.get_view("en") is .Some(_) { if !flag_of(e, "en") { continue } }
+        let ty = std.num.max<i64>(int_of(e, "ty", 0), 0).to_u64()
+        if !known_effect(ty) {
+            // Type 5 only holds sliders and colors for expressions to read.
+            if ty != 5 { warn(mut c, "effect `${text_of(e, "nm")}`") }
+            continue
+        }
+        let values: Vec<Prop> = []
+        if e.get_view("ef") is .Some(controls) {
+            for k in 0..controls.len() {
+                let p = if controls.at_view(k) is .Some(v) { prop_at(v, "v", mut c, Prop.none()) } else { Prop.none() }
+                values.push(move p)
+            }
+        }
+        out.push(Effect { ty, values: move values })
+    }
+    out
+}
+
 priv fn parse_layer(o: std.json.Value, fps: f64, mut c: Ctx) -> Layer {
     let ty = std.num.max<i64>(int_of(o, "ty", 3), 0).to_u64()
     if ty > 5 { warn(mut c, "layer type $ty") }
     if flag_of(o, "ao") { warn(mut c, "auto-orient") }
-    if num_of(o, "bm", 0.0) != 0.0 { warn(mut c, "blend modes") }
-    if o.get_view("ef") is .Some(ef) { if ef.len() > 0 { warn(mut c, "layer effects") } }
+    let blend = std.num.max<i64>(int_of(o, "bm", 0), 0).to_u64()
+    if blend > 16 { warn(mut c, "blend mode $blend") }
+    let effects = parse_effects(o, mut c)
     let items = parse_items(o, mut c)
     let masks: Vec<Mask> = []
     if o.get_view("masksProperties") is .Some(list) {
@@ -602,6 +629,7 @@ priv fn parse_layer(o: std.json.Value, fps: f64, mut c: Ctx) -> Layer {
         h: num_of(o, if solid { "sh" } else { "h" }, 0.0),
         color: hex_color(text_of(o, "sc")),
         has_remap, remap: move remap,
+        blend, effects: move effects,
         text: if ty == 5 { parse_text(o, mut c) } else { Text.none() },
     }
 }

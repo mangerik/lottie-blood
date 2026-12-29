@@ -1,0 +1,329 @@
+/// Blend modes and layer effects, as passes over premultiplied pixels.
+namespace lottie
+
+/// A layer effect. `values` are its controls in the order After Effects lists them.
+pub struct Effect {
+    pub ty: u64,
+    pub values: Vec<Prop>,
+}
+
+pub const TINT: u64 = 20
+pub const FILL: u64 = 21
+pub const TRITONE: u64 = 23
+pub const SHADOW: u64 = 25
+pub const BLUR: u64 = 29
+
+pub fn known_effect(ty: u64) -> bool { ty == TINT || ty == FILL || ty == TRITONE || ty == SHADOW || ty == BLUR }
+
+priv fn Effect.num(e: Effect, i: u64, t: f64) -> f64 { if i < e.values.len() { e.values[i].num(t) } else { 0.0 } }
+priv fn Effect.color(e: Effect, i: u64, t: f64) -> Vec<f64> {
+    let c: Vec<f64> = if i < e.values.len() { e.values[i].at(t) } else { [] }
+    while c.len() < 3 { c.push(0.0) }
+    c
+}
+
+/// Applies `e` to everything in `s`. `m` places the layer, so sizes follow its scale.
+pub fn Renderer.effect(mut r: Renderer, e: Effect, t: f64, m: svg.Transform, mut s: Sheet) fails { svg.Error } {
+    let scale = m.max_scale()
+    if e.ty == BLUR {
+        let sigma = e.num(0, t) * 0.3 * scale
+        let way = e.num(1, t)
+        blur(mut s, if way == 3.0 { 0.0 } else { sigma }, if way == 2.0 { 0.0 } else { sigma })
+    } else if e.ty == SHADOW {
+        let shade = r.grab()?
+        let angle = (e.num(2, t) - 90.0) * std.f64.PI / 180.0
+        let dx = std.f64.cos(angle) * e.num(3, t)
+        let dy = std.f64.sin(angle) * e.num(3, t)
+        let opacity = std.num.clamp<f64>(e.num(1, t) / 255.0, 0.0, 1.0)
+        let sigma = e.num(4, t) / 4.0 * scale
+        stamp(mut shade, s, m.a * dx + m.c * dy, m.b * dx + m.d * dy, premul(e.color(0, t), 0, opacity))
+        blur(mut shade, sigma, sigma)
+        over(mut shade, s, 1.0)
+        std.mem.swap(mut shade, mut s)
+        r.spare.push(move shade)
+    } else if e.ty == FILL {
+        let color = premul(e.color(2, t), 0, e.num(6, t))
+        each(mut s, { p => scale_px(color, p >> 24u32) })
+    } else if e.ty == TINT || e.ty == TRITONE {
+        // Black, middle and white of the new color range.
+        let low = if e.ty == TINT { e.color(0, t) } else { e.color(2, t) }
+        let high = if e.ty == TINT { e.color(1, t) } else { e.color(0, t) }
+        let mid: Vec<f64> = if e.ty == TINT { [(low[i] + high[i]) / 2.0 for i in 0..3u64] } else { e.color(1, t) }
+        let amount = if e.ty == TINT { std.num.clamp<f64>(e.num(2, t) / 100.0, 0.0, 1.0) } else { 1.0 }
+        let light = [to_linear(i.to_f64() / 255.0) for i in 0..256u64]
+        let table: Vec<u32> = []
+        for i in 0..1024u64 {
+            let v = to_display(i.to_f64() / 1023.0) * 2.0
+            let c: Vec<f64> = [if v < 1.0 { mix(low[k], mid[k], v) } else { mix(mid[k], high[k], v - 1.0) } for k in 0..3u64]
+            table.push(premul(c, 0, 1.0))
+        }
+        let part = to_byte(amount)
+        each(mut s, { p =>
+            let a = p >> 24u32
+            let sum = light[straight_channel(p, 0u32, a)] + light[straight_channel(p, 8u32, a)] + light[straight_channel(p, 16u32, a)]
+            let q = scale_px(table[(sum / 3.0 * 1023.0 + 0.5).to_u64()], a)
+            if part == 255u32 { q } else { add_px(scale_px(q, part), scale_px(p, 255u32 - part)) }
+        })
+    }
+}
+
+@overflow(wrap)
+priv fn add_px(p: u32, q: u32) -> u32 {
+    // Rounding can leave a channel one too high, so keep the two halves apart and clamp.
+    let out: u32 = 0
+    for shift in [0u32, 8u32, 16u32, 24u32] {
+        let v = ((p >> shift) & 255u32) + ((q >> shift) & 255u32)
+        out = out | ((if v > 255u32 { 255u32 } else { v }) << shift)
+    }
+    out
+}
+
+priv fn straight_channel(p: u32, shift: u32, a: u32) -> u64 {
+    if a == 0u32 { return 0 }
+    std.num.min<u32>((((p >> shift) & 255u32) * 255u32 + a / 2u32) / a, 255u32).to_u64()
+}
+
+priv fn to_linear(v: f64) -> f64 { if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) } }
+priv fn to_display(v: f64) -> f64 { if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 } }
+
+@inline
+priv fn put_px(mut px: Vec<u8>, at: u64, p: u32) {
+    let d = px.slice_mut(at * 4, at * 4 + 4)
+    std.bytes.store_u32_le_slice(mut d, 0, p)
+}
+
+/// Replaces every visible pixel.
+priv fn each(mut s: Sheet, f: |u32| -> u32) {
+    let b = s.used
+    let width = s.c.width
+    for y in b.y0..b.y1 {
+        let d = s.c.pixels.slice_mut((y * width + b.x0) * 4, (y * width + b.x1) * 4)
+        let i: u64 = 0
+        while i + 4 <= d.len() {
+            let p = std.bytes.load_u32_le(d, i)
+            if p != 0u32 { std.bytes.store_u32_le_slice(mut d, i, f(p)) }
+            i += 4
+        }
+    }
+}
+
+/// Copies the outline of `src`, moved and in one color. `dst` must be empty.
+priv fn stamp(mut dst: Sheet, src: Sheet, dx: f64, dy: f64, color: u32) {
+    let b = src.used
+    if b.x1 <= b.x0 { return }
+    let w = src.c.width.to_i64()
+    let h = src.c.height.to_i64()
+    let sx = std.f64.round(std.num.clamp<f64>(dx, -100000.0, 100000.0)).to_i64()
+    let sy = std.f64.round(std.num.clamp<f64>(dy, -100000.0, 100000.0)).to_i64()
+    let x0 = std.num.clamp<i64>(b.x0.to_i64() + sx, 0, w)
+    let x1 = std.num.clamp<i64>(b.x1.to_i64() + sx, 0, w)
+    let y0 = std.num.clamp<i64>(b.y0.to_i64() + sy, 0, h)
+    let y1 = std.num.clamp<i64>(b.y1.to_i64() + sy, 0, h)
+    if x1 <= x0 || y1 <= y0 { return }
+    dst.used = Box { x0: x0.to_u64(), y0: y0.to_u64(), x1: x1.to_u64(), y1: y1.to_u64() }
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let a = std.bytes.load_u32_le(src.c.pixels, (((y - sy) * w + x - sx) * 4).to_u64()) >> 24u32
+            if a != 0u32 { put_px(mut dst.c.pixels, (y * w + x).to_u64(), scale_px(color, a)) }
+        }
+    }
+}
+
+/// Gaussian blur. What touches the edge of the canvas is taken to go on past it.
+priv fn blur(mut s: Sheet, sigma_x: f64, sigma_y: f64) {
+    let b = s.used
+    if b.x1 <= b.x0 { return }
+    let rx = std.f64.ceil(std.num.clamp<f64>(sigma_x, 0.0, 1000.0) * 3.0).to_u64()
+    let ry = std.f64.ceil(std.num.clamp<f64>(sigma_y, 0.0, 1000.0) * 3.0).to_u64()
+    if rx == 0 && ry == 0 { return }
+    let width = s.c.width
+    let g = Box {
+        x0: b.x0 - std.num.min<u64>(b.x0, rx + 1), y0: b.y0 - std.num.min<u64>(b.y0, ry + 1),
+        x1: std.num.min<u64>(b.x1 + rx + 1, width), y1: std.num.min<u64>(b.y1 + ry + 1, s.c.height),
+    }
+    s.used = g
+    let longest = std.num.max<u64>(g.x1 - g.x0, g.y1 - g.y0)
+    let one: Vec<u32> = [0u32 for _ in 0..longest]
+    let two: Vec<u32> = [0u32 for _ in 0..longest]
+    if rx > 0 {
+        for y in b.y0..b.y1 { blur_line(mut s.c.pixels, y * width + g.x0, 1, g.x1 - g.x0, sigma_x, mut one, mut two) }
+    }
+    if ry > 0 {
+        for x in g.x0..g.x1 { blur_line(mut s.c.pixels, g.y0 * width + x, width, g.y1 - g.y0, sigma_y, mut one, mut two) }
+    }
+}
+
+priv fn blur_line(mut px: Vec<u8>, start: u64, stride: u64, n: u64, sigma: f64, mut one: Vec<u32>, mut two: Vec<u32>) {
+    let any = false
+    for i in 0..n {
+        let p = std.bytes.load_u32_le(px, (start + i * stride) * 4)
+        one[i] = p
+        if p != 0u32 { any = true }
+    }
+    if !any { return }
+    if sigma < 2.0 {
+        weigh(one, mut two, n, sigma)
+        for i in 0..n { put_px(mut px, start + i * stride, two[i]) }
+        return
+    }
+    // Three box averages are close to a Gaussian, at a cost that does not depend on its size.
+    let d = std.f64.floor(sigma * 3.0 * std.f64.sqrt(2.0 * std.f64.PI) / 4.0 + 0.5).to_u64()
+    let half = d / 2
+    if d % 2 == 1 {
+        average(one, mut two, n, half, half)
+        average(two, mut one, n, half, half)
+        average(one, mut two, n, half, half)
+    } else {
+        average(one, mut two, n, half, half - 1)
+        average(two, mut one, n, half - 1, half)
+        average(one, mut two, n, half, half)
+    }
+    for i in 0..n { put_px(mut px, start + i * stride, two[i]) }
+}
+
+/// Each output is the mean of `before + 1 + after` inputs.
+@overflow(wrap)
+priv fn average(src: [u32], mut dst: Vec<u32>, n: u64, before: u64, after: u64) {
+    let count = (before + after + 1).to_u32()
+    let last = n - 1
+    let c0: u32 = 0
+    let c1: u32 = 0
+    let c2: u32 = 0
+    let c3: u32 = 0
+    for k in 0..before + after + 1 {
+        let p = src[if k < before { 0 } else { std.num.min<u64>(k - before, last) }]
+        c0 += p & 255u32; c1 += (p >> 8u32) & 255u32; c2 += (p >> 16u32) & 255u32; c3 += p >> 24u32
+    }
+    let h = count / 2u32
+    for i in 0..n {
+        dst[i] = ((c0 + h) / count) | (((c1 + h) / count) << 8u32) | (((c2 + h) / count) << 16u32) | (((c3 + h) / count) << 24u32)
+        let p = src[std.num.min<u64>(i + after + 1, last)]
+        let q = src[if i < before { 0 } else { i - before }]
+        c0 += (p & 255u32) - (q & 255u32)
+        c1 += ((p >> 8u32) & 255u32) - ((q >> 8u32) & 255u32)
+        c2 += ((p >> 16u32) & 255u32) - ((q >> 16u32) & 255u32)
+        c3 += (p >> 24u32) - (q >> 24u32)
+    }
+}
+
+/// A true Gaussian, for blurs too small for box averages.
+priv fn weigh(src: [u32], mut dst: Vec<u32>, n: u64, sigma: f64) {
+    let radius = std.f64.ceil(sigma * 3.0).to_u64()
+    let w = [std.f64.exp(-(k.to_f64() * k.to_f64()) / (2.0 * sigma * sigma)) for k in 0..radius + 1]
+    let total = w[0]
+    for k in 1..radius + 1 { total += 2.0 * w[k] }
+    for i in 0..n {
+        let c: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        for k in 0..radius * 2 + 1 {
+            let at = if i + k < radius { 0 } else { std.num.min<u64>(i + k - radius, n - 1) }
+            let f = w[if k < radius { radius - k } else { k - radius }] / total
+            let p = src[at]
+            c[0] += (p & 255u32).to_f64() * f
+            c[1] += ((p >> 8u32) & 255u32).to_f64() * f
+            c[2] += ((p >> 16u32) & 255u32).to_f64() * f
+            c[3] += (p >> 24u32).to_f64() * f
+        }
+        dst[i] = (c[0] + 0.5).to_u32() | ((c[1] + 0.5).to_u32() << 8u32) | ((c[2] + 0.5).to_u32() << 16u32) | ((c[3] + 0.5).to_u32() << 24u32)
+    }
+}
+
+/// Draws `src` over `dst` with a blend mode, by the W3C compositing formulas. Modes are numbered
+/// as in Lottie: 1 = multiply, 2 = screen, up to 15 = luminosity, and 16 = add.
+priv fn blend(mut dst: Sheet, src: Sheet, opacity: f64, mode: u64) {
+    let b = src.used
+    let width = src.c.width
+    dst.used = dst.used.join(b)
+    for y in b.y0..b.y1 {
+        for x in b.x0..b.x1 {
+            let i = (y * width + x) * 4
+            let p = std.bytes.load_u32_le(src.c.pixels, i)
+            if p == 0u32 { continue }
+            let q = std.bytes.load_u32_le(dst.c.pixels, i)
+            let sa = (p >> 24u32).to_f64() / 255.0
+            let da = (q >> 24u32).to_f64() / 255.0
+            let s = unmultiply(p)
+            let d = unmultiply(q)
+            let m = if mode >= 12 && mode <= 15 { blend_hue(d, s, mode) } else {
+                (blend_one(d.0, s.0, mode), blend_one(d.1, s.1, mode), blend_one(d.2, s.2, mode))
+            }
+            let a = sa * opacity
+            let out = a + da * (1.0 - a)
+            let k0 = a * (1.0 - da)
+            let k1 = a * da
+            let k2 = (1.0 - a) * da
+            put_px(mut dst.c.pixels, y * width + x, to_byte(k0 * s.0 + k1 * m.0 + k2 * d.0) | (to_byte(k0 * s.1 + k1 * m.1 + k2 * d.1) << 8u32)
+                | (to_byte(k0 * s.2 + k1 * m.2 + k2 * d.2) << 16u32) | (to_byte(out) << 24u32))
+        }
+    }
+}
+
+priv fn unmultiply(p: u32) -> (f64, f64, f64) {
+    let a = (p >> 24u32).to_f64()
+    if a == 0.0 { return (0.0, 0.0, 0.0) }
+    (std.num.min<f64>((p & 255u32).to_f64() / a, 1.0), std.num.min<f64>(((p >> 8u32) & 255u32).to_f64() / a, 1.0),
+        std.num.min<f64>(((p >> 16u32) & 255u32).to_f64() / a, 1.0))
+}
+
+/// One channel: `d` below, `s` on top.
+priv fn blend_one(d: f64, s: f64, mode: u64) -> f64 {
+    match mode {
+        1 => d * s,
+        2 => d + s - d * s,
+        3 => hard(s, d),
+        4 => std.num.min<f64>(d, s),
+        5 => std.num.max<f64>(d, s),
+        6 => if d <= 0.0 { 0.0 } else if s >= 1.0 { 1.0 } else { std.num.min<f64>(d / (1.0 - s), 1.0) },
+        7 => if d >= 1.0 { 1.0 } else if s <= 0.0 { 0.0 } else { 1.0 - std.num.min<f64>((1.0 - d) / s, 1.0) },
+        8 => hard(d, s),
+        9 => {
+            if s <= 0.5 { d - (1.0 - 2.0 * s) * d * (1.0 - d) } else {
+                let g = if d <= 0.25 { ((16.0 * d - 12.0) * d + 4.0) * d } else { std.f64.sqrt(d) }
+                d + (2.0 * s - 1.0) * (g - d)
+            }
+        },
+        10 => std.f64.abs(d - s),
+        11 => d + s - 2.0 * d * s,
+        16 => std.num.min<f64>(d + s, 1.0),
+        _ => s,
+    }
+}
+
+priv fn hard(d: f64, s: f64) -> f64 { if s <= 0.5 { d * 2.0 * s } else { let k = 2.0 * s - 1.0; d + k - d * k } }
+
+priv fn luma_of(c: (f64, f64, f64)) -> f64 { 0.3 * c.0 + 0.59 * c.1 + 0.11 * c.2 }
+priv fn low_of(c: (f64, f64, f64)) -> f64 { std.num.min<f64>(c.0, std.num.min<f64>(c.1, c.2)) }
+priv fn high_of(c: (f64, f64, f64)) -> f64 { std.num.max<f64>(c.0, std.num.max<f64>(c.1, c.2)) }
+
+/// Gives `c` the luminosity `l`, keeping its hue and staying in range.
+priv fn with_luma(c: (f64, f64, f64), l: f64) -> (f64, f64, f64) {
+    let k = l - luma_of(c)
+    let v = (c.0 + k, c.1 + k, c.2 + k)
+    let low = low_of(v)
+    let high = high_of(v)
+    if low < 0.0 {
+        let f = l / (l - low)
+        v = (l + (v.0 - l) * f, l + (v.1 - l) * f, l + (v.2 - l) * f)
+    }
+    if high > 1.0 {
+        let f = (1.0 - l) / (high - l)
+        v = (l + (v.0 - l) * f, l + (v.1 - l) * f, l + (v.2 - l) * f)
+    }
+    v
+}
+
+priv fn with_spread(c: (f64, f64, f64), s: f64) -> (f64, f64, f64) {
+    let low = low_of(c)
+    let span = high_of(c) - low
+    if span <= 0.0 { return (0.0, 0.0, 0.0) }
+    ((c.0 - low) * s / span, (c.1 - low) * s / span, (c.2 - low) * s / span)
+}
+
+priv fn blend_hue(d: (f64, f64, f64), s: (f64, f64, f64), mode: u64) -> (f64, f64, f64) {
+    let spread = high_of(d) - low_of(d)
+    match mode {
+        12 => with_luma(with_spread(s, spread), luma_of(d)),
+        13 => with_luma(with_spread(d, high_of(s) - low_of(s)), luma_of(d)),
+        14 => with_luma(s, luma_of(d)),
+        _ => with_luma(d, luma_of(s)),
+    }
+}
