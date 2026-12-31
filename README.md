@@ -20,6 +20,7 @@ Lottie Blood reads [Lottie](https://lottie.github.io) (Bodymovin) JSON and draws
 - **Video templates.** Swap text, pictures and colors, and make one video per row of a CSV file.
 - **Small on the web.** The module is about 310 KB gzipped and imports nothing.
 - **Checked against lottie-web.** Frames are compared with the reference player, pixel by pixel.
+- **Safe with unknown files.** Every frame has a fixed work budget, far above what normal files need, so a broken or hostile file cannot hang the renderer while it draws.
 - **Honest about gaps.** The tool lists features a file uses that it cannot draw yet.
 
 > [!NOTE]
@@ -140,9 +141,9 @@ The player is an `EventTarget` that sends `frame` and `state` events.
 | **Layers** | Shape, solid, null, precomp, text, camera, image (PNG, JPEG, WebP) | Audio |
 | **Text** | Embedded letters, TrueType and OpenType fonts with kerning and standard ligatures, text boxes, text on a path, tracking, animators with range selectors | Variable fonts, 3D letters |
 | **Shapes** | Path, rectangle, ellipse, star, polygon, group, repeater, rounded corners, merge paths, pucker & bloat, zig zag, twist, offset path | Wiggle paths |
-| **Paint** | Fill, stroke, dashes, linear and radial gradients | Gradient highlight |
+| **Paint** | Fill, stroke, dashes, linear and radial gradients with highlight | |
 | **Animation** | Easing, hold, motion paths, trim paths, parenting, time remapping, auto-orient, [expressions](#expressions) | |
-| **Compositing** | Opacity, alpha and luma mattes, masks (add, subtract, intersect) with expansion and feather | Other mask modes |
+| **Compositing** | Opacity, alpha and luma mattes, masks in every mode, with expansion and feather | |
 | **Blend modes** | All 16 in the format | |
 | **Effects** | Gaussian blur, drop shadow, fill, tint, tritone | Others |
 | **3D** | Layers, rotation, orientation, parenting, cameras, depth order, layers that cut through each other | 3D inside a precomp mixing with layers outside it, lights |
@@ -188,6 +189,8 @@ The picture above shows `features.json`, with one cell per feature. 23 of its 25
 
 **Crossing 3D layers** are in `crossing.json`. Each pixel stacks them by depth, so there is no seam where they meet. As files of their own, its four scenes match lottie-web's HTML player with a lowest SSIM of 0.9844. Inside precomps, as in the sample, that player puts what the camera sees in the wrong place.
 
+**Gradient highlights** match lottie-web with a lowest SSIM of 0.9988. The mask modes lighten, darken and difference, which it draws as plain adding, are tested by calculation instead. Both are in `paint.json`.
+
 **Path modifiers** are in `modifiers.json`. Pucker & bloat, zig zag and offset path match lottie-web, with a lowest SSIM of 0.9986. lottie-web has no twist, so that one follows how After Effects draws it: close for a single path, but not checked for several paths under one twist.
 
 Other known differences: `valueAtTime` on another layer includes that layer's expression, as in After Effects, while lottie-web leaves it out. A mask that expands gets round corners here and square ones there. And lottie-web turns 3D orientations at an even speed, while Lottie Blood follows the easing in the file.
@@ -224,6 +227,7 @@ blood test
 | `template.blood` | Replacing text, pictures and colors |
 | `picture.blood` | Image loading, scaling and sampling |
 | `render.blood` | Layers, masks, mattes and painting |
+| `budget.blood` | How much work one frame may take |
 | `main.blood` | The command line |
 | `web/` | WebAssembly exports, JavaScript player and demo |
 | `tools/` | Web build, sample generators and image comparison |

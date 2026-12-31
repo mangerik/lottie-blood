@@ -200,8 +200,10 @@ priv fn Layer.painted(l: Layer, doc: Doc, t: f64) -> (f64, f64, f64, f64) {
     }
     if l.ty == 5 { b = l.text_reach(doc, t) }
     if l.ty == 4 {
-        let ink = Ink { box: svg.bbox_empty(), stroke: svg.stroke_scratch_new(), outline: svg.path_buf_new(64), path: svg.path_buf_new(64) }
+        let ink = Ink { box: svg.bbox_empty(), stroke: svg.stroke_scratch_new(), outline: svg.path_buf_new(64), path: svg.path_buf_new(64), work: Budget.side() }
         ink.items(l.items, t, svg.tf_identity(), [])
+        // Too much to measure, so it may paint anywhere.
+        if ink.work.is_empty() { return (-ANYWHERE, -ANYWHERE, ANYWHERE, ANYWHERE) }
         if !ink.box.valid { return (0.0, 0.0, 0.0, 0.0) }
         b = (ink.box.min_x, ink.box.min_y, ink.box.max_x, ink.box.max_y)
     }
@@ -263,7 +265,7 @@ priv fn line_reach(items: [Item], t: f64) -> Option<f64> {
 priv fn Item.has_points(it: Item) -> bool { it.join != 2 && it.join != 3 }
 
 /// Finds the box that shapes paint in. Goes through them the way `Renderer.items` does.
-priv struct Ink { box: svg.BBox, stroke: svg.StrokeScratch, outline: svg.PathBuf, path: svg.PathBuf }
+priv struct Ink { box: svg.BBox, stroke: svg.StrokeScratch, outline: svg.PathBuf, path: svg.PathBuf, work: Budget }
 
 priv fn Ink.items(mut k: Ink, items: [Item], t: f64, m: svg.Transform, outer: [Mod]) {
     let i = items.len()
@@ -272,7 +274,7 @@ priv fn Ink.items(mut k: Ink, items: [Item], t: f64, m: svg.Transform, outer: [M
         let it = items[i]
         if it.kind == .Repeat {
             let mods = mods_for(items, i, t, outer)
-            for j in 0..it.copy_count(t) { k.items(items[0..i], t, svg.tf_mul(m, it.copy_at(j, t)), mods) }
+            for j in 0..it.copy_count(t) { if !k.work.take(COPY_COST) { return }; k.items(items[0..i], t, svg.tf_mul(m, it.copy_at(j, t)), mods) }
             return
         }
         if it.kind == .Group {
@@ -281,8 +283,10 @@ priv fn Ink.items(mut k: Ink, items: [Item], t: f64, m: svg.Transform, outer: [M
             if it.opacity.num(t) <= 0.0 { continue }
             let shapes: Vec<Contour> = []
             let places: Vec<svg.Transform> = []
-            collect(items, i, t, mut shapes, mut places)
-            for x in outer { change(mut shapes, places, 0, x) }
+            collect(items, i, t, mut shapes, mut places, mut k.work)
+            for x in outer { change(mut shapes, places, 0, x, mut k.work) }
+            // A stroke makes about ten curves of one.
+            if !k.work.take(curves_in(shapes) * CURVE_COST * 10) { return }
             to_path(shapes, mut k.path)
             let more: f64 = 0.0
             if it.kind == .Stroke {
@@ -334,6 +338,7 @@ pub fn Renderer.hold(mut r: Renderer, mut held: Held, knot: Knot, i: u64, blend:
     if at.lens is .Some(b) { place = b.mul(place) }
     let near: [f64; 3] = if place.invert() is .Some(b) { b.row(knot.near[i - knot.from]) } else { [0.0, 0.0, 0.0] }
     let part = own.part(near, blend)
+    let _ = r.wash(own.used, 2.0)
     let size = part.px.len() / 4
     held.parts.push(move part)
     held.pixels += size

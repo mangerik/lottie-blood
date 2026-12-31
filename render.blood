@@ -42,6 +42,8 @@ pub struct Renderer {
     priv edits: u64,
     /// Pixels held for layers that cut through each other.
     priv kept: u64,
+    /// What the frame being drawn may still cost.
+    priv work: Budget,
 }
 
 priv struct CompCopy { comp: u64, layers: Vec<Layer> }
@@ -59,6 +61,7 @@ pub fn Renderer.new(w: u64, h: u64) -> Renderer {
         raster: svg.raster_scratch_new(w, h), stroke: svg.stroke_scratch_new(),
         path: svg.path_buf_new(256), outline: svg.path_buf_new(256), straight: [],
         lens: .None, near: svg.tf_identity(), run: Run.new(), copies: [], edits: 0, kept: 0,
+        work: Budget.frame(),
     }
 }
 
@@ -99,8 +102,10 @@ pub fn Renderer.fill(mut r: Renderer, m: svg.Transform, rule: svg.FillRule, colo
         std.mem.swap(mut r.path, mut r.outline)
         place = svg.tf_identity()
     }
+    let cost = r.path_cost(r.path, place)
+    if !r.work.take(cost) { return }
     let box = r.reach(r.path, place)
-    if box.x1 <= box.x0 { return }
+    if box.x1 <= box.x0 || !r.wash(box, 0.25) { return }
     out.used = out.used.join(box)
     svg.raster_fill_solid(mut out.c, r.path, place, rule, color, mut r.raster)
 }
@@ -119,6 +124,7 @@ pub fn Renderer.draw(mut r: Renderer, doc: Doc, frame: f64) -> svg.Canvas fails 
 priv fn Renderer.frame(mut r: Renderer, doc: Doc, frame: f64, mut out: Sheet) fails { svg.Error } {
     r.look(.None, 0.0, 0.0)
     r.kept = 0
+    r.work = Budget.frame()
     if doc.scripts.len() > 0 { r.run.start(doc) }
     if r.edits != doc.edits { r.copies.clear(); r.edits = doc.edits }
     let at = Comp { m: r.fit(doc), lens: .None, near: svg.tf_identity(), w: doc.w.to_f64(), h: doc.h.to_f64(), depth: 0 }
@@ -153,7 +159,7 @@ priv struct Comp { m: svg.Transform, lens: Option<Lens>, near: svg.Transform, w:
 
 /// Draws composition `comp`: 0 is the main one, and others follow in the order of the assets.
 priv fn Renderer.layers(mut r: Renderer, doc: Doc, comp: u64, t: f64, at: Comp, mut out: Sheet) fails { svg.Error } {
-    if at.depth > MAX_DEPTH { return }
+    if at.depth > MAX_DEPTH || !r.work.take(list_cost(doc.comp_layers(comp).view_of(), t)) { return }
     if !doc.is_scripted(comp) { return r.stack(doc, doc.comp_layers(comp).view_of(), t, at, mut out)? }
     let copy = CompCopy { comp, layers: [] }
     for i in 0..r.copies.len() { if r.copies[i].comp == comp { copy = r.copies.swap_remove(i) ?? break; break } }
@@ -274,6 +280,7 @@ priv fn boxed(w: f64, h: f64, m: svg.Transform) -> Contour {
 }
 
 priv fn Renderer.content(mut r: Renderer, doc: Doc, l: Layer, t: f64, m: svg.Transform, depth: u64, mut out: Sheet) fails { svg.Error } {
+    if !r.work.take(LAYER_COST) { return }
     if l.ty == 4 {
         r.items(l.items, t, m, [], mut out)?
     } else if l.ty == 1 {
@@ -294,6 +301,22 @@ priv fn Renderer.content(mut r: Renderer, doc: Doc, l: Layer, t: f64, m: svg.Tra
             break
         }
     }
+    // Laying the layer over what is below it.
+    let _ = r.wash(out.used, if l.blend > 0 { 5.0 } else if l.ty == 0 || l.matte > 0 || l.tr.opacity.num(t) < 100.0 { 0.5 } else { 0.0 })
+}
+
+/// What it takes to find the place of every layer in a list, parents and all. 3D layers are
+/// measured on the way, which costs as much as their outlines.
+priv fn list_cost(list: [Layer], t: f64) -> u64 {
+    let cost = list.len() * (list.len() * 4 + LAYER_COST)
+    for l in list {
+        if !l.is_3d || l.ty != 4 || t < l.ip || t >= l.op { continue }
+        let side = Budget.side()
+        let shapes: Vec<Contour> = []
+        outlines(l.items, t, mut shapes, mut side)
+        cost += side.spent() * 4
+    }
+    cost
 }
 
 /// Draws an image asset. Like lottie-web, it fills the asset's box and crops what sticks out.
@@ -310,6 +333,7 @@ priv fn Renderer.picture(mut r: Renderer, a: Asset, m: svg.Transform, mut out: S
     let cover = r.grab()?
     to_path([boxed(w, h, m)], mut r.path)
     r.fill(svg.tf_identity(), .NonZero, WHITE, mut cover)
+    let _ = r.wash(cover.used, 5.0)
     out.used = out.used.join(cover.used)
     if r.lens is .Some(l) {
         if l.mul(Lens.of(full)).invert() is .Some(back) { texture_through(mut out.c.pixels, cover, back, a.mips) }
@@ -341,12 +365,22 @@ priv fn Item.mod_at(it: Item, t: f64) -> Option<Mod> {
     else { .None }
 }
 
-/// `places` says where groups have put each contour.
-priv fn change(mut list: Vec<Contour>, places: [svg.Transform], first: u64, by: Mod) {
+/// What it takes to work out one modifier for this many curves, before cutting them up.
+priv fn Mod.cost(by: Mod, curves: u64) -> u64 {
+    let each: u64 = match by { .Trim(_) => 150, .Round(_) => 30, .Warp(w) => match w { .Twist(_) => 200, .Offset(_) => 300, _ => 60 } }
+    ITEM_COST + curves * each
+}
+
+/// `places` says where groups have put each contour. Does nothing when `work` has run out.
+priv fn change(mut list: Vec<Contour>, places: [svg.Transform], first: u64, by: Mod, mut work: Budget) {
+    if !work.extra(by.cost(curves_in(list.view_of()[first..list.len()]))) { return }
     match by {
         .Trim(range) => trim(mut list, first, range),
         .Round(radius) => { for i in first..list.len() { list[i].round(radius) } },
-        .Warp(w) => warp_placed(mut list, places, first, w),
+        .Warp(w) => {
+            let tests = warp_placed(mut list, places, first, w)
+            let _ = work.take(tests * TEST_COST + curves_in(list.view_of()[first..list.len()]) * 40)
+        },
     }
 }
 
@@ -363,8 +397,9 @@ priv fn mods_for(items: [Item], i: u64, t: f64, outer: [Mod]) -> Vec<Mod> {
 /// Most copies one repeater may make.
 priv const MAX_COPIES: f64 = 1000.0
 
-/// Most curves its copies may have together, when they are shapes and not drawings.
-priv const MAX_COPIED: u64 = 5_000_000
+/// Most curves its copies may have together, when they are shapes and not drawings. One fill
+/// cannot draw more lines than this.
+priv const MAX_COPIED: u64 = 1_000_000
 
 pub fn Item.copy_count(it: Item, t: f64) -> u64 {
     std.num.clamp<f64>(std.f64.ceil(it.copies.num(t)), 0.0, MAX_COPIES).to_u64()
@@ -407,11 +442,14 @@ priv fn Renderer.copies(mut r: Renderer, items: [Item], at: u64, t: f64, m: svg.
     let to = it.last_opacity.num(t) / 100.0
     // `slot` counts from the top of the stack. lottie-web fades by slot, not by copy.
     let slot = n
+    let drawn = false
     while slot > 0 {
         slot -= 1
         let part = if n > 1 { slot.to_f64() / (n - 1).to_f64() } else { 0.0 }
         let opacity = std.num.clamp<f64>(from + (to - from) * part, 0.0, 1.0)
         if opacity <= 0.0 { continue }
+        if drawn && !r.work.extra(COPY_COST) { break }
+        drawn = true
         let j = if it.stack_up { n - 1 - slot } else { slot }
         let inner = svg.tf_mul(m, it.copy_at(j, t))
         if opacity >= 1.0 {
@@ -419,6 +457,7 @@ priv fn Renderer.copies(mut r: Renderer, items: [Item], at: u64, t: f64, m: svg.
         } else {
             let own = r.grab()?
             r.items(items[0..at], t, inner, mods, mut own)?
+            let _ = r.wash(own.used, 0.5)
             over(mut out, own, opacity)
             r.spare.push(move own)
         }
@@ -438,6 +477,7 @@ priv fn Renderer.items(mut r: Renderer, items: [Item], t: f64, m: svg.Transform,
         if it.kind == .Group {
             let opacity = std.num.clamp<f64>(it.tr.opacity.num(t) / 100.0, 0.0, 1.0)
             if opacity <= 0.0 { continue }
+            if !r.work.take(ITEM_COST + items.len() + outer.len()) { return }
             let inner = svg.tf_mul(m, it.tr.at(t))
             let all = mods_for(items, i, t, outer)
             if opacity >= 1.0 {
@@ -445,14 +485,16 @@ priv fn Renderer.items(mut r: Renderer, items: [Item], t: f64, m: svg.Transform,
             } else {
                 let own = r.grab()?
                 r.items(it.kids, t, inner, all, mut own)?
+                let _ = r.wash(own.used, 0.5)
                 over(mut out, own, opacity)
                 r.spare.push(move own)
             }
         } else if it.kind == .Fill || it.kind == .Stroke {
+            if !r.work.take(ITEM_COST + items.len() + outer.len()) { return }
             let shapes: Vec<Contour> = []
             let places: Vec<svg.Transform> = []
-            collect(items, i, t, mut shapes, mut places)
-            for x in outer { change(mut shapes, places, 0, x) }
+            collect(items, i, t, mut shapes, mut places, mut r.work)
+            for x in outer { change(mut shapes, places, 0, x, mut r.work) }
             r.paint(it, shapes, t, m, mut out)?
         }
     }
@@ -466,20 +508,21 @@ priv fn Item.range(it: Item, t: f64) -> TrimRange {
 priv fn Kind.is_shape(k: Kind) -> bool { k == .Path || k == .Ellipse || k == .Rect || k == .Star || k == .Group }
 
 /// Every contour of `items`.
-priv fn outlines(items: [Item], t: f64, mut out: Vec<Contour>) {
+priv fn outlines(items: [Item], t: f64, mut out: Vec<Contour>, mut work: Budget) {
     let places: Vec<svg.Transform> = [svg.tf_identity() for _ in out]
-    collect(items, items.len(), t, mut out, mut places)
+    collect(items, items.len(), t, mut out, mut places, mut work)
 }
 
 /// Gathers the contours of `items[0..upto]`, changed by every modifier and repeater below them.
 /// `places` gets the way from each contour's own space to that of `items`.
-priv fn collect(items: [Item], upto: u64, t: f64, mut out: Vec<Contour>, mut places: Vec<svg.Transform>) {
+priv fn collect(items: [Item], upto: u64, t: f64, mut out: Vec<Contour>, mut places: Vec<svg.Transform>, mut work: Budget) {
     let first = out.len()
     // Where each shape begins, for merging them.
     let starts: Vec<u64> = []
     for k in 0..items.len() {
         let it = items[k]
-        if it.mod_at(t) is .Some(x) { change(mut out, places, first, x) }
+        if !work.take(ITEM_COST) { return }
+        if it.mod_at(t) is .Some(x) { change(mut out, places, first, x, mut work) }
         if it.kind == .Repeat {
             let made = [c.clone() for c in out.view_of()[first..out.len()]]
             let were = places.view_of()[first..places.len()].to_vec()
@@ -487,7 +530,10 @@ priv fn collect(items: [Item], upto: u64, t: f64, mut out: Vec<Contour>, mut pla
             places.truncate(first)
             let curves: u64 = 1
             for c in made { curves += c.segs.len() }
-            for j in 0..std.num.min<u64>(it.copy_count(t), MAX_COPIED / curves) {
+            let each = COPY_COST + (made.len() + curves) * CURVE_COST
+            let count = std.num.min<u64>(it.copy_count(t), std.num.min<u64>(MAX_COPIED / curves, std.num.max<u64>(work.room() / each, 1)))
+            work.take(count * each)
+            for j in 0..count {
                 let m = it.copy_at(j, t)
                 for c in made { let d = c.clone(); d.transform(m); out.push(move d) }
                 for p in were { places.push(svg.tf_mul(m, p)) }
@@ -503,7 +549,7 @@ priv fn collect(items: [Item], upto: u64, t: f64, mut out: Vec<Contour>, mut pla
                 operands.push([c.clone() for c in out.view_of()[starts[i]..end]])
             }
             out.truncate(first)
-            for c in merge(operands, it.merge) { out.push(c.clone()) }
+            for c in merge_within(operands, it.merge, mut work) { out.push(c.clone()) }
             places.truncate(first)
             for _ in first..out.len() { places.push(svg.tf_identity()) }
             starts = [first]
@@ -532,13 +578,14 @@ priv fn collect(items: [Item], upto: u64, t: f64, mut out: Vec<Contour>, mut pla
             .Star => out.push(Contour.star(it, t)),
             .Group => {
                 let from = out.len()
-                collect(it.kids, it.kids.len(), t, mut out, mut places)
+                collect(it.kids, it.kids.len(), t, mut out, mut places, mut work)
                 let m = it.tr.at(t)
                 for j in from..out.len() { out[j].transform(m); places[j] = svg.tf_mul(m, places[j]) }
             },
             _ => {},
         }
         if places.len() < out.len() { places.push(svg.tf_identity()) }
+        if it.kind.is_shape() { work.take(curves_in(out.view_of()[starts[starts.len() - 1]..out.len()]) * CURVE_COST) }
     }
 }
 
@@ -561,8 +608,13 @@ priv fn Renderer.paint(mut r: Renderer, it: Item, shapes: Vec<Contour>, t: f64, 
         if it.dashes.len() > 0 {
             let pattern: Vec<f64> = []
             for d in it.dashes { pattern.push(d.num(t)) }
-            let cut = dash(shapes, pattern, it.dash_offset.num(t))
-            to_path(cut, mut r.outline)
+            // Dashes too many to draw make a plain line.
+            if r.work.extra(dash_cost(shapes, pattern)) {
+                let cut = dash(shapes, pattern, it.dash_offset.num(t))
+                to_path(cut, mut r.outline)
+            } else {
+                to_path(shapes, mut r.outline)
+            }
         } else {
             to_path(shapes, mut r.outline)
         }
@@ -579,19 +631,51 @@ priv fn Renderer.paint(mut r: Renderer, it: Item, shapes: Vec<Contour>, t: f64, 
     }
     let cover = r.grab()?
     r.fill(m, rule, WHITE, mut cover)
+    let _ = r.wash(cover.used, 3.0)
     let table = gradient_table(it.stops.at(t), it.stop_count, opacity)
     let (x0, y0) = it.g_start.xy(t)
     let (x1, y1) = it.g_end.xy(t)
     if m.invert() is .Some(inv) {
         out.used = out.used.join(cover.used)
         let back: Option<Lens> = if r.lens is .Some(l) { l.mul(Lens.of(m)).invert() } else { .None }
-        shade(mut out.c.pixels, cover, inv, back, Axis { x0, y0, x1, y1, radial: it.gradient == 2 }, table)
+        shade(mut out.c.pixels, cover, inv, back, Axis { x0, y0, x1, y1, radial: it.gradient == 2, focus: it.focus(t) }, table)
     }
     r.spare.push(move cover)
 }
 
 @derive(Copy)
-priv struct Axis { x0: f64, y0: f64, x1: f64, y1: f64, radial: bool }
+priv struct Axis {
+    x0: f64, y0: f64, x1: f64, y1: f64, radial: bool,
+    /// Where the highlight is, seen from the start, when the end is at 1, 0.
+    focus: Option<(f64, f64)>,
+}
+
+/// Where the highlight of a radial gradient moves its middle to, if anywhere. As in lottie-web,
+/// one on the rim or beyond comes back to just inside.
+priv fn Item.focus(it: Item, t: f64) -> Option<(f64, f64)> {
+    if it.gradient != 2 { return .None }
+    let long = it.highlight.num(t) / 100.0
+    if long >= 1.0 { long = 0.99 } else if long <= -1.0 { long = -0.99 }
+    let angle = it.highlight_angle.num(t) * std.f64.PI / 180.0
+    let x = std.f64.cos(angle) * long
+    let y = std.f64.sin(angle) * long
+    if x == x && y == y && long != 0.0 { .Some((x, y)) } else { .None }
+}
+
+/// How far `(x, y)` is along the way from the focus `(fx, fy)` to the unit circle.
+pub fn from_focus(x: f64, y: f64, fx: f64, fy: f64) -> f64 {
+    let dx = x - fx
+    let dy = y - fy
+    let far = dx * dx + dy * dy
+    if far <= 0.0 { return 0.0 }
+    // The circles in between move from the focus to the middle as they grow. This is the
+    // size of the one through the point, from a quadratic equation.
+    let inside = 1.0 - fx * fx - fy * fy
+    let half = dx * fx + dy * fy
+    let root = std.f64.sqrt(half * half + inside * far)
+    // Two ways to write the same, so that nearly equal numbers are never subtracted.
+    if half > 0.0 { (half + root) / inside } else { far / (root - half) }
+}
 
 /// 256 premultiplied colors. `v` holds offset and RGB per stop, then offset and alpha pairs.
 priv fn gradient_table(v: [f64], count: u64, opacity: f64) -> Vec<u32> {
@@ -623,13 +707,15 @@ priv fn stop_at(v: [f64], base: u64, count: u64, stride: u64, field: u64, x: f64
 }
 
 priv fn Renderer.mask(mut r: Renderer, l: Layer, t: f64, m: svg.Transform, mut own: Sheet) fails { svg.Error } {
-    // `kept` is how much of each pixel survives. Starting with a subtraction starts from everything.
+    if own.used.x1 <= own.used.x0 { return }
+    // `kept` is how much of each pixel survives. Modes that can only take away start from everything.
     let kept = r.grab()?
     let started = false
     let all = Box { x0: 0, y0: 0, x1: r.w, y1: r.h }
     for k in l.masks {
         if k.mode == .Skip { continue }
-        if !started && k.mode != .Add { kept.used = all; fill_box(mut kept.c.pixels, r.w, all, WHITE) }
+        if !r.wash(all, 2.0) { break }
+        if !started && k.mode.takes_away() { kept.used = all; fill_box(mut kept.c.pixels, r.w, all, WHITE) }
         started = true
         let cover = r.grab()?
         let v = k.path.at(t)
@@ -652,6 +738,7 @@ priv fn Renderer.mask(mut r: Renderer, l: Layer, t: f64, m: svg.Transform, mut o
             // A Gaussian this wide fades over about the distance asked for.
             let zoom = r.zoom(m) * 0.3
             blur(mut cover, std.num.max<f64>(fx, 0.0) * zoom, std.num.max<f64>(fy, 0.0) * zoom)
+            let _ = r.wash(cover.used, BLUR_COST)
         }
         if k.inverted { cover.used = all; flip(mut cover.c.pixels) }
         let opacity = k.opacity.num(t) / 100.0
@@ -661,10 +748,12 @@ priv fn Renderer.mask(mut r: Renderer, l: Layer, t: f64, m: svg.Transform, mut o
             if opacity < 1.0 {
                 let soft = r.grab()?
                 over(mut soft, cover, opacity)
-                keep(mut kept, soft, k.mode == .Subtract)
+                std.mem.swap(mut soft, mut cover)
                 r.spare.push(move soft)
-            } else {
-                keep(mut kept, cover, k.mode == .Subtract)
+            }
+            match k.mode {
+                .Lighten | .Darken | .Difference => weigh_masks(mut kept, cover, k.mode),
+                _ => keep(mut kept, cover, k.mode == .Subtract),
             }
         }
         r.spare.push(move cover)
@@ -672,6 +761,9 @@ priv fn Renderer.mask(mut r: Renderer, l: Layer, t: f64, m: svg.Transform, mut o
     keep(mut own, kept, false)
     r.spare.push(move kept)
 }
+
+/// Whether a mask of this kind can only make less of the layer show.
+priv fn MaskMode.takes_away(m: MaskMode) -> bool { m == .Subtract || m == .Intersect || m == .Darken }
 
 // Pixel passes. Every buffer is premultiplied RGBA8 of the same size.
 
@@ -747,6 +839,28 @@ priv fn keep(mut dst: Sheet, cover: Sheet, invert: bool) {
     }
 }
 
+/// Sets how much `dst` keeps of each pixel to the more, the less or the difference of both masks.
+priv fn weigh_masks(mut dst: Sheet, cover: Sheet, mode: MaskMode) {
+    dst.used = dst.used.join(cover.used)
+    let b = dst.used
+    let width = dst.c.width
+    for y in b.y0..b.y1 {
+        let from = (y * width + b.x0) * 4
+        let to = (y * width + b.x1) * 4
+        let d = dst.c.pixels.slice_mut(from, to)
+        let s = cover.c.pixels.view_of()[from..to]
+        for i in 0..d.len() {
+            let p = d[i]
+            let q = s[i]
+            d[i] = match mode {
+                .Lighten => std.num.max<u8>(p, q),
+                .Darken => std.num.min<u8>(p, q),
+                _ => if p > q { p - q } else { q - p },
+            }
+        }
+    }
+}
+
 priv fn flip(mut px: Vec<u8>) {
     let n = px.len()
     let d = px.slice_mut(0, n)
@@ -781,6 +895,7 @@ priv fn shade(mut dst: Vec<u8>, cover: Sheet, inv: svg.Transform, back: Option<L
     let dx = g.x1 - g.x0
     let dy = g.y1 - g.y0
     let len2 = std.num.max<f64>(dx * dx + dy * dy, 1e-9)
+    let focus: Option<(f64, f64)> = if dx * dx + dy * dy > 1e-9 { g.focus } else { .None }
     let d = dst.slice_mut(0, dst.len())
     for y in b.y0..b.y1 {
         for x in b.x0..b.x1 {
@@ -794,7 +909,8 @@ priv fn shade(mut dst: Vec<u8>, cover: Sheet, inv: svg.Transform, back: Option<L
             }
             let ex = p.x - g.x0
             let ey = p.y - g.y0
-            let f = if g.radial { std.f64.sqrt((ex * ex + ey * ey) / len2) } else { (ex * dx + ey * dy) / len2 }
+            let f = if focus is .Some(p) { from_focus((ex * dx + ey * dy) / len2, (ey * dx - ex * dy) / len2, p.0, p.1) }
+                else if g.radial { std.f64.sqrt((ex * ex + ey * ey) / len2) } else { (ex * dx + ey * dy) / len2 }
             let s = scale_px(table[(std.num.clamp<f64>(f, 0.0, 1.0) * 255.0 + 0.5).to_u64()], c)
             std.bytes.store_u32_le_slice(mut d, i, over_px(std.bytes.load_u32_le(d, i), s))
         }

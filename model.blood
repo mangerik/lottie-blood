@@ -92,6 +92,10 @@ pub struct Item {
     pub stop_count: u64,
     pub g_start: Prop,
     pub g_end: Prop,
+    /// How far the middle of a radial gradient goes to the rim, in percent, and which way,
+    /// clockwise from the line between its ends.
+    pub highlight: Prop,
+    pub highlight_angle: Prop,
     pub start: Prop,
     pub end: Prop,
     pub offset: Prop,
@@ -109,7 +113,7 @@ pub struct Item {
 }
 
 @derive(Copy, Eq)
-pub enum MaskMode { Add, Subtract, Intersect, Skip }
+pub enum MaskMode { Add, Subtract, Intersect, Lighten, Darken, Difference, Skip }
 
 pub struct Mask {
     pub name: str,
@@ -408,6 +412,7 @@ priv fn Item.empty(kind: Kind) -> Item {
         cap: 1, join: 1, miter: 4.0, dashes: [], dash_offset: Prop.of(0.0),
         gradient: 0, stops: Prop.none(), stop_count: 0,
         g_start: Prop.pair(0.0, 0.0), g_end: Prop.pair(0.0, 0.0),
+        highlight: Prop.of(0.0), highlight_angle: Prop.of(0.0),
         start: Prop.of(0.0), end: Prop.of(100.0), offset: Prop.of(0.0), sequential: false,
         amount: Prop.none(), ridges: Prop.none(), limit: Prop.none(),
         copies: Prop.of(0.0), stack_up: false, first_opacity: Prop.of(100.0), last_opacity: Prop.of(100.0),
@@ -435,7 +440,8 @@ priv fn parse_paint(o: std.json.Value, ty: str, mut it: Item, mut c: Ctx) {
             it.stop_count = std.num.max<i64>(int_of(g, "p", 0), 0).to_u64()
             it.stops = prop_at(g, "k", mut c, Prop.none())
         }
-        if num_of(o, "h", 0.0) != 0.0 { warn(mut c, "radial gradient highlight") }
+        it.highlight = prop_at(o, "h", mut c, Prop.of(0.0))
+        it.highlight_angle = prop_at(o, "a", mut c, Prop.of(0.0))
     }
     if ty == "st" || ty == "gs" {
         it.width = prop_at(o, "w", mut c, Prop.of(1.0))
@@ -707,7 +713,8 @@ priv fn parse_layer(o: std.json.Value, fps: f64, mut c: Ctx) -> Layer {
             if list.at_view(k) is .Some(m) {
                 let mode = text_of(m, "mode")
                 let known: MaskMode = if mode == "a" { .Add } else if mode == "s" { .Subtract }
-                    else if mode == "i" { .Intersect } else { .Skip }
+                    else if mode == "i" { .Intersect } else if mode == "l" { .Lighten }
+                    else if mode == "d" { .Darken } else if mode == "f" { .Difference } else { .Skip }
                 if known == .Skip && mode != "n" { warn(mut c, "mask mode `$mode`") }
                 masks.push(Mask {
                     name: text_of(m, "nm"),

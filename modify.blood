@@ -54,22 +54,26 @@ pub fn Item.warp_at(it: Item, t: f64) -> Option<Warp> {
 }
 
 /// Changes the contours of `list` from `first` on, each in its own space: a group that scales a
-/// path also scales what a modifier below the group does to it.
-pub fn warp_placed(mut list: Vec<Contour>, places: [svg.Transform], first: u64, by: Warp) {
+/// path also scales what a modifier below the group does to it. Returns how many boxes it compared.
+pub fn warp_placed(mut list: Vec<Contour>, places: [svg.Transform], first: u64, by: Warp) -> u64 {
     for i in first..list.len() {
         if only_moves(places[i]) { continue }
         // Squeezed flat, so there is nothing to see.
         let .Some(back) = places[i].invert() else { list[i].segs.clear(); continue }
         list[i].transform(back)
     }
-    warp(mut list, first, by)
+    let tests = MAX_TESTS
+    warp_counted(mut list, first, by, mut tests)
     for i in first..list.len() { if !only_moves(places[i]) { list[i].transform(places[i]) } }
+    MAX_TESTS - tests
 }
 
 priv fn only_moves(m: svg.Transform) -> bool { m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 }
 
 /// Changes the contours of `list` from `first` on.
-pub fn warp(mut list: Vec<Contour>, first: u64, by: Warp) {
+pub fn warp(mut list: Vec<Contour>, first: u64, by: Warp) { let tests = MAX_TESTS; warp_counted(mut list, first, by, mut tests) }
+
+priv fn warp_counted(mut list: Vec<Contour>, first: u64, by: Warp, mut tests: u64) {
     let idle = match by { .Pucker(r) => r == 0.0, .ZigZag(z) => z.size == 0.0, .Twist(w) => w.angle == 0.0, .Offset(o) => o.amount == 0.0 }
     if idle { return }
     let count: u64 = 0
@@ -78,7 +82,6 @@ pub fn warp(mut list: Vec<Contour>, first: u64, by: Warp) {
     // The most pieces one curve may become.
     let pieces = std.num.max<u64>(MAX_CURVES / count, 1)
     if by is .Offset(_) { if count > MAX_OFFSET { return } }
-    let tests = MAX_TESTS
     for i in first..list.len() {
         let made: Vec<Cubic> = []
         let closed = list[i].closed

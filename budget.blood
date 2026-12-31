@@ -1,0 +1,111 @@
+/// How much work one frame may take, so that no file, however small, can stop the player.
+///
+/// Work is counted, not timed, so a file looks the same everywhere. One unit is about five
+/// nanoseconds on a desktop computer. The samples use about one percent.
+namespace lottie
+
+@derive(Copy)
+pub struct Budget {
+    priv all: u64,
+    priv left: u64,
+    /// The part only for plain drawing. Copies, merges and modifiers stop when this is left, so
+    /// the rest of the picture still appears.
+    priv kept: u64,
+}
+
+priv const FRAME_WORK: u64 = 500_000_000
+priv const KEPT_WORK: u64 = 250_000_000
+/// For measuring the outlines of one layer or letter on their own.
+priv const SIDE_WORK: u64 = 4_000_000
+
+pub fn Budget.frame() -> Budget { Budget { all: FRAME_WORK, left: FRAME_WORK, kept: KEPT_WORK } }
+pub fn Budget.of(work: u64) -> Budget { Budget { all: work, left: work, kept: 0 } }
+pub fn Budget.side() -> Budget { Budget.of(SIDE_WORK) }
+
+pub fn Budget.spent(b: Budget) -> u64 { b.all - b.left }
+pub fn Budget.is_empty(b: Budget) -> bool { b.left == 0 }
+
+/// Pays for plain drawing. False when nothing is left, and then there is no use in drawing on.
+pub fn Budget.take(mut b: Budget, cost: u64) -> bool {
+    b.left = b.left.saturating_sub(cost)
+    b.left > 0
+}
+
+/// What copies, merges and modifiers may still use.
+pub fn Budget.room(b: Budget) -> u64 { b.left.saturating_sub(b.kept) }
+
+/// Pays for one of those, unless it does not fit.
+pub fn Budget.extra(mut b: Budget, cost: u64) -> bool {
+    if cost >= b.room() { return false }
+    b.left -= cost
+    true
+}
+
+// What things cost.
+
+priv const LAYER_COST: u64 = 2_000
+priv const ITEM_COST: u64 = 20
+priv const COPY_COST: u64 = 1_000
+/// Making, moving or copying one curve.
+priv const CURVE_COST: u64 = 10
+/// One step of the search for where an offset path meets itself.
+priv const TEST_COST: u64 = 15
+/// Per pixel.
+priv const BLUR_COST: f64 = 12.0
+
+priv fn curves_in(list: [Contour]) -> u64 {
+    let n: u64 = 0
+    for c in list { n += 1 + c.segs.len() }
+    n
+}
+
+/// Pixels of a canvas larger than this count for less, so that a drawing gets by at any size.
+priv const FULL_CANVAS: f64 = 1.0e6
+
+/// Pays for going over the pixels of `b`, where `weight` is the cost of one.
+pub fn Renderer.wash(mut r: Renderer, b: Box, weight: f64) -> bool {
+    if b.x1 <= b.x0 { return !r.work.is_empty() }
+    let area = ((b.x1 - b.x0) * (b.y1 - b.y0)).to_f64()
+    r.work.take((area * weight * r.pixel_cost()).to_u64())
+}
+
+pub fn Renderer.pixel_cost(r: Renderer) -> f64 { std.num.min<f64>(std.f64.sqrt(FULL_CANVAS / (r.w * r.h).to_f64()), 1.0) }
+
+/// What it takes to fill `path` under `m`, besides its pixels: every curve becomes lines, and
+/// every line is followed down the canvas.
+pub fn Renderer.path_cost(r: Renderer, path: svg.PathBuf, m: svg.Transform) -> u64 {
+    let h = r.h.to_f64()
+    let rows: f64 = 0.0
+    let lines: f64 = 0.0
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    for cmd in path.cmds {
+        match cmd {
+            .Move { x: a, y: b } => { let p = m.apply(a, b); x = p.x; y = p.y },
+            .Line { x: a, y: b } => { let p = m.apply(a, b); rows += climb(y, p.y, h); x = p.x; y = p.y },
+            .Quad { cx, cy, x: a, y: b } => {
+                let c = m.apply(cx, cy)
+                let p = m.apply(a, b)
+                rows += climb(y, c.y, h) + climb(c.y, p.y, h)
+                lines += bends_cost(std.f64.abs(c.x - x) + std.f64.abs(c.y - y) + std.f64.abs(p.x - c.x) + std.f64.abs(p.y - c.y))
+                x = p.x; y = p.y
+            },
+            .Cubic { c1x, c1y, c2x, c2y, x: a, y: b } => {
+                let c = m.apply(c1x, c1y)
+                let d = m.apply(c2x, c2y)
+                let p = m.apply(a, b)
+                rows += climb(y, c.y, h) + climb(c.y, d.y, h) + climb(d.y, p.y, h)
+                lines += bends_cost(std.f64.abs(c.x - x) + std.f64.abs(c.y - y) + std.f64.abs(d.x - c.x) + std.f64.abs(d.y - c.y) + std.f64.abs(p.x - d.x) + std.f64.abs(p.y - d.y))
+                x = p.x; y = p.y
+            },
+            .Close => {},
+        }
+    }
+    path.cmds.len() * CURVE_COST + (rows * r.pixel_cost() + lines).to_u64()
+}
+
+/// How many rows of a canvas `h` tall lie between two heights.
+priv fn climb(a: f64, b: f64, h: f64) -> f64 { std.f64.abs(std.num.clamp<f64>(b, 0.0, h) - std.num.clamp<f64>(a, 0.0, h)) }
+
+/// A curve becomes about as many lines as the root of its length.
+priv fn bends_cost(long: f64) -> f64 { std.num.min<f64>(std.f64.sqrt(long), 4096.0) * 4.0 }

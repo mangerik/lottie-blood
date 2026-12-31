@@ -34,6 +34,7 @@ priv fn Effect.color(e: Effect, i: u64, t: f64) -> Vec<f64> {
 
 /// Applies `e` to everything in `s`. `m` places the layer, so sizes follow its scale.
 pub fn Renderer.effect(mut r: Renderer, e: Effect, t: f64, m: svg.Transform, mut s: Sheet) fails { svg.Error } {
+    if r.work.is_empty() { return }
     let scale = m.max_scale()
     if e.ty == BLUR {
         let sigma = e.num(0, t) * 0.3 * scale
@@ -75,6 +76,7 @@ pub fn Renderer.effect(mut r: Renderer, e: Effect, t: f64, m: svg.Transform, mut
             if part == 255u32 { q } else { add_px(scale_px(q, part), scale_px(p, 255u32 - part)) }
         })
     }
+    let _ = r.wash(s.used, BLUR_COST)
 }
 
 @overflow(wrap)
@@ -143,8 +145,11 @@ priv fn stamp(mut dst: Sheet, src: Sheet, dx: f64, dy: f64, color: u32) {
 priv fn blur(mut s: Sheet, sigma_x: f64, sigma_y: f64) {
     let b = s.used
     if b.x1 <= b.x0 { return }
-    let rx = std.f64.ceil(std.num.clamp<f64>(sigma_x, 0.0, 1000.0) * 3.0).to_u64()
-    let ry = std.f64.ceil(std.num.clamp<f64>(sigma_y, 0.0, 1000.0) * 3.0).to_u64()
+    // Wider ones would only take longer.
+    let wide = std.num.clamp<f64>(sigma_x, 0.0, 1000.0)
+    let high = std.num.clamp<f64>(sigma_y, 0.0, 1000.0)
+    let rx = std.f64.ceil(wide * 3.0).to_u64()
+    let ry = std.f64.ceil(high * 3.0).to_u64()
     if rx == 0 && ry == 0 { return }
     let width = s.c.width
     let g = Box {
@@ -156,10 +161,10 @@ priv fn blur(mut s: Sheet, sigma_x: f64, sigma_y: f64) {
     let one: Vec<u32> = [0u32 for _ in 0..longest]
     let two: Vec<u32> = [0u32 for _ in 0..longest]
     if rx > 0 {
-        for y in b.y0..b.y1 { blur_line(mut s.c.pixels, y * width + g.x0, 1, g.x1 - g.x0, sigma_x, mut one, mut two) }
+        for y in b.y0..b.y1 { blur_line(mut s.c.pixels, y * width + g.x0, 1, g.x1 - g.x0, wide, mut one, mut two) }
     }
     if ry > 0 {
-        for x in g.x0..g.x1 { blur_line(mut s.c.pixels, g.y0 * width + x, width, g.y1 - g.y0, sigma_y, mut one, mut two) }
+        for x in g.x0..g.x1 { blur_line(mut s.c.pixels, g.y0 * width + x, width, g.y1 - g.y0, high, mut one, mut two) }
     }
 }
 

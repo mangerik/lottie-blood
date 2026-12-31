@@ -320,7 +320,7 @@ priv fn place_run(doc: Doc, list: [Layer], t: f64, v: View, mut run: Vec<Card>, 
 
 priv fn card_of(doc: Doc, list: [Layer], i: u64, t: f64, camera: Option<u64>) -> Card {
     let p = seen(list, i, t, camera)
-    let (box, outline) = list[i].boxes(doc, t)
+    let (box, outline) = list[i].boxes(doc, t, mut Budget.side())
     let corners = p.corners(box)
     let n: [f64; 3] = [p.y[0] * p.z[1] - p.z[0] * p.y[1], p.z[0] * p.x[1] - p.x[0] * p.z[1], p.x[0] * p.y[1] - p.y[0] * p.x[1]]
     let long = std.f64.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
@@ -400,10 +400,11 @@ priv fn settle(run: [Card], has_camera: bool) -> Vec<u64> {
 }
 
 /// The part of its own plane that a layer covers, without stroke widths: left, top, right, bottom.
-pub fn Layer.bounds(l: Layer, doc: Doc, t: f64) -> (f64, f64, f64, f64) { l.boxes(doc, t).0 }
+pub fn Layer.bounds(l: Layer, doc: Doc, t: f64) -> (f64, f64, f64, f64) { l.bounds_within(doc, t, mut Budget.side()) }
+pub fn Layer.bounds_within(l: Layer, doc: Doc, t: f64, mut work: Budget) -> (f64, f64, f64, f64) { l.boxes(doc, t, mut work).0 }
 
 /// The layer's bounds, and a box that also holds the handles of its curves.
-priv fn Layer.boxes(l: Layer, doc: Doc, t: f64) -> ((f64, f64, f64, f64), (f64, f64, f64, f64)) {
+priv fn Layer.boxes(l: Layer, doc: Doc, t: f64, mut work: Budget) -> ((f64, f64, f64, f64), (f64, f64, f64, f64)) {
     let whole: (f64, f64, f64, f64) = (0.0, 0.0, l.w, l.h)
     if l.ty == 0 || l.ty == 1 { return (whole, whole) }
     if l.ty == 2 {
@@ -413,7 +414,7 @@ priv fn Layer.boxes(l: Layer, doc: Doc, t: f64) -> ((f64, f64, f64, f64), (f64, 
     let none = (ax, ay, ax, ay)
     if l.ty != 4 { return (none, none) }
     let shapes: Vec<Contour> = []
-    outlines(l.items, t, mut shapes)
+    outlines(l.items, t, mut shapes, mut work)
     let b = svg.bbox_empty()
     for c in shapes { for s in c.segs { svg.bbox_include(mut b, s.x0, s.y0); svg.bbox_include(mut b, s.x3, s.y3) } }
     if !b.valid { return (none, none) }

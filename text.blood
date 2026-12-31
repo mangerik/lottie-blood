@@ -430,6 +430,7 @@ pub fn Renderer.text(mut r: Renderer, d: Doc, x: Text, masks: [Mask], t: f64, m:
     let s = x.styles[x.at(t)]
     let .Some(which) = d.font_index(s.font) else { return }
     let f = d.fonts[which]
+    if !r.work.take(text_cost(d, x, s)) { return }
     let n = lay_out(d, f, x, s)
     shift_lines(mut n, x, s, t)
     let gap = s.tracking / 1000.0 * n.size
@@ -531,13 +532,16 @@ pub fn Renderer.text(mut r: Renderer, d: Doc, x: Text, masks: [Mask], t: f64, m:
     }
 }
 
-priv fn letter_shapes(d: Doc, f: FontRef, l: Letter, size: f64, t: f64) -> Vec<Contour> {
+/// What it takes to lay out a text and move its letters.
+priv fn text_cost(d: Doc, x: Text, s: TextStyle) -> u64 { s.text.len() * (60 * (x.animators.len() + 1) + d.chars.len()) }
+
+priv fn letter_shapes(d: Doc, f: FontRef, l: Letter, size: f64, t: f64, mut work: Budget) -> Vec<Contour> {
     let shapes: Vec<Contour> = []
     let scale = size
     if f.file is .Some(font) {
         shapes = font.outline(l.glyph)
     } else if d.char_index(f, l.code) is .Some(i) {
-        outlines(d.chars[i].items, t, mut shapes)
+        outlines(d.chars[i].items, t, mut shapes, mut work)
         scale = size / 100.0
     }
     for c in mut shapes { c.transform(svg.tf_scale(scale, scale)) }
@@ -545,11 +549,14 @@ priv fn letter_shapes(d: Doc, f: FontRef, l: Letter, size: f64, t: f64) -> Vec<C
 }
 
 /// The box around the letters, without animators: left, top, right, bottom.
-pub fn Doc.text_bounds(d: Doc, x: Text, t: f64) -> (f64, f64, f64, f64) {
+pub fn Doc.text_bounds(d: Doc, x: Text, t: f64) -> (f64, f64, f64, f64) { d.measure_text(x, t, mut Budget.side()) }
+
+pub fn Doc.measure_text(d: Doc, x: Text, t: f64, mut work: Budget) -> (f64, f64, f64, f64) {
     if x.styles.len() == 0 { return (0.0, 0.0, 0.0, 0.0) }
     let s = x.styles[x.at(t)]
     let .Some(which) = d.font_index(s.font) else { return (0.0, 0.0, 0.0, 0.0) }
     let f = d.fonts[which]
+    work.take(text_cost(d, x, s))
     let n = lay_out(d, f, x, s)
     shift_lines(mut n, x, s, t)
     let slack: f64 = if s.align == 1 { 1.0 } else if s.align == 2 { 0.5 } else { 0.0 }
@@ -563,7 +570,7 @@ pub fn Doc.text_bounds(d: Doc, x: Text, t: f64) -> (f64, f64, f64, f64) {
         let top = down - s.rise
         if s.box.len() == 4 { left += s.box[0]; top += s.box[1] + f.ascent * n.size / 100.0 }
         if s.align == 1 || s.align == 2 { left += l.shift + ((if s.box.len() == 4 { s.box[2] } else { 0.0 }) - n.widths[l.line]) * slack }
-        for c in letter_shapes(d, f, l, n.size, t) {
+        for c in letter_shapes(d, f, l, n.size, t, mut work) {
             for g in c.segs {
                 for (px, py) in [g.at(0.0), g.at(0.25), g.at(0.5), g.at(0.75), g.at(1.0)] { svg.bbox_include(mut b, left + px, top + py) }
             }
@@ -574,7 +581,7 @@ pub fn Doc.text_bounds(d: Doc, x: Text, t: f64) -> (f64, f64, f64, f64) {
 }
 
 priv fn Renderer.letter(mut r: Renderer, d: Doc, f: FontRef, l: Letter, size: f64, m: svg.Transform, fill: [f64], stroke: [f64], width: f64, opacity: f64, t: f64, mut out: Sheet) fails { svg.Error } {
-    let shapes = letter_shapes(d, f, l, size, t)
+    let shapes = letter_shapes(d, f, l, size, t, mut r.work)
     if shapes.len() == 0 { return }
     let lined = stroke.len() >= 3 && width > 0.0
     if lined && opacity < 1.0 {

@@ -61,6 +61,8 @@ pub fn Item.field(it: Item, name: str) -> Option<view Prop> from { it } {
         "copies" => .Some(it.copies),
         "startpoint" => .Some(it.g_start),
         "endpoint" => .Some(it.g_end),
+        "highlightlength" => .Some(it.highlight),
+        "highlightangle" => .Some(it.highlight_angle),
         _ => .None,
     }
 }
@@ -375,15 +377,26 @@ pub fn Run.carry(mut r: Run, doc: Doc, h: Host, name: str, args: [Val]) -> Val f
     if v.len() > 2 { r.nums([p.x, p.y, v[2]])? } else { r.nums([p.x, p.y])? }
 }
 
+/// What it takes to copy a list of shapes and look for scripts in it.
+priv fn copy_cost(items: [Item]) -> u64 {
+    let cost: u64 = 100
+    for it in items { cost += 300 + it.path.fixed.len() + copy_cost(it.kids) }
+    cost
+}
+
 pub fn Run.source_rect(mut r: Run, doc: Doc, h: Host, t: f64) -> Val fails { Fault } {
+    // The box takes steps too, a hundredth of the work of drawing.
+    let work = Budget.of(r.steps * 100)
+    if !work.take(copy_cost(doc.comp_layers(h.comp)[h.layer].items)) { r.steps = 0; return r.oops<Val>("takes too long")? }
     let l = doc.comp_layers(h.comp)[h.layer].clone()
     let (x0, y0, x1, y1) = if l.ty == 5 {
         r.fix_text(doc, h.comp, h.layer, mut l.text, t)
-        doc.text_bounds(l.text, t)
+        doc.measure_text(l.text, t, mut work)
     } else {
         r.fix_items(doc, h.comp, h.layer, mut l.items, t)
-        l.bounds(doc, t)
+        l.bounds_within(doc, t, mut work)
     }
+    r.steps -= std.num.min<u64>(r.steps, work.spent() / 100)
     let d = r.cell(.Dict)?
     r.heap[d].keys = ["top", "left", "width", "height"]
     r.heap[d].list = [.Num(y0), .Num(x0), .Num(x1 - x0), .Num(y1 - y0)]

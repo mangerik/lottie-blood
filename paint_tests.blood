@@ -1,0 +1,157 @@
+/// Tests of gradient highlights, mask modes and the work budget. The helpers are those of lottie_tests.blood.
+namespace lottie
+
+/// The whole 20x20 file under a radial gradient from white in the middle to black at 10, with
+/// `options` such as a highlight.
+priv fn glowing(options: str) -> str {
+    file(r#"{"ty":"rc","p":{"k":[10,10]},"s":{"k":[20,20]},"r":{"k":0}},{"ty":"gf","t":2,"o":{"k":100},"s":{"k":[10,10]},"e":{"k":[20,10]},OPTIONS"g":{"p":2,"k":{"k":[0,1,1,1,1,0,0,0]}}}"#.replace("OPTIONS", options), "")
+}
+
+/// Where the brightest pixel is.
+priv fn brightest(c: svg.Canvas) -> (u64, u64) {
+    let best: (u64, u64) = (0, 0)
+    for y in 0..c.height { for x in 0..c.width { if (pixel(c, x, y) & 255u32) > (pixel(c, best.0, best.1) & 255u32) { best = (x, y) } } }
+    best
+}
+
+test "a highlight moves the middle of a radial gradient" {
+    let plain = first_frame(glowing(""), 0.0)?
+    let none = first_frame(glowing(r#""h":{"k":0},"a":{"k":70},"#), 0.0)?
+    assert plain.pixels == none.pixels
+    let right = brightest(first_frame(glowing(r#""h":{"k":65},"#), 0.0)?)
+    assert right.0 == 16 && (right.1 == 9 || right.1 == 10)
+    let down = brightest(first_frame(glowing(r#""h":{"k":65},"a":{"k":90},"#), 0.0)?)
+    assert down.1 == 16 && (down.0 == 9 || down.0 == 10)
+    let left = brightest(first_frame(glowing(r#""h":{"k":-65},"#), 0.0)?)
+    assert left.0 == 3
+    // Beyond the rim is the same as on it.
+    assert first_frame(glowing(r#""h":{"k":100},"#), 0.0)?.pixels == first_frame(glowing(r#""h":{"k":900},"#), 0.0)?.pixels
+}
+
+test "from the focus to the rim goes from 0 to 1" {
+    for long in [0.0f64, 0.3, -0.7, 0.99, 0.999999999] {
+        assert near(from_focus(long, 0.0, long, 0.0), 0.0)
+        for i in 0..16u64 {
+            let a = i.to_f64() * 0.4
+            let x = std.f64.cos(a)
+            let y = std.f64.sin(a)
+            assert near(from_focus(x, y, long, 0.0), 1.0)
+            // Halfway between the two it is a half.
+            assert near(from_focus((x + long) / 2.0, y / 2.0, long, 0.0), 0.5)
+        }
+    }
+}
+
+test "a highlight can move, take expressions, and no longer warns" {
+    let doc = parse(glowing(r#""h":{"k":[{"t":0,"s":[0],"o":{"x":[0],"y":[0]},"i":{"x":[1],"y":[1]}},{"t":8,"s":[65]}]},"#))?
+    assert doc.warnings.len() == 0
+    let r = Renderer.new(20, 20)
+    assert brightest(r.draw(doc, 8.0)?).0 == 16
+    let driven = parse(glowing(r#""h":{"k":0,"x":"var $$bm_rt; $$bm_rt = 65;"},"a":{"k":0,"x":"var $$bm_rt; $$bm_rt = 90;"},"#))?
+    assert driven.warnings.len() == 0
+    assert brightest(r.draw(driven, 0.0)?).1 == 16
+    assert doc.layers[0].items[1].field(slug("Highlight Length")) is .Some(_)
+    assert doc.layers[0].items[1].field(slug("Highlight Angle")) is .Some(_)
+}
+
+test "noise in highlights does no harm" {
+    let odd: [f64; 9] = [0.0, 1.0, -100.0, 99.99999999, 1.0e300, -1.0e300, std.f64.NAN, std.f64.INFINITY, -std.f64.INFINITY]
+    let doc = parse(glowing(""))?
+    let r = Renderer.new(20, 20)
+    for a in odd {
+        for b in odd {
+            for end in odd {
+                doc.layers[0].items[1].highlight = Prop.of(a)
+                doc.layers[0].items[1].highlight_angle = Prop.of(b)
+                doc.layers[0].items[1].g_end = Prop.pair(end, 10.0)
+                let _ = r.draw(doc, 0.0)?
+            }
+        }
+    }
+}
+
+/// How much of a white layer shows at 5, 15 and 25 across, 0 to 255, with one mask over 0 to 20 at 80% and
+/// one of `mode` over 10 to 30 with `options`.
+priv fn two_masks(mode: str, options: str) -> [f64; 3] fails { Error, svg.Error } {
+    let c = first_frame(r##"{"v":"5.7.0","fr":10,"ip":0,"op":10,"w":40,"h":10,"layers":[{"ty":1,"ip":0,"op":10,"st":0,"sw":40,"sh":10,"sc":"#ffffff","masksProperties":[
+{"mode":"a","inv":false,"o":{"k":80},"pt":{"k":{"i":[[0,0],[0,0],[0,0],[0,0]],"o":[[0,0],[0,0],[0,0],[0,0]],"v":[[0,0],[20,0],[20,10],[0,10]],"c":true}}},
+{"mode":"MODE",OPTIONS,"pt":{"k":{"i":[[0,0],[0,0],[0,0],[0,0]],"o":[[0,0],[0,0],[0,0],[0,0]],"v":[[10,0],[30,0],[30,10],[10,10]],"c":true}}}],"ks":{}}]}"##
+        .replace("MODE", mode).replace("OPTIONS", options), 0.0)?
+    [red_at(c, 5, 5), red_at(c, 15, 5), red_at(c, 25, 5)]
+}
+
+test "masks lighten, darken and take the difference" {
+    assert two_masks("l", r#""o":{"k":60}"#)? == [204.0, 204.0, 153.0]
+    assert two_masks("d", r#""o":{"k":60}"#)? == [0.0, 153.0, 0.0]
+    assert two_masks("f", r#""o":{"k":60}"#)? == [204.0, 51.0, 153.0]
+    // Upside down, then a wider edge.
+    assert two_masks("l", r#""inv":true,"o":{"k":60}"#)? == [204.0, 204.0, 0.0]
+    assert two_masks("d", r#""inv":true,"o":{"k":60}"#)? == [153.0, 0.0, 0.0]
+    assert two_masks("f", r#""inv":true,"o":{"k":100}"#)? == [51.0, 204.0, 0.0]
+    assert two_masks("d", r#""o":{"k":100},"x":{"k":8}"#)? == [204.0, 204.0, 0.0]
+}
+
+test "a feather without end does end" {
+    let v = two_masks("l", r#""o":{"k":100},"f":{"k":[1e300,1e300]}"#)?
+    assert v[0] >= 204.0
+}
+
+test "a first mask of any kind shows its own shape, except to subtract" {
+    let square = r#"{"mode":"MODE","o":{"k":100},"pt":{"k":{"c":true,"v":[[8,8],[12,8],[12,12],[8,12]],"i":[[0,0],[0,0],[0,0],[0,0]],"o":[[0,0],[0,0],[0,0],[0,0]]}}}"#
+    for mode in ["a", "i", "l", "d", "f", "s"] {
+        let text = file(RED_BOX, r#","masksProperties":[MASK]"#.replace("MASK", square.replace("MODE", mode)))
+        assert parse(text)?.warnings.len() == 0
+        let c = first_frame(text, 0.0)?
+        assert (pixel(c, 10, 10) == RED) == (mode != "s") && (pixel(c, 6, 6) == RED) == (mode == "s")
+    }
+    assert parse(file(RED_BOX, r#","masksProperties":[{"mode":"q"}]"#))?.warnings.len() == 1
+}
+
+test "a budget keeps a part for plain drawing" {
+    let b = Budget.frame()
+    assert b.extra(1000) && b.spent() == 1000
+    assert !b.extra(b.room())
+    assert b.take(b.room()) && b.room() == 0
+    assert !b.extra(1) && b.take(1)
+    assert !b.take(0xFFFF_FFFF_FFFF_FFFF) && b.is_empty()
+}
+
+/// `shapes` a thousand times over.
+priv fn repeated_shapes(shapes: str) -> str {
+    r#"{"ty":"gr","it":[SHAPES]},{"ty":"rp","c":{"k":1000},"o":{"k":0},"m":1,"tr":{"so":{"k":100},"eo":{"k":100}}}"#.replace("SHAPES", shapes)
+}
+
+test "too many copies stop, and the rest of the picture stays" {
+    // A billion blue boxes below a red one.
+    let blue = r#"{"ty":"rc","p":{"k":[15,15]},"s":{"k":[4,4]},"r":{"k":0}},{"ty":"fl","c":{"k":[0,0,1,1]},"o":{"k":100}}"#
+    let red = r#"{"ty":"gr","it":[{"ty":"rc","p":{"k":[3,3]},"s":{"k":[4,4]},"r":{"k":0}},{"ty":"fl","c":{"k":[1,0,0,1]},"o":{"k":100}}]}"#
+    let swarm = repeated_shapes(repeated_shapes(repeated_shapes(blue)))
+    let doc = parse(file(r#"RED,{"ty":"gr","it":[SWARM]}"#.replace("RED", red).replace("SWARM", swarm), ""))?
+    let r = Renderer.new(20, 20)
+    let c = r.draw(doc, 0.0)?
+    assert r.work.room() < 2000 && !r.work.is_empty()
+    assert pixel(c, 3, 3) == RED && pixel(c, 15, 15) == 0xFFFF0000u32
+    // The next frame starts afresh and looks the same.
+    assert r.draw(doc, 0.0)?.pixels == c.pixels
+}
+
+test "plain drawings hardly touch the budget" {
+    let r = Renderer.new(20, 20)
+    let _ = r.draw(parse(file(RED_BOX, ""))?, 0.0)?
+    assert r.work.spent() > 0 && r.work.spent() < 5000
+}
+
+test "a merge without budget leaves the shapes alone" {
+    let boxes = many([[Contour.rect(0.0, 0.0, 10.0, 10.0, 0.0)], [Contour.rect(5.0, 0.0, 10.0, 10.0, 0.0)]])
+    assert merge(boxes, .Add).len() == 1
+    assert merge_within(boxes, .Add, mut Budget.of(20)).len() == 2
+}
+
+test "dashes and stars without end do end" {
+    for size in ["1e300", "1e14"] {
+        for more in [r#"{"n":"d","v":{"k":0}},{"n":"g","v":{"k":0.02}}"#, r#"{"n":"d","v":{"k":3}},{"n":"o","v":{"k":1e300}}"#] {
+            let line = r#"{"ty":"rc","p":{"k":[10,10]},"s":{"k":[SIZE,10]},"r":{"k":0}},{"ty":"sr","sy":1,"pt":{"k":SIZE},"p":{"k":[0,0]},"ir":{"k":2},"or":{"k":5},"is":{"k":0},"os":{"k":0},"r":{"k":0}},{"ty":"st","c":{"k":[1,0,0,1]},"o":{"k":100},"w":{"k":1},"d":[MORE]}"#
+            let _ = first_frame(file(line.replace("SIZE", size).replace("MORE", more), ""), 0.0)?
+        }
+    }
+}

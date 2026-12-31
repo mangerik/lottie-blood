@@ -145,9 +145,12 @@ pub fn Contour.rect(cx: f64, cy: f64, w: f64, h: f64, round: f64) -> Contour {
     Contour.from_vertices(v, true)
 }
 
+/// Most points of a star, far more than can be told apart.
+priv const MAX_POINTS: f64 = 20000.0
+
 pub fn Contour.star(it: Item, t: f64) -> Contour {
     let (cx, cy) = it.pos.xy(t)
-    let points = std.f64.floor(it.points.num(t))
+    let points = std.num.min<f64>(std.f64.floor(it.points.num(t)), MAX_POINTS)
     let v: Vec<f64> = []
     if points < 2.0 { return Contour.from_vertices(v, true) }
     let n = if it.polygon { points } else { points * 2.0 }
@@ -297,6 +300,15 @@ pub fn trim(mut list: Vec<Contour>, first: u64, range: TrimRange) {
     }
 }
 
+/// What `dash` takes: every dash and gap goes over the whole outline.
+priv fn dash_cost(list: Vec<Contour>, pattern: [f64]) -> u64 {
+    let period: f64 = 0.0
+    for d in pattern { period += std.num.max<f64>(d, 0.0) }
+    let cost: f64 = 0.0
+    for c in list { cost += (total_of(c.lengths()) / std.num.max<f64>(period, 0.01) * pattern.len().to_f64() + 2.0) * (c.segs.len() + 100).to_f64() }
+    cost.to_u64()
+}
+
 /// Splits contours into dashes. `pattern` alternates dash and gap lengths.
 pub fn dash(list: Vec<Contour>, pattern: [f64], offset: f64) -> Vec<Contour> {
     let period = total_of(pattern)
@@ -307,6 +319,8 @@ pub fn dash(list: Vec<Contour>, pattern: [f64], offset: f64) -> Vec<Contour> {
         let lens = c.lengths()
         let total = total_of(lens)
         let pos = -(offset - std.f64.floor(offset / period) * period)
+        // Numbers this large are too coarse to divide.
+        if !(pos >= -2.0 * period) { pos = 0.0 }
         let i: u64 = 0
         while pos < total && out.len() < 100000 {
             let d = std.num.max<f64>(pattern[i % pattern.len()], 0.0)

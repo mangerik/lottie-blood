@@ -22,12 +22,17 @@ pub struct Edge {
 priv struct Piece { c: Cubic, from: u64, to: u64, used: bool }
 
 /// Points where pieces meet. Points closer together than `near` are the same.
-priv struct Nodes { x: Vec<f64>, y: Vec<f64>, near: f64 }
+priv struct Nodes {
+    x: Vec<f64>, y: Vec<f64>, near: f64,
+    /// How many comparisons finding them has taken.
+    looked: u64,
+}
 
 priv fn Nodes.of(mut n: Nodes, x: f64, y: f64) -> u64 {
     for i in 0..n.x.len() {
-        if std.f64.abs(n.x[i] - x) <= n.near && std.f64.abs(n.y[i] - y) <= n.near { return i }
+        if std.f64.abs(n.x[i] - x) <= n.near && std.f64.abs(n.y[i] - y) <= n.near { n.looked += i + 1; return i }
     }
+    n.looked += n.x.len()
     n.x.push(x)
     n.y.push(y)
     n.x.len() - 1
@@ -37,18 +42,28 @@ priv fn Nodes.of(mut n: Nodes, x: f64, y: f64) -> u64 {
 /// player. Counted in comparisons of two curves.
 priv const MAX_WORK: u64 = 60_000_000
 
-/// What one step of the search for a crossing counts for.
+/// What one step of the search for a crossing counts for, and finding a height on a curve.
 priv const STEP_COST: u64 = 10
+priv const SOLVE_COST: u64 = 50
 
 /// Combines operands in order. Each is a run of contours that counts as one filled shape.
 /// Shapes that would take too long are left as they are.
-pub fn merge(operands: Vec<Vec<Contour>>, mode: MergeMode) -> Vec<Contour> {
+pub fn merge(operands: Vec<Vec<Contour>>, mode: MergeMode) -> Vec<Contour> { merge_within(operands, mode, mut Budget.of(MAX_WORK)) }
+
+pub fn merge_within(operands: Vec<Vec<Contour>>, mode: MergeMode, mut budget: Budget) -> Vec<Contour> {
+    let most = std.num.min<u64>(MAX_WORK, budget.room())
+    let work = most
+    let made = merge_counted(operands, mode, mut work)
+    budget.take(most - work)
+    made
+}
+
+priv fn merge_counted(operands: Vec<Vec<Contour>>, mode: MergeMode, mut work: u64) -> Vec<Contour> {
     let out: Vec<Contour> = []
-    let work = MAX_WORK
     for i in 0..operands.len() {
         if i == 0 || mode == .Join || work == 0 { for c in operands[i] { out.push(c.clone()) }; continue }
         let made = combine(out, operands[i], mode, mut work)
-        if work > 0 { out = move made } else { return merge(operands, .Join) }
+        if work > 0 { out = move made } else { work = 0; return merge_counted(operands, .Join, mut work) }
     }
     out
 }
@@ -64,6 +79,7 @@ priv fn combine(a: Vec<Contour>, b: Vec<Contour>, mode: MergeMode, mut work: u64
         let count = edges.len()
         let size = extent(edges)
         add_edges(b, true, 0.0, mut edges)
+        if !spend(mut work, edges.len() * 4) { return [] }
         if edges.len() == count { return if mode == .Intersect { [] } else { a.clone() } }
         if count == 0 { return if mode == .Add || mode == .Exclude { b.clone() } else { [] } }
         size = std.num.max<f64>(size, extent(edges))
@@ -204,25 +220,30 @@ priv fn apart(edges: Vec<Edge>) -> bool {
 priv const CHORDS: u64 = 16
 
 priv fn outline(mut edges: Vec<Edge>, mode: MergeMode, size: f64, mut whole: bool, mut work: u64) -> Vec<Contour> {
-    let nodes = Nodes { x: [], y: [], near: size * 1e-7 }
+    let nodes = Nodes { x: [], y: [], near: size * 1e-7, looked: 0 }
+    let seen: u64 = 0
     for i in 0..edges.len() {
         let c = edges[i].c
         let from = nodes.of(c.x0, c.y0)
         let to = nodes.of(c.x3, c.y3)
         edges[i].cuts.push((0.0, from))
         edges[i].cuts.push((1.0, to))
+        if !spend(mut work, (nodes.looked - seen) / 4) { return [] }
+        seen = nodes.looked
     }
     for i in 0..edges.len() {
-        let before = nodes.x.len()
         let steps: u64 = 0
+        let crowd: u64 = 0
         for j in i + 1..edges.len() {
             if edges[i].x0 > edges[j].x1 + nodes.near || edges[j].x0 > edges[i].x1 + nodes.near { continue }
             if edges[i].y0 > edges[j].y1 + nodes.near || edges[j].y0 > edges[i].y1 + nodes.near { continue }
             steps += cross(mut edges, i, j, mut nodes)
+            crowd += edges[i].cuts.len() + edges[j].cuts.len()
             // Curves that lie on each other take long to tell apart.
-            if steps * STEP_COST > work { work = 0; return [] }
+            if steps * STEP_COST + (nodes.looked - seen + crowd) / 4 > work { work = 0; return [] }
         }
-        if !spend(mut work, steps * STEP_COST + edges.len() - i + (nodes.x.len() - before + 1) * nodes.x.len()) { return [] }
+        if !spend(mut work, steps * STEP_COST + edges.len() - i + (nodes.looked - seen + crowd) / 4) { return [] }
+        seen = nodes.looked
     }
     let pieces: Vec<Piece> = []
     let count: u64 = 0
@@ -256,8 +277,10 @@ priv fn outline(mut edges: Vec<Edge>, mode: MergeMode, size: f64, mut whole: boo
         let off = std.num.clamp<f64>(long, size * 1e-10, size * 2e-6)
         let nx = -(y1 - y0) / long * off
         let ny = (x1 - x0) / long * off
-        let left = inside(edges, x + nx, y + ny, mode)
-        let right = inside(edges, x - nx, y - ny, mode)
+        let close: u64 = 0
+        let left = inside(edges, x + nx, y + ny, mode, mut close)
+        let right = inside(edges, x - nx, y - ny, mode, mut close)
+        if !spend(mut work, close * SOLVE_COST) { return [] }
         if left == right { continue }
         // The inside is always on the same hand, so holes run the other way.
         if left { kept.push(p) } else { kept.push(Piece { c: p.c.reversed(), from: p.to, to: p.from, used: false }) }
@@ -461,11 +484,13 @@ priv fn Cubic.nearest(c: Cubic, x: f64, y: f64, straight: bool, near: f64) -> Op
 
 // Inside or outside.
 
-priv fn inside(edges: Vec<Edge>, x: f64, y: f64, mode: MergeMode) -> bool {
+/// `close` counts the edges that needed more than a look at their box.
+priv fn inside(edges: Vec<Edge>, x: f64, y: f64, mode: MergeMode, mut close: u64) -> bool {
     let a: i64 = 0
     let b: i64 = 0
     for e in edges {
         if y < e.y0 || y > e.y1 || x > e.x1 { continue }
+        if x >= e.x0 { close += 1 }
         let w = e.winding(x, y)
         if e.from_b { b += w } else { a += w }
     }
