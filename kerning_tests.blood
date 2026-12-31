@@ -1,0 +1,132 @@
+namespace lottie
+
+/// A font of boxes: `A` and `V` 500 wide, `f` 300, `i` 200, space 250, and an `fi` ligature 450 wide.
+/// GPOS moves AV by -100 (single pairs) and VA and Vi by -80 (classes, through an extension).
+/// GSUB reaches `fi` through an extension. The `kern` table has AV -50 and VV 20 instead.
+priv const PAIR_TTF: str = """
+00010000000a00800003002047504f532b6224a000000240000000964753554220a52573000002d80000005e636d617000c501610000014400000054676c7966bdf1d009000001a8000000
+7868656164610a42d4000000ac000000366868656104b20134000000e400000024686d74780a8c0000000001280000001c6b65726e0027fff1000002200000001e6c6f63610048006c0000
+0198000000106d6178700009000600000108000000200001000000010000e2b4d4635f0f3cf5000303e8000000000000000000000000000000000000000001f401f4000000030002000000
+0000000001000002bcff38000001f40000000001f4000100000000000000000000000000000007000100000007000400010000000000020000000000000000000000000000000001f40000
+00fa000001f4000001f40000012c000000c8000001c200000000000200000003000000140003000100000014000400400000000c00080002000400200041005600660069ffff0000002000
+41005600660069ffffffe1ffc1ffadff9eff9c0001000000000000000000000000000000000000000c001800240030003c00010000000001f401f4000300003111211101f401f4fe0c0001
+0000000001f401f4000300003111211101f401f4fe0c000100000000012c01f40003000031112111012c01f4fe0c00010000000000c801f40003000031113311c801f4fe0c000001000000
+0001c201f4000300003111211101c201f4fe0c000000010000001a00010002000c0001000000020003ffce000300030014000000010000000a00240034000244464c54000e6c61746e000e
+000400000000ffff0001000000016b65726e0008000000020000000100020006002600020000000100080001000c000400000001001200010001000200010003ff9c000900000001000800
+010002000000080002001400040000001a001e000100020000ffb0000100010003000200000001000200040001000000000001000000010000000a00240032000244464c54000e6c61746e
+000e000400000000ffff0001000000016c696761000800000001000000010004000700000001000800010004000000080001001200010008000100040006000200050001000100040000
+"""
+
+/// The same font with a table hidden, by a change to its name.
+priv fn pair_font(hide: str) -> Vec<u8> {
+    let bytes = from_hex(PAIR_TTF)
+    for i in 0..12u64 {
+        let at = 12 + i * 16
+        if hide != "" && u32_at(bytes, at) == u32_at(std.bytes.of_str(hide), 0) { bytes[at] = 33u8 }
+    }
+    bytes
+}
+
+/// A layer with `text` at size 10 in that font.
+priv fn pair_doc(text: str, style: str, moves: str) -> Doc fails { Error } {
+    let source = text_file("\"t\":\"$text\",\"j\":0$style", moves)
+    let from = source.find("\"chars\"") catch { _ => 0 }
+    let to = source.find("\"layers\"") catch { _ => 0 }
+    let doc = parse("${source[0..from]}${source[to..source.len()]}")?
+    assert doc.set_font("F-R", pair_font(""))
+    doc
+}
+priv fn pair_lines(doc: Doc) -> Lines { lay_out(doc, doc.fonts[0], doc.layers[0].text, doc.layers[0].text.styles[0]) }
+
+priv const STILL: str = r#"{"s":{"b":1,"sh":1,"s":{"k":0},"e":{"k":100},"r":1,"a":{"k":100}},"a":{"p":{"k":[0,0]}}}"#
+
+test "pairs are read from GPOS, else from the kern table" {
+    let .Some(font) = Font.parse(pair_font("")) else { assert false; return }
+    let a = font.glyph(65u32)
+    let v = font.glyph(86u32)
+    assert near(font.kern(a, v) * 1000.0, -100.0)
+    assert near(font.kern(v, a) * 1000.0, -80.0)
+    assert font.kern(a, a) == 0.0
+    assert font.kern(v, v) == 0.0
+    assert font.kern(70000, a) == 0.0
+    let .Some(old) = Font.parse(pair_font("GPOS")) else { assert false; return }
+    assert near(old.kern(a, v) * 1000.0, -50.0)
+    assert near(old.kern(v, v) * 1000.0, 20.0)
+    assert old.kern(v, a) == 0.0
+    // A table that ends after the file does is not used at all.
+    let cut = pair_font("GPOS")
+    for i in 0..12u64 { if u32_at(cut, 12 + i * 16) == u32_at(std.bytes.of_str("kern"), 0) { cut[12 + i * 16 + 13] = 255u8 } }
+    let .Some(bare) = Font.parse(move cut) else { assert false; return }
+    assert bare.kern(a, v) == 0.0
+}
+
+test "kerning moves letters together, but not at the start of a line" {
+    let n = pair_lines(pair_doc("AVA", "", "")?)
+    assert near(n.width, 13.2)
+    assert near(n.letters[1].kern, -1.0) && near(n.letters[2].kern, -0.8)
+    let two = pair_lines(pair_doc("AV\\rAV", "", "")?)
+    assert near(two.widths[0], 9.0) && near(two.widths[1], 9.0)
+    // Without kerning, three letters are 15 wide and would not fit.
+    assert pair_lines(pair_doc("AVA", ",\"sz\":[14,100]", "")?).widths.len() == 1
+    let broken = pair_lines(pair_doc("AVA", ",\"sz\":[9.5,100]", "")?)
+    assert broken.widths.len() == 2
+    assert near(broken.widths[0], 9.0) && near(broken.widths[1], 5.0)
+    let (left, _, right, _) = pair_doc("AVA", "", "")?.text_bounds(pair_doc("AVA", "", "")?.layers[0].text, 0.0)
+    assert near(right - left, 13.2)
+}
+
+test "kerning also holds for spaced and moving letters" {
+    assert near(pair_lines(pair_doc("AV", ",\"tr\":100", "")?).width, 10.0)
+    let doc = pair_doc("AV A", "", STILL)?
+    doc.layers[0].text.group = 2
+    let n = pair_lines(doc)
+    // Letters of a word turn around the middle of the kerned word.
+    assert near(n.letters[0].span, 9.0) && near(n.letters[1].add, 4.0)
+    assert near(n.letters[3].span, 5.0) && near(n.letters[3].add, 0.0)
+}
+
+test "ligatures form only where letters stay together" {
+    let n = pair_lines(pair_doc("fifi", "", "")?)
+    assert n.letters.len() == 2
+    assert near(n.width, 9.0)
+    assert pair_lines(pair_doc("f\\ri", "", "")?).letters.len() == 3
+    assert pair_lines(pair_doc("fi", ",\"tr\":10", "")?).letters.len() == 2
+    assert pair_lines(pair_doc("fi", "", STILL)?).letters.len() == 2
+    let doc = pair_doc("fi", "", "")?
+    doc.layers[0].text.path = .Some(TextPath { mask: 0, first: Prop.pair(0.0, 0.0), reverse: Prop.pair(0.0, 0.0), across: Prop.pair(0.0, 0.0), force: Prop.pair(0.0, 0.0) })
+    assert pair_lines(doc).letters.len() == 2
+    // A narrow box breaks around a ligature, not inside it.
+    let thin = pair_lines(pair_doc("fifi", ",\"sz\":[5,100]", "")?)
+    assert thin.letters.len() == 3 && thin.widths.len() == 2
+}
+
+test "letters drawn in the file keep their spacing" {
+    let doc = parse(text_file(r#""t":"AVfi","j":0"#, ""))?
+    assert doc.set_font("F-R", pair_font(""))
+    let n = pair_lines(doc)
+    assert n.letters.len() == 4
+    assert near(n.width, 15.0)
+}
+
+test "damaged kerning and ligatures never stop the program" {
+    let bytes = pair_font("")
+    let doc = pair_doc("AVfi A", "", "")?
+    for i in 0..bytes.len() {
+        doc.set_font("F-R", [bytes[k] for k in 0..i])
+        assert pair_lines(doc).letters.len() <= 6
+        for wrong in [0u8, 1u8, 255u8] {
+            let bad = bytes.clone()
+            bad[i] = wrong
+            doc.set_font("F-R", move bad)
+            assert pair_lines(doc).letters.len() <= 6
+        }
+    }
+    // With the old table alone.
+    let plain = pair_font("GPOS")
+    for i in 0..plain.len() {
+        let bad = plain.clone()
+        bad[i] = 255u8
+        doc.set_font("F-R", move bad)
+        assert pair_lines(doc).letters.len() <= 6
+    }
+}

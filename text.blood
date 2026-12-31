@@ -83,7 +83,11 @@ priv struct Letter {
     code: u32,
     line: u64,
     breaks: bool,
+    /// Its glyph in the font file, when there is one.
+    glyph: u64,
     width: f64,
+    /// Added before the letter.
+    kern: f64,
     /// Size of the letter's group, its start within the group, and the group's number.
     span: f64,
     add: f64,
@@ -124,10 +128,28 @@ priv fn Doc.char_index(d: Doc, f: FontRef, code: u32) -> Option<u64> {
     .None
 }
 
-/// Width of a character for a text size of 1. A supplied font wins over shapes in the file.
-priv fn Doc.advance(d: Doc, f: FontRef, code: u32) -> f64 {
-    if f.file is .Some(font) { return font.advance(font.glyph(code)) }
-    if d.char_index(f, code) is .Some(i) { d.chars[i].w / 100.0 } else { 0.0 }
+/// The text as signs to place. A supplied font wins over shapes in the file, but where there are such
+/// shapes the letters stay as evenly spaced as those are.
+priv fn Doc.signs(d: Doc, f: FontRef, x: Text, s: TextStyle) -> Vec<Sign> {
+    if f.file is .Some(font) {
+        if !(d.chars.any { c => c.family == f.family && c.style == f.style }) {
+            // Letters that move or are spaced one by one must not melt together.
+            return shape_text(font, s.text, s.tracking == 0.0 && x.animators.len() == 0 && x.path is .None)
+        }
+    }
+    let out: Vec<Sign> = []
+    for c in s.text.chars() {
+        let sign = Sign { code: c, glyph: 0, width: 0.0, kern: 0.0 }
+        if is_break(c) {
+        } else if f.file is .Some(font) {
+            sign.glyph = font.glyph(c)
+            sign.width = font.advance(sign.glyph)
+        } else if d.char_index(f, c) is .Some(i) {
+            sign.width = d.chars[i].w / 100.0
+        }
+        out.push(sign)
+    }
+    out
 }
 
 /// Names of the fonts that text needs and that are neither supplied nor in the file as shapes.
@@ -165,19 +187,20 @@ pub fn Doc.set_font(mut d: Doc, name: str, move bytes: Vec<u8>) -> bool {
 priv fn is_break(c: u32) -> bool { c == 13u32 || c == 3u32 || c == 10u32 }
 
 /// Breaks lines that are too wide for a box, at the last space when there is one.
-priv fn wrap(d: Doc, f: FontRef, text: [u32], size: f64, tracking: f64, limit: f64, line: f64) -> (Vec<u32>, f64) {
-    let out: Vec<u32> = [c for c in text]
+priv fn wrap(f: FontRef, text: [Sign], size: f64, tracking: f64, limit: f64, line: f64) -> (Vec<Sign>, f64) {
+    let out: Vec<Sign> = [c for c in text]
+    let stop = Sign { code: 13u32, glyph: 0, width: 0.0, kern: 0.0 }
     let height: f64 = 0.0
     let x: f64 = 0.0
     let space: Option<u64> = .None
     let i: u64 = 0
     while i < out.len() {
-        let c = out[i]
-        let w: f64 = 0.0
+        let c = out[i].code
+        let w = (out[i].width + kern_at(out, i)) * size
         if c == 32u32 { space = .Some(i) }
-        if is_break(c) { x = 0.0; height += line; space = .None } else { w = d.advance(f, c) * size }
+        if is_break(c) { x = 0.0; height += line; space = .None }
         if x + w > limit && c != 32u32 && x > 0.0 {
-            if space is .Some(at) { i = at; out[at] = 13u32 } else { out.insert(i, 13u32) catch { _ => {} } }
+            if space is .Some(at) { i = at; out[at] = stop } else { out.insert(i, stop) catch { _ => {} } }
             height += line
             space = .None
             x = 0.0
@@ -190,13 +213,12 @@ priv fn wrap(d: Doc, f: FontRef, text: [u32], size: f64, tracking: f64, limit: f
 }
 
 priv fn lay_out(d: Doc, f: FontRef, x: Text, s: TextStyle) -> Lines {
-    let text: Vec<u32> = []
-    for c in s.text.chars() { let code: u32 = c; text.push(code) }
+    let text = d.signs(f, x, s)
     let size = s.size
     let height = if s.line_height > 0.0 { s.line_height } else { size * 1.2 }
     if s.box.len() == 4 {
         loop {
-            let (broken, tall) = wrap(d, f, text, size, s.tracking / 1000.0 * size, s.box[2], height)
+            let (broken, tall) = wrap(f, text, size, s.tracking / 1000.0 * size, s.box[2], height)
             if s.fit && tall > s.box[3] && size > 4.0 {
                 size -= 1.0
                 height = if s.line_height > 0.0 { size * s.line_height / s.size } else { size * 1.2 }
@@ -206,15 +228,15 @@ priv fn lay_out(d: Doc, f: FontRef, x: Text, s: TextStyle) -> Lines {
             break
         }
     }
-    let lines = place(d, f, x, text, size, height, s.tracking / 1000.0 * size)
+    let lines = place(x, text, size, height, s.tracking / 1000.0 * size)
     if s.fit && s.box.len() == 0 && s.max_width > 0.0 && lines.width > s.max_width {
         let k = s.max_width / lines.width
-        return place(d, f, x, text, size * k, height * k, s.tracking / 1000.0 * size * k)
+        return place(x, text, size * k, height * k, s.tracking / 1000.0 * size * k)
     }
     lines
 }
 
-priv fn place(d: Doc, f: FontRef, x: Text, text: [u32], size: f64, line_height: f64, gap: f64) -> Lines {
+priv fn place(x: Text, text: [Sign], size: f64, line_height: f64, gap: f64) -> Lines {
     let letters: Vec<Letter> = []
     let widths: Vec<f64> = []
     let widest: f64 = 0.0
@@ -226,9 +248,10 @@ priv fn place(d: Doc, f: FontRef, x: Text, text: [u32], size: f64, line_height: 
     let group: u64 = 0
     let n = text.len()
     for i in 0..n {
-        let c = text[i]
+        let c = text[i].code
         let breaks = is_break(c)
-        let w = if breaks { 0.0 } else { d.advance(f, c) * size }
+        let w = text[i].width * size
+        let kern = kern_at(text, i) * size
         if breaks {
             trailing = 0.0
             widths.push(pen)
@@ -236,14 +259,16 @@ priv fn place(d: Doc, f: FontRef, x: Text, text: [u32], size: f64, line_height: 
             pen = -2.0 * gap
             line += 1
         }
-        if c == 32u32 { trailing += w + gap } else { pen += w + gap + trailing; trailing = 0.0 }
-        letters.push(Letter { code: c, line, breaks, width: w, span: w, add: 0.0, group, unit: [], shift: 0.0 })
+        if c == 32u32 { trailing += kern + w + gap } else { pen += kern + w + gap + trailing; trailing = 0.0 }
+        letters.push(Letter { code: c, line, breaks, glyph: text[i].glyph, width: w, kern, span: w, add: 0.0, group, unit: [], shift: 0.0 })
         if x.group == 2 || x.group == 3 {
-            letters[i].add = sum
-            sum += w
+            // Kerning before a group moves all of it, and is not part of its size.
+            let inside = if i > open { kern } else { 0.0 }
+            letters[i].add = sum + inside
+            sum += inside + w
             let ends = breaks || (x.group == 2 && c == 32u32)
             if ends || i == n - 1 {
-                if ends { sum -= w }
+                if ends { sum -= inside + w }
                 for k in open..i + 1 { letters[k].span = sum }
                 open = i + 1
                 sum = 0.0
@@ -429,6 +454,7 @@ pub fn Renderer.text(mut r: Renderer, d: Doc, x: Text, masks: [Mask], t: f64, m:
             fresh = true
             continue
         }
+        pen += l.kern
         let w: Vec<f64> = [x.animators[a].weight(l.unit[a], n.units[a], t) for a in 0..x.animators.len()]
         let center = l.span / 2.0 - l.add
         let mid = gx * l.span * 0.005
@@ -441,7 +467,7 @@ pub fn Renderer.text(mut r: Renderer, d: Doc, x: Text, masks: [Mask], t: f64, m:
         if track is .Some(k) {
             if x.path is .Some(p) {
                 if fresh { along = p.first.num(t) + (k.long - n.widths[l.line]) * slack }
-                if fresh || n.letters[i - 1].group != l.group { along += l.span / 2.0 }
+                if fresh || n.letters[i - 1].group != l.group { along += l.kern + l.span / 2.0 }
                 if p.force.num(t) != 0.0 {
                     // The first and the last letter touch the ends.
                     let a = n.letters[0].span / 2.0
@@ -501,16 +527,16 @@ pub fn Renderer.text(mut r: Renderer, d: Doc, x: Text, masks: [Mask], t: f64, m:
             k = svg.tf_mul(svg.tf_translate(left, top), k)
         }
         pen += l.width + gap
-        if opacity > 0.0 { r.letter(d, f, l.code, n.size, svg.tf_mul(m, k), fill, stroke, stroke_width, opacity, t, mut out)? }
+        if opacity > 0.0 { r.letter(d, f, l, n.size, svg.tf_mul(m, k), fill, stroke, stroke_width, opacity, t, mut out)? }
     }
 }
 
-priv fn letter_shapes(d: Doc, f: FontRef, code: u32, size: f64, t: f64) -> Vec<Contour> {
+priv fn letter_shapes(d: Doc, f: FontRef, l: Letter, size: f64, t: f64) -> Vec<Contour> {
     let shapes: Vec<Contour> = []
     let scale = size
     if f.file is .Some(font) {
-        shapes = font.outline(font.glyph(code))
-    } else if d.char_index(f, code) is .Some(i) {
+        shapes = font.outline(l.glyph)
+    } else if d.char_index(f, l.code) is .Some(i) {
         collect(d.chars[i].items, d.chars[i].items.len(), t, mut shapes)
         scale = size / 100.0
     }
@@ -532,11 +558,12 @@ pub fn Doc.text_bounds(d: Doc, x: Text, t: f64) -> (f64, f64, f64, f64) {
     let down: f64 = 0.0
     for l in n.letters {
         if l.breaks { pen = 0.0; down += n.line_height; continue }
+        pen += l.kern
         let left = pen
         let top = down - s.rise
         if s.box.len() == 4 { left += s.box[0]; top += s.box[1] + f.ascent * n.size / 100.0 }
         if s.align == 1 || s.align == 2 { left += l.shift + ((if s.box.len() == 4 { s.box[2] } else { 0.0 }) - n.widths[l.line]) * slack }
-        for c in letter_shapes(d, f, l.code, n.size, t) {
+        for c in letter_shapes(d, f, l, n.size, t) {
             for g in c.segs {
                 for (px, py) in [g.at(0.0), g.at(0.25), g.at(0.5), g.at(0.75), g.at(1.0)] { svg.bbox_include(mut b, left + px, top + py) }
             }
@@ -546,8 +573,8 @@ pub fn Doc.text_bounds(d: Doc, x: Text, t: f64) -> (f64, f64, f64, f64) {
     if b.valid { (b.min_x, b.min_y, b.max_x, b.max_y) } else { (0.0, 0.0, 0.0, 0.0) }
 }
 
-priv fn Renderer.letter(mut r: Renderer, d: Doc, f: FontRef, code: u32, size: f64, m: svg.Transform, fill: [f64], stroke: [f64], width: f64, opacity: f64, t: f64, mut out: Sheet) fails { svg.Error } {
-    let shapes = letter_shapes(d, f, code, size, t)
+priv fn Renderer.letter(mut r: Renderer, d: Doc, f: FontRef, l: Letter, size: f64, m: svg.Transform, fill: [f64], stroke: [f64], width: f64, opacity: f64, t: f64, mut out: Sheet) fails { svg.Error } {
+    let shapes = letter_shapes(d, f, l, size, t)
     if shapes.len() == 0 { return }
     let lined = stroke.len() >= 3 && width > 0.0
     if lined && opacity < 1.0 {

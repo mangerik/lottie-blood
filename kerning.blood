@@ -1,0 +1,298 @@
+/// Pair kerning and standard ligatures, from a font's GPOS, GSUB and `kern` tables.
+/// As in `font.blood`, reads past the end of a damaged file give zeros.
+namespace lottie
+
+/// Where a font keeps its kerning and ligatures. All places count from the start of the file.
+pub struct Shaping {
+    pairs: Vec<Rule>,
+    joins: Vec<Rule>,
+    /// Sorted lists of pairs in the older `kern` table: place and length. Only without `pairs`.
+    old: Vec<(u64, u64)>,
+}
+
+/// One subtable. Of those with the same `lookup`, only the first that fits a glyph counts.
+@derive(Copy)
+priv struct Rule { at: u64, lookup: u64 }
+
+/// A character to draw, or a ligature of several, for a text size of 1.
+@derive(Copy)
+priv struct Sign {
+    /// The first character of a ligature.
+    code: u32,
+    glyph: u64,
+    width: f64,
+    /// Added before it, except at the start of a line.
+    kern: f64,
+}
+
+/// More subtables than this are taken for damage. Real fonts have up to about 650.
+priv const MOST_RULES: u64 = 1024
+/// How many rules one text may try, so that a hostile font cannot stall a frame.
+priv const MOST_TRIES: u64 = 1000000
+
+pub fn Shaping.parse(d: [u8], base: u64) -> Shaping {
+    let old: Vec<(u64, u64)> = []
+    let pairs = rules_of(d, whole_table(d, base, "GPOS"), "kern", 2, 9)
+    if pairs is .None { old = old_pairs(d, base) }
+    Shaping { pairs: pairs ?? [], joins: rules_of(d, whole_table(d, base, "GSUB"), "liga", 4, 7) ?? [], old: move old }
+}
+
+/// The place of a table, or 0 when it is missing or cut off.
+priv fn whole_table(d: [u8], base: u64, tag: str) -> u64 {
+    let (at, size) = table_span(d, base, tag)
+    if at + size > d.len() { 0 } else { at }
+}
+
+/// The subtables of type `kind` that a feature uses, or None without that feature.
+/// Type `far` only points to a subtable further away.
+priv fn rules_of(d: [u8], table: u64, tag: str, kind: u64, far: u64) -> Option<Vec<Rule>> {
+    if table == 0 || u16_at(d, table) != 1 { return .None }
+    let feature = feature_at(d, table, tag) ?? return .None
+    let lookups = table + u16_at(d, table + 8)
+    let out: Vec<Rule> = []
+    let count = u16_at(d, feature + 2)
+    if count > MOST_RULES { return .Some(out) }
+    let order: Vec<u64> = [u16_at(d, feature + 4 + i * 2) for i in 0..count]
+    order.sort()
+    for i in 0..count {
+        let n = order[i]
+        if n >= u16_at(d, lookups) || (i > 0 && order[i - 1] == n) { continue }
+        let lookup = lookups + u16_at(d, lookups + 2 + n * 2)
+        let own = u16_at(d, lookup)
+        if own != kind && own != far { continue }
+        for k in 0..u16_at(d, lookup + 4) {
+            let at = lookup + u16_at(d, lookup + 6 + k * 2)
+            if own == far {
+                if u16_at(d, at + 2) != kind { continue }
+                at += u32_at(d, at + 4)
+            }
+            if out.len() == MOST_RULES { return .Some([]) }
+            out.push(Rule { at, lookup: n })
+        }
+    }
+    .Some(out)
+}
+
+/// The feature called `tag` for Latin text in the default language.
+priv fn feature_at(d: [u8], table: u64, tag: str) -> Option<u64> {
+    let scripts = table + u16_at(d, table + 4)
+    let features = table + u16_at(d, table + 6)
+    let script = tagged(d, scripts, "latn") ?? tagged(d, scripts, "DFLT") ?? return .None
+    let offset = u16_at(d, script)
+    if offset == 0 { return .None }
+    let want = u32_at(std.bytes.of_str(tag), 0)
+    for i in 0..u16_at(d, script + offset + 4) {
+        let n = u16_at(d, script + offset + 6 + i * 2)
+        let at = features + 2 + n * 6
+        if n < u16_at(d, features) && u32_at(d, at) == want { return .Some(features + u16_at(d, at + 4)) }
+    }
+    .None
+}
+
+priv fn tagged(d: [u8], list: u64, tag: str) -> Option<u64> {
+    let want = u32_at(std.bytes.of_str(tag), 0)
+    for i in 0..u16_at(d, list) {
+        let at = list + 2 + i * 6
+        if u32_at(d, at) == want { return .Some(list + u16_at(d, at + 4)) }
+    }
+    .None
+}
+
+/// The horizontal pair lists of a `kern` table, in Microsoft's or Apple's layout.
+priv fn old_pairs(d: [u8], base: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let table = whole_table(d, base, "kern")
+    if table == 0 { return out }
+    let (_, size) = table_span(d, base, "kern")
+    let apple = u16_at(d, table) == 1
+    let at = table + (if apple { 8 } else { 4 })
+    for _ in 0..std.num.min<u64>(if apple { u32_at(d, table + 4) } else { u16_at(d, table + 2) }, 64) {
+        let flags = u16_at(d, at + 4)
+        let list = at + (if apple { 8 } else { 6 })
+        let count = u16_at(d, list)
+        // Lists that only set a minimum, or shift letters up and down, are left out.
+        let fits = if apple { flags == 0 } else { flags / 256 == 0 && flags % 8 == 1 }
+        if fits && list + 8 + count * 6 <= table + size { out.push((list + 8, count)) }
+        let step = if apple { u32_at(d, at) } else { u16_at(d, at + 2) }
+        if step == 0 { break }
+        at += step
+    }
+    out
+}
+
+/// The first of `count` sorted records, `size` apart, whose number is not below `want`.
+priv fn first_from(d: [u8], at: u64, count: u64, size: u64, want: u64) -> u64 {
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let mid = (low + high) / 2
+        if u16_at(d, at + mid * size) < want { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// Finds a glyph among sorted ranges of first glyph, last glyph and a number.
+priv fn range_at(d: [u8], at: u64, glyph: u64) -> Option<u64> {
+    let count = u16_at(d, at)
+    let i = first_from(d, at + 4, count, 6, glyph)
+    let here = at + 2 + i * 6
+    if i < count && u16_at(d, here) <= glyph { .Some(here) } else { .None }
+}
+
+/// The place of a glyph in a coverage list.
+priv fn covered(d: [u8], at: u64, glyph: u64) -> Option<u64> {
+    let format = u16_at(d, at)
+    if format == 1 {
+        let count = u16_at(d, at + 2)
+        let i = first_from(d, at + 4, count, 2, glyph)
+        return if i < count && u16_at(d, at + 4 + i * 2) == glyph { .Some(i) } else { .None }
+    }
+    if format != 2 { return .None }
+    let r = range_at(d, at + 2, glyph) ?? return .None
+    .Some(u16_at(d, r + 4) + glyph - u16_at(d, r))
+}
+
+priv fn class_of(d: [u8], at: u64, glyph: u64) -> u64 {
+    let format = u16_at(d, at)
+    if format == 1 {
+        let first = u16_at(d, at + 2)
+        return if glyph >= first && glyph - first < u16_at(d, at + 4) { u16_at(d, at + 6 + (glyph - first) * 2) } else { 0 }
+    }
+    if format != 2 { return 0 }
+    if range_at(d, at + 2, glyph) is .Some(r) { u16_at(d, r + 4) } else { 0 }
+}
+
+/// How many of the lowest `bits` flags are set. Each stands for one number of two bytes.
+priv fn numbers_in(flags: u64, bits: u64) -> u64 {
+    let n: u64 = 0
+    let left = flags
+    for _ in 0..bits { n += left % 2; left /= 2 }
+    n
+}
+
+/// What a subtable adds between two glyphs, in font units, or None when it leaves them to the next.
+priv fn pair_in(d: [u8], at: u64, a: u64, b: u64) -> Option<f64> {
+    let i = covered(d, at + u16_at(d, at + 2), a) ?? return .None
+    let format = u16_at(d, at)
+    let has = u16_at(d, at + 4)
+    let size = (numbers_in(has, 16) + numbers_in(u16_at(d, at + 6), 16)) * 2
+    let found: u64 = 0
+    if format == 1 {
+        if i >= u16_at(d, at + 8) { return .None }
+        let set = at + u16_at(d, at + 10 + i * 2)
+        let count = u16_at(d, set)
+        let k = first_from(d, set + 2, count, size + 2, b)
+        found = set + 2 + k * (size + 2)
+        if k >= count || u16_at(d, found) != b { return .None }
+        found += 2
+    } else if format == 2 {
+        let left = class_of(d, at + u16_at(d, at + 8), a)
+        let right = class_of(d, at + u16_at(d, at + 10), b)
+        let across = u16_at(d, at + 14)
+        if left >= u16_at(d, at + 12) || right >= across { return .None }
+        found = at + 16 + (left * across + right) * size
+    } else {
+        return .None
+    }
+    // Only the first glyph's advance matters. It comes after its two offsets.
+    .Some(if (has & 4) != 0 { i16_at(d, found + numbers_in(has, 2) * 2) } else { 0.0 })
+}
+
+/// What to add between two glyphs for a text size of 1. Negative moves them together.
+pub fn Font.kern(f: Font, a: u64, b: u64) -> f64 {
+    let d = f.data.view_of()
+    let sum: f64 = 0.0
+    let done: Option<u64> = .None
+    for r in f.shaping.pairs {
+        if done is .Some(n) { if n == r.lookup { continue } }
+        if pair_in(d, r.at, a, b) is .Some(v) { sum += v; done = .Some(r.lookup) }
+    }
+    if a > 0xFFFF || b > 0xFFFF { return 0.0 }
+    let want = a * 65536 + b
+    for o in f.shaping.old {
+        let (at, count) = o
+        let low: u64 = 0
+        let high = count
+        while low < high {
+            let mid = (low + high) / 2
+            if u32_at(d, at + mid * 6) < want { low = mid + 1 } else { high = mid }
+        }
+        if low < count && u32_at(d, at + low * 6) == want { sum += i16_at(d, at + low * 6 + 4) }
+    }
+    sum / f.upem
+}
+
+/// The ligature that a subtable starts at `list[from]`: its glyph and how many glyphs it takes.
+priv fn join_in(d: [u8], at: u64, list: [Sign], from: u64, mut tries: u64) -> Option<(u64, u64)> {
+    if u16_at(d, at) != 1 { return .None }
+    let i = covered(d, at + u16_at(d, at + 2), list[from].glyph) ?? return .None
+    if i >= u16_at(d, at + 4) { return .None }
+    let set = at + u16_at(d, at + 6 + i * 2)
+    for k in 0..u16_at(d, set) {
+        let one = set + u16_at(d, set + 2 + k * 2)
+        let count = u16_at(d, one + 2)
+        let same: u64 = 1
+        while same < count && from + same < list.len() && tries > 0 {
+            tries -= 1
+            // Lines may break at spaces, so those stay on their own.
+            let next = list[from + same]
+            if next.code == 32u32 || is_break(next.code) || next.glyph != u16_at(d, one + 2 + same * 2) { break }
+            same += 1
+        }
+        if tries == 0 { return .None }
+        tries -= 1
+        if count > 0 && same == count { return .Some((u16_at(d, one), count)) }
+    }
+    .None
+}
+
+/// Replaces letters by the font's ligatures.
+priv fn Font.join(f: Font, move signs: Vec<Sign>) -> Vec<Sign> {
+    let d = f.data.view_of()
+    let list = move signs
+    let rules = f.shaping.joins
+    let tries = MOST_TRIES
+    let first: u64 = 0
+    while first < rules.len() {
+        let end = first + 1
+        while end < rules.len() && rules[end].lookup == rules[first].lookup { end += 1 }
+        let out: Vec<Sign> = []
+        let i: u64 = 0
+        while i < list.len() {
+            let sign = list[i]
+            let used: u64 = 1
+            for r in first..end {
+                if tries == 0 || is_break(sign.code) || sign.code == 32u32 { break }
+                tries -= 1
+                if join_in(d, rules[r].at, list, i, mut tries) is .Some(hit) {
+                    let (glyph, count) = hit
+                    sign.glyph = glyph
+                    used = count
+                    break
+                }
+            }
+            out.push(sign)
+            i += used
+        }
+        list = move out
+        first = end
+    }
+    list
+}
+
+/// Turns text into glyphs with their widths and kerning.
+priv fn shape_text(f: Font, text: str, ligatures: bool) -> Vec<Sign> {
+    let list: Vec<Sign> = []
+    for c in text.chars() { list.push(Sign { code: c, glyph: if is_break(c) { 0 } else { f.glyph(c) }, width: 0.0, kern: 0.0 }) }
+    if ligatures && f.shaping.joins.len() > 0 { list = f.join(move list) }
+    let each = f.shaping.pairs.len() + f.shaping.old.len()
+    for i in 0..list.len() {
+        if is_break(list[i].code) { continue }
+        list[i].width = f.advance(list[i].glyph)
+        if i > 0 && i * each < MOST_TRIES && !is_break(list[i - 1].code) { list[i].kern = f.kern(list[i - 1].glyph, list[i].glyph) }
+    }
+    list
+}
+
+/// The kerning before sign `i`. A line's first sign has none, also when the line was broken to fit.
+priv fn kern_at(list: [Sign], i: u64) -> f64 { if i == 0 || is_break(list[i - 1].code) { 0.0 } else { list[i].kern } }

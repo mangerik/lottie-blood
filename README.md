@@ -66,7 +66,7 @@ WebM keeps transparency. MP4 and GIF are drawn on white.
 
 Images can be inside the JSON or beside it. Files are only read from the animation's own folder and the folders in it.
 
-Text is drawn from the letter shapes in the JSON when the file has them. Otherwise it needs a TrueType or OpenType font, from `--font` or, failing that, the closest one installed on the system.
+Text is drawn from the letter shapes in the JSON when the file has them. Otherwise it needs a TrueType or OpenType font, from `--font` or, failing that, the closest one installed on the system. Text drawn from a font file uses the font's own kerning, and joins letters such as `fi` when they are not spaced or animated one by one. lottie-web does neither, so such text can be slightly narrower here.
 
 ## Templates
 
@@ -138,7 +138,7 @@ The player is an `EventTarget` that sends `frame` and `state` events.
 | Area | Supported | Not yet |
 |---|---|---|
 | **Layers** | Shape, solid, null, precomp, text, camera, image (PNG, JPEG, WebP) | Audio |
-| **Text** | Embedded letters, TrueType and OpenType fonts, text boxes, text on a path, tracking, animators with range selectors | Variable fonts, ligatures and kerning, 3D letters |
+| **Text** | Embedded letters, TrueType and OpenType fonts with kerning and standard ligatures, text boxes, text on a path, tracking, animators with range selectors | Variable fonts, 3D letters |
 | **Shapes** | Path, rectangle, ellipse, star, polygon, group, repeater, rounded corners, merge paths | Other path modifiers |
 | **Paint** | Fill, stroke, dashes, linear and radial gradients | Gradient highlight |
 | **Animation** | Easing, hold, motion paths, trim paths, parenting, time remapping, auto-orient, [expressions](#expressions) | |
@@ -214,7 +214,7 @@ blood test
 | `eval.blood` | Keyframes, easing and transforms |
 | `geom.blood`, `merge.blood` | Contours, trimming and dashes, and merge paths |
 | `space.blood` | 3D layers, cameras and depth order |
-| `text.blood`, `font.blood`, `cff.blood` | Text layout and animators, and the font reader |
+| `text.blood`, `font.blood`, `cff.blood`, `kerning.blood` | Text layout and animators, and the font reader |
 | `script.blood`, `expression.blood`, `host.blood` | The expression parser, its interpreter, and what scripts can see and call |
 | `effects.blood` | Blend modes and layer effects |
 | `template.blood` | Replacing text, pictures and colors |

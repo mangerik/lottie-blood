@@ -1,4 +1,4 @@
-/// TrueType and OpenType fonts: enough of the format to place and draw single characters.
+/// TrueType and OpenType fonts: enough of the format to place and draw characters.
 namespace lottie
 
 /// A parsed font file. Reads past the end of a damaged file give zeros, never a trap.
@@ -17,6 +17,7 @@ pub struct Font {
     cmap_wide: bool,
     /// The outlines of an OpenType font. They replace `loca` and `glyf`.
     cff: Option<Cff>,
+    shaping: Shaping,
 }
 
 priv fn u16_at(d: [u8], at: u64) -> u64 {
@@ -28,12 +29,17 @@ priv fn i16_at(d: [u8], at: u64) -> f64 { signed(u16_at(d, at), 65536) }
 priv fn signed(v: u64, range: u64) -> f64 { if v * 2 >= range { v.to_f64() - range.to_f64() } else { v.to_f64() } }
 
 priv fn table_at(d: [u8], base: u64, tag: str) -> u64 {
+    let (at, _) = table_span(d, base, tag)
+    at
+}
+/// Where a table begins and how long it is, or zeros when there is none.
+priv fn table_span(d: [u8], base: u64, tag: str) -> (u64, u64) {
     let want = u32_at(std.bytes.of_str(tag), 0)
     for i in 0..u16_at(d, base + 4) {
         let at = base + 12 + i * 16
-        if u32_at(d, at) == want { return u32_at(d, at + 8) }
+        if u32_at(d, at) == want { return (u32_at(d, at + 8), u32_at(d, at + 12)) }
     }
-    0
+    (0, 0)
 }
 
 /// Reads a `.ttf` or `.otf`, or the first font of a `.ttc`. None for other formats.
@@ -65,9 +71,10 @@ pub fn Font.parse(move data: Vec<u8>) -> Option<Font> {
     let glyphs = u16_at(data, maxp + 4)
     let long_loca = u16_at(data, head + 50) != 0
     let metrics = u16_at(data, hhea + 34)
+    let shaping = Shaping.parse(data, base)
     .Some(Font {
         data: move data, upem, ascent, glyphs, long_loca, loca, glyf, hmtx, metrics,
-        cmap: if wide != 0 { wide } else { narrow }, cmap_wide: wide != 0, cff: move cff,
+        cmap: if wide != 0 { wide } else { narrow }, cmap_wide: wide != 0, cff: move cff, shaping: move shaping,
     })
 }
 
