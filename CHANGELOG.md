@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Audio: MP4 and WebM videos carry the animation's sound, and the browser player plays it in sync, with `loadSounds`, `setSound`, `volume` and `muted`.
 - Collapsed precomps share the camera, depth order and crossings of the composition around them.
 
 ## 0.1.0 (2026-12-31)

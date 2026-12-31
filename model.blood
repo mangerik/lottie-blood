@@ -159,23 +159,27 @@ pub struct Layer {
     /// a point to look at.
     pub zoom: Prop,
     pub aims: bool,
+    /// For audio: the volume in percent, or in decibels, for both channels or for left and right.
+    pub volume: Prop,
     /// Whether anything in the layer has an expression.
     pub scripted: bool,
 }
 
 pub const CAMERA: u64 = 13
+pub const AUDIO: u64 = 6
 
 pub fn Layer.is_drawn(l: Layer) -> bool { l.ty == 0 || l.ty == 1 || l.ty == 2 || l.ty == 4 || l.ty == 5 }
 
-/// A precomp when it has layers, or else an image.
+/// A precomp when it has layers, or else an image or a sound.
 pub struct Asset {
     pub id: str,
     pub name: str,
     pub layers: Vec<Layer>,
     pub w: f64,
     pub h: f64,
-    /// A `data:` URI, or where the image is relative to the file. Empty for a precomp.
+    /// A `data:` URI, or where the file is relative to the animation. Empty for a precomp.
     pub path: str,
+    pub is_sound: bool,
     /// The image at full size, then halved again and again. Empty until it is loaded.
     pub mips: Vec<Mip>,
 }
@@ -714,7 +718,7 @@ priv fn parse_effects(o: std.json.Value, mut c: Ctx) -> Vec<Effect> {
 priv fn parse_layer(o: std.json.Value, fps: f64, mut c: Ctx) -> Layer {
     let scripts_before = c.scripts.len()
     let ty = std.num.max<i64>(int_of(o, "ty", 3), 0).to_u64()
-    if ty > 5 && ty != CAMERA { warn(mut c, "layer type $ty") }
+    if ty > 5 && ty != CAMERA && ty != AUDIO { warn(mut c, "layer type $ty") }
     let blend = std.num.max<i64>(int_of(o, "bm", 0), 0).to_u64()
     if blend > 16 { warn(mut c, "blend mode $blend") }
     let effects = parse_effects(o, mut c)
@@ -772,6 +776,7 @@ priv fn parse_layer(o: std.json.Value, fps: f64, mut c: Ctx) -> Layer {
         collapsed: ty == 0 && (flag_of(o, "ct") || flag_of(o, "cp")),
         zoom: prop_at(o, "pe", mut c, Prop.of(0.0)),
         aims: if o.get_view("ks") is .Some(ks) { ks.get_view("a") is .Some(_) } else { false },
+        volume: if o.get_view("au") is .Some(au) { prop_at(au, "lv", mut c, Prop.of(100.0)) } else { Prop.of(100.0) },
         text: if ty == 5 { parse_text(o, mut c) } else { Text.none() },
         scripted: false,
     }
@@ -792,7 +797,7 @@ priv fn parse_layers(o: std.json.Value, fps: f64, mut c: Ctx) -> Vec<Layer> {
 priv fn parse_asset(o: std.json.Value, fps: f64, mut c: Ctx) -> Asset {
     let a = Asset {
         id: text_of(o, "id"), name: text_of(o, "nm"), layers: parse_layers(o, fps, mut c),
-        w: num_of(o, "w", 0.0), h: num_of(o, "h", 0.0), path: "", mips: [],
+        w: num_of(o, "w", 0.0), h: num_of(o, "h", 0.0), path: "", is_sound: false, mips: [],
     }
     let file = text_of(o, "p")
     if file == "" || o.get_view("layers") is .Some(_) { return a }
@@ -826,6 +831,7 @@ pub fn parse(text: str) -> Doc fails { Error } {
             }
         }
     }
+    mark_sounds(layers, mut assets)
     let fonts: Vec<FontRef> = []
     if root.get_view("fonts") is .Some(set) {
         if set.get_view("list") is .Some(list) {

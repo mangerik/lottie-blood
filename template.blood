@@ -161,7 +161,7 @@ priv fn image_in(mut list: Vec<Layer>, name: str, id: str, mut shape: (f64, f64)
 pub fn Doc.replace_image(mut d: Doc, name: str, bytes: [u8]) -> Option<str> {
     let sizes: Vec<(str, f64, f64)> = [(a.id.clone(), a.w, a.h) for a in d.assets]
     let id = "replaced:$name"
-    let fresh = Asset { id: id.clone(), name: "", layers: [], w: 0.0, h: 0.0, path: "", mips: [] }
+    let fresh = Asset { id: id.clone(), name: "", layers: [], w: 0.0, h: 0.0, path: "", is_sound: false, mips: [] }
     if !fresh.load(bytes) { return .Some("is not a PNG, JPEG or WebP image") }
     let shape: (f64, f64) = (0.0, 0.0)
     let hit = image_in(mut d.layers, name, id, mut shape, sizes)

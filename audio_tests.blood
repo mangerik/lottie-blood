@@ -1,0 +1,157 @@
+/// Tests of audio layers: the cues they make, how those are mixed, and what ffmpeg is told.
+namespace lottie
+
+/// A file of 10 seconds at 10 frames per second, with a sound `s` and a precomp `c` of `inner`.
+priv fn tune(layers: str, inner: str) -> Doc fails { Error } {
+    parse(r#"{"v":"5.9.0","w":20,"h":20,"fr":10,"ip":0,"op":100,"assets":[{"id":"s","u":"snd/","p":"a.mp3","e":0},{"id":"c","layers":[INNER]}],"layers":[LAYERS]}"#
+        .replace("INNER", inner).replace("LAYERS", layers))?
+}
+/// An audio layer with the frames it is shown for, where it starts, and more fields.
+priv fn heard(ip: i64, op: i64, st: i64, more: str) -> str {
+    r#"{"ty":6,"nm":"Voice","refId":"s","ip":IP,"op":OP,"st":ST,"sr":1MORE}"#.replace("IP", "$ip").replace("OP", "$op").replace("ST", "$st").replace("MORE", more)
+}
+priv fn inside_layer(more: str) -> str { r#"{"ty":0,"refId":"c","ip":0,"op":100,"st":0,"w":20,"h":20MORE}"#.replace("MORE", more) }
+
+priv fn plays_as(c: Cue, t0: f64, t1: f64, s0: f64, s1: f64) -> bool { near(c.t0, t0) && near(c.t1, t1) && near(c.s0, s0) && near(c.s1, s1) }
+
+priv fn ramp(count: u64) -> Pcm {
+    let bytes: Vec<u8> = []
+    for i in 0..count { bytes.push(0); bytes.push((i % 100).to_u8()) }
+    Pcm { bytes: move bytes, start: 0, channels: 1 }
+}
+
+priv fn level(v: f32) -> f64 { v.to_f64() * 128.0 }
+
+test "an audio layer plays from its start between its in and out points" {
+    let d = tune(heard(20, 50, 10, ""), "")?
+    let s = d.score()
+    assert s.cues.len() == 1 && s.notes.len() == 0 && d.warnings.len() == 0
+    assert plays_as(s.cues[0], 2.0, 5.0, 1.0, 4.0)
+    assert s.cues[0].l0 == 1.0 && s.cues[0].r1 == 1.0
+}
+
+test "a sound is not taken for an image" {
+    let d = tune(heard(0, 50, 0, ""), "")?
+    assert d.assets[0].is_sound && d.assets[0].path == "snd/a.mp3"
+    assert d.missing().len() == 0
+    assert !d.set_image("snd/a.mp3", [])
+}
+
+test "stretch slows a sound down and an early start cuts it" {
+    let d = tune(heard(0, 40, -20, "").replace(r#""sr":1"#, r#""sr":2"#), "")?
+    assert plays_as(d.score().cues[0], 0.0, 4.0, 1.0, 3.0)
+}
+
+test "a precomp moves, stretches and cuts the sound in it" {
+    let d = tune(inside_layer("").replace(r#""ip":0,"op":100,"st":0"#, r#""ip":10,"op":60,"st":10,"sr":2"#), heard(5, 20, 5, ""))?
+    let s = d.score()
+    assert s.cues.len() == 1
+    assert plays_as(s.cues[0], 2.0, 5.0, 0.0, 1.5)
+}
+
+test "time remapping can hold a sound and play it backwards" {
+    let d = tune(inside_layer(r#","tm":{"a":1,"k":[{"t":0,"s":[2],"h":1},{"t":20,"s":[4]},{"t":40,"s":[2]}]}"#), heard(0, 100, 0, ""))?
+    let s = d.score()
+    assert s.cues.len() == 1
+    assert plays_as(s.cues[0], 2.0, 4.0, 4.0, 2.0)
+}
+
+test "volume has two channels, keyframes and jumps" {
+    let d = tune(heard(0, 40, 0, r#","au":{"lv":{"a":1,"k":[{"t":0,"s":[0,100]},{"t":20,"s":[100,50],"h":1},{"t":30,"s":[10,10]}]}}"#), "")?
+    let c = d.score().cues
+    assert c.len() == 3
+    assert near(c[0].l0, 0.0) && near(c[0].l1, 1.0) && near(c[0].r0, 1.0) && near(c[0].r1, 0.5)
+    assert near(c[1].l0, 1.0) && near(c[1].l1, 1.0) && near(c[1].t1, 3.0) && near(c[2].r0, 0.1)
+}
+
+test "levels from After Effects are in decibels" {
+    let one = tune(heard(0, 50, 0, r#","au":{"lv":{"a":0,"k":[0,-20]}}"#), "")?.score()
+    assert one.notes.len() == 0 && near(one.cues[0].l0, 1.0) && near(one.cues[0].r0, 0.1)
+    // Down 40 decibels in 4 seconds, which is not a straight line.
+    let fade = tune(heard(0, 50, 0, r#","au":{"lv":{"a":1,"k":[{"t":0,"s":[0,0]},{"t":40,"s":[-40,-40]}]}}"#), "")?.score()
+    assert fade.cues.len() > 20 && near(fade.cues[0].l0, 1.0)
+    for c in fade.cues { if c.t0 < 4.0 { assert std.f64.abs(c.l0 - std.f64.pow(10.0, c.t0 / -2.0)) < 0.001 } }
+    // Percent stays percent, and a single 0 is silence.
+    assert near(tune(heard(0, 50, 0, r#","au":{"lv":{"a":0,"k":[50,20]}}"#), "")?.score().cues[0].l0, 0.5)
+    assert tune(heard(0, 50, 0, r#","au":{"lv":{"a":0,"k":[0]}}"#), "")?.score().cues.len() == 0
+}
+
+test "an expression can set the volume" {
+    let d = tune(heard(0, 40, 0, r#","au":{"lv":{"a":0,"k":[100,100],"x":"var $$bm_rt; $$bm_rt = [time * 25, 50];"}}"#), "")?
+    let c = d.score().cues
+    assert c.len() == 1
+    assert near(c[0].l1, 1.0) && near(c[0].r0, 0.5)
+}
+
+test "hidden and silent layers are not heard, nor what is in a hidden precomp" {
+    let hidden = r#","hd":true"#
+    assert tune(heard(0, 50, 0, hidden), "")?.score().cues.len() == 0
+    assert tune(inside_layer(hidden), heard(0, 50, 0, ""))?.score().cues.len() == 0
+    let s = tune(heard(0, 50, 0, r#","au":{"lv":{"k":[0]}}"#), "")?.score()
+    assert s.cues.len() == 0 && s.notes.len() == 1
+}
+
+test "a layer without its sound is told" {
+    let d = tune(heard(0, 50, 0, "").replace(r#""refId":"s""#, r#""refId":"x""#), "")?
+    let s = d.score()
+    assert s.cues.len() == 0 && s.notes.len() == 1
+    assert s.notes[0].contains("Voice")
+}
+
+test "extreme times and volumes make no cue that is out of bounds" {
+    let odd = heard(0, 50, 0, r#","tm":{"k":[{"t":0,"s":[-1e300]},{"t":50,"s":[1e300]}]}"#)
+    let loud = heard(0, 50, 0, r#","au":{"lv":{"k":[1e300,1e300]}}"#)
+    let still = heard(0, 50, 0, r#","tm":{"k":[3]}"#)
+    let d = tune("$odd,$loud,$still", "")?
+    let s = d.score()
+    assert s.cues.len() == 1
+    assert s.cues[0].l0 == MAX_VOLUME / 100.0
+}
+
+test "precomps inside themselves end" {
+    let list = heard(0, 100, 0, "")
+    for _ in 0..8 { list.push(","); list.push(inside_layer("")) }
+    let s = tune(inside_layer(""), list)?.score()
+    assert s.cues.len() > 0 && s.notes.len() == 1
+}
+
+test "samples are copied, slowed down and faded" {
+    let c = Cue { sound: 0, t0: 0.0, t1: 1.0, s0: 0.0, s1: 1.0, l0: 1.0, l1: 1.0, r0: 0.0, r1: 1.0 }
+    let mix: Vec<f32> = [0.0f32 for _ in 0..96000u64]
+    c.add(ramp(48000), 0.0, mut mix)
+    assert near(level(mix[14]), 7.0)
+    assert near(level(mix[24050 * 2 + 1]), 25.05)
+    let slow: Vec<f32> = [0.0f32 for _ in 0..96000u64]
+    Cue { s1: 0.5, ..c }.add(ramp(48000), 0.0, mut slow)
+    assert near(level(slow[14 * 2]), 7.0) && near(level(slow[15 * 2]), 7.5)
+    // Beyond its end a sound is silent.
+    let short: Vec<f32> = [0.0f32 for _ in 0..200u64]
+    c.add(ramp(20), 0.0, mut short)
+    assert level(short[38]) == 19.0 && short[40] == 0.0f32
+}
+
+/// The reader for a file that starts with `text`.
+priv fn reader_of(text: str) -> str { if sound_kind(std.bytes.of_str(text)) is .Some(k) { k.reader.clone() } else { "" } }
+
+test "only known sound formats reach ffmpeg, each with its own reader" {
+    assert reader_of("RIFF....WAVEfmt ") == "wav" && reader_of("OggS....") == "ogg" && reader_of("ID3.....") == "mp3"
+    assert reader_of("....ftypM4A ") == "mov" && reader_of("fLaC....") == "flac"
+    for text in ["#EXTM3U\n#EXTINF:1,\nfile:///etc/passwd", "ffconcat version 1.0\nfile x", "RIFF....AVI ", "<?xml ", "", "ID"] { assert reader_of(text) == "" }
+    let mpeg: [u8; 4] = [0xFF, 0xFB, 0x90, 0]
+    let adts: [u8; 4] = [0xFF, 0xF1, 0x50, 0]
+    assert (sound_kind(mpeg) ?? fail Error.NotLottie).reader == "mp3"
+    assert (sound_kind(adts) ?? fail Error.NotLottie).reader == "aac"
+}
+
+/// The argument that comes after `name`.
+priv fn argument(args: Vec<str>, name: str) -> str {
+    for i in 0..args.len() { if args[i] == name { return args[i + 1].clone() } }
+    ""
+}
+
+test "ffmpeg may only open plain files with the reader that was chosen" {
+    let kind = sound_kind(std.bytes.of_str("OggS....")) ?? fail Error.NotLottie
+    let a = decoder("/tmp/x", kind, 2, 5).args
+    assert argument(a, "-protocol_whitelist") == "file" && argument(a, "-format_whitelist") == "ogg" && argument(a, "-f") == "ogg"
+    assert argument(a, "-i") == "file:/tmp/x" && argument(a, "-ss") == "2" && argument(a, "-t") == "3"
+}

@@ -136,11 +136,17 @@ priv fn save_frame(doc: Doc, n: u64, path: str) needs { std.sys.Fs } fails { Sto
     std.sys.Fs.write(path, png) catch { _ => fail Stop { message: "cannot write $path" } }
 }
 
-priv fn encoder(doc: Doc, path: str) -> std.sys.Command {
+/// `sound` is a file with the mix, if there is one.
+priv fn encoder(doc: Doc, path: str, sound: Option<str>) -> std.sys.Command {
     let c = std.sys.command("ffmpeg")
     let size = "${doc.w}x${doc.h}"
     let args: Vec<str> = ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", size, "-r", "${doc.fps}", "-i", "-"]
     for a in args { std.sys.arg(mut c, a) }
+    if sound is .Some(file) {
+        let codec: Vec<str> = if path.ends_with(".webm") { ["libopus", "-b:a", "128k"] } else { ["aac", "-b:a", "192k"] }
+        for a in ["-f", "s16le", "-ar", "$RATE", "-ac", "2", "-i", "file:$file", "-map", "0:v", "-map", "1:a", "-c:a"] { std.sys.arg(mut c, a) }
+        for a in codec { std.sys.arg(mut c, a) }
+    }
     let tail: Vec<str> = if path.ends_with(".webm") {
         ["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-crf", "24", "-b:v", "0", "-row-mt", "1", "-cpu-used", "4"]
     } else if path.ends_with(".gif") {
@@ -155,10 +161,25 @@ priv fn encoder(doc: Doc, path: str) -> std.sys.Command {
     c
 }
 
-priv fn render(doc: Doc, path: str) needs { std.sys.Process, std.tasks.Tasks } fails { Stop } {
+/// Whether a video at `path` can have sound.
+priv fn has_sound(path: str) -> bool { !path.ends_with(".gif") }
+
+/// Writes the animation to `path` with `mix`, which is empty when it is silent.
+priv fn render(doc: Doc, path: str, mix: [f32]) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { Stop } {
+    if mix.len() == 0 || !has_sound(path) { return film(doc, path, .None)? }
+    let file = Scratch.new() ?? fail Stop { message: "cannot make a temporary file" }
+    let problem: Option<Stop> = .None
+    if write_mix(file, mix) {
+        try { film(doc, path, .Some(file.place()))? } catch { e => { problem = .Some(e) } }
+    } else { problem = .Some(Stop { message: "cannot write a temporary file" }) }
+    Scratch.close(move file)
+    if problem is .Some(p) { fail Stop { message: p.message.clone() } }
+}
+
+priv fn film(doc: Doc, path: str, sound: Option<str>) needs { std.sys.Process, std.tasks.Tasks } fails { Stop } {
     let total = doc.frames()
     if total == 0 { fail Stop { message: "the animation has no frames" } }
-    let child = std.sys.spawn_io(encoder(doc, path), std.sys.SpawnOptions.piped()) catch { _ => fail Stop { message: "cannot start ffmpeg. Is it installed?" } }
+    let child = std.sys.spawn_io(encoder(doc, path, sound), std.sys.SpawnOptions.piped()) catch { _ => fail Stop { message: "cannot start ffmpeg. Is it installed?" } }
     let opaque = !path.ends_with(".webm")
     let problem: Option<str> = .None
     let at: u64 = 0
@@ -276,7 +297,7 @@ pub fn name_for(pattern: str, row: Record, number: u64) -> str {
 }
 
 /// Renders the template once per row of data.
-priv fn batch(template: str, data: str, pattern: str, fonts: [(str, str)]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Stop } {
+priv fn batch(template: str, data: str, pattern: str, fonts: [(str, str)]) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Stop } {
     let text = std.sys.Fs.read_text(data) catch { _ => fail Stop { message: "cannot read $data" } }
     let rows = if data.ends_with(".json") { read_json(text)? } else { read_csv(text)? }
     if rows.len() == 0 { fail Stop { message: "$data has no rows" } }
@@ -289,18 +310,20 @@ priv fn batch(template: str, data: str, pattern: str, fonts: [(str, str)]) needs
         if names.any({ n => n == name }) { fail Stop { message: "two rows would both write $name. Put {#} or another {column} in the name" } }
         names.push(move name)
     }
+    // No column can change the sound.
+    let mix: Vec<f32> = if has_sound(pattern) { mix_of(mut base, folder_of(template)) } else { [] }
     let told: Vec<str> = []
     for i in 0..rows.len() {
         let doc = base.clone()
         apply(mut doc, rows[i], folder_of(data), false)?
         load_fonts(mut doc, fonts)?
         for w in doc.warnings { if !(told.any { x => x == w }) { std.sys.Stdio.eprintln("warning: $w"); told.push(w.clone()) } }
-        render(doc, names[i])?
+        render(doc, names[i], mix)?
         std.sys.Stdio.eprintln("${i + 1} of ${rows.len()}: ${names[i]}")
     }
 }
 
-priv fn run(all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
+priv fn run(all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
     let a: Vec<str> = []
     let fonts: Vec<(str, str)> = []
     let sets = Record { cells: [] }
@@ -340,15 +363,21 @@ priv fn run(all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Proc
     load_fonts(mut doc, fonts)?
     if a[0] == "info" {
         std.sys.Stdio.write_out("${doc.w}x${doc.h}, ${doc.fps} fps, ${doc.frames()} frames, ${doc.layers.len()} layers\n")?
+        let count = doc.score().sounds.len()
+        let _ = mix_of(mut doc, folder_of(a[1]))
+        if count > 0 {
+            std.sys.Stdio.write_out("audio: $count ${if count == 1 { "sound" } else { "sounds" }}\n")?
+        }
         for w in doc.warnings { std.sys.Stdio.write_out("warning: $w\n")? }
         return 0
     }
+    let mix: Vec<f32> = if a[0] == "render" && has_sound(a[2]) { mix_of(mut doc, folder_of(a[1])) } else { [] }
     warn_all(doc)
     if a[0] == "frame" {
         let n = std.num.parse_u64(a[2]) catch { _ => fail Stop { message: "N must be a frame number" } }
         save_frame(doc, n, a[3])?
     } else {
-        render(doc, a[2])?
+        render(doc, a[2], mix)?
     }
     0
 }

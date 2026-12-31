@@ -49,19 +49,19 @@ priv fn Asset.load_data_uri(mut a: Asset) -> bool {
 /// Decodes the images kept inside the file. Ones that cannot be read are added to the warnings.
 pub fn Doc.load_embedded(mut d: Doc) {
     for a in mut d.assets {
-        if a.is_embedded() && !a.load_data_uri() { d.warnings.push("embedded image `${a.id}`, which cannot be decoded") }
+        if a.is_embedded() && !a.is_sound && !a.load_data_uri() { d.warnings.push("embedded image `${a.id}`, which cannot be decoded") }
     }
 }
 
 /// Paths of images that are kept outside the file and not loaded yet.
 pub fn Doc.missing(d: Doc) -> Vec<str> {
-    [a.path.clone() for a in d.assets if a.path != "" && !a.is_embedded() && a.mips.len() == 0]
+    [a.path.clone() for a in d.assets if a.path != "" && !a.is_sound && !a.is_embedded() && a.mips.len() == 0]
 }
 
 /// Loads every asset kept at `path`. False when none is, or the image cannot be read.
 pub fn Doc.set_image(mut d: Doc, path: str, bytes: [u8]) -> bool {
     let ok = false
-    for a in mut d.assets { if path != "" && a.path == path { ok = a.load(bytes) } }
+    for a in mut d.assets { if path != "" && !a.is_sound && a.path == path { ok = a.load(bytes) } }
     ok
 }
 

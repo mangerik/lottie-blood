@@ -4,6 +4,7 @@ namespace lottie_web
 priv struct Player {
     doc: lottie.Doc,
     renderer: lottie.Renderer,
+    score: lottie.Score,
 }
 
 /// Largest canvas side accepted, so a bad size cannot ask for gigabytes.
@@ -20,7 +21,9 @@ pub fn open(json: [u8], width: u32, height: u32) -> u64 {
     let h = if height == 0 { doc.h.to_u32() } else { height }
     if !sized(w, h) { return 0 }
     let renderer = lottie.Renderer.new(w.to_u64(), h.to_u64())
-    match std.hot.try_box_new<Player>(Player { doc: move doc, renderer: move renderer }) {
+    let score = doc.score()
+    for n in score.notes { doc.warnings.push(n.clone()) }
+    match std.hot.try_box_new<Player>(Player { doc: move doc, renderer: move renderer, score: move score }) {
         .Ok(handle) => handle,
         .Err(_) => 0,
     }
@@ -35,6 +38,8 @@ priv struct Info {
     warnings: Vec<str>,
     /// Images still to be given to `lottie_image`.
     images: Vec<Picture>,
+    /// Sounds the animation plays, in the order the cues count them.
+    sounds: Vec<Picture>,
     /// Fonts still to be given to `lottie_font`.
     fonts: Vec<str>,
     fields: Vec<Slot>,
@@ -48,16 +53,17 @@ priv struct Slot {
     text: str,
 }
 
-/// `path` is empty when the image is inside the file.
+/// An image or a sound. `path` is empty when it is inside the file.
 @derive(std.Json)
 priv struct Picture {
     id: str,
     path: str,
 }
 
+priv fn place_of(a: lottie.Asset) -> Picture { Picture { id: a.id.clone(), path: if a.is_embedded() { "" } else { a.path.clone() } } }
+
 priv fn pictures(doc: lottie.Doc) -> Vec<Picture> {
-    [Picture { id: a.id.clone(), path: if a.is_embedded() { "" } else { a.path.clone() } }
-        for a in doc.assets if a.path != "" && a.mips.len() == 0]
+    [place_of(a) for a in doc.assets if a.path != "" && !a.is_sound && a.mips.len() == 0]
 }
 
 /// Writes the animation's facts as JSON and returns the byte count, or 0 when they don't fit.
@@ -67,7 +73,7 @@ pub fn info(player: u64, mut out: [u8]) -> u32 {
         std.json.encode(Info {
             width: p.doc.w, height: p.doc.h, fps: p.doc.fps,
             frames: p.doc.frames(), warnings: p.doc.warnings.clone(),
-            images: pictures(p.doc), fonts: p.doc.missing_fonts(),
+            images: pictures(p.doc), sounds: [place_of(p.doc.assets[i]) for i in p.score.sounds], fonts: p.doc.missing_fonts(),
             fields: [Slot { kind: f.kind.label(), name: f.name.clone(), text: f.text.clone() } for f in p.doc.fields()],
         })
     } ?? ""
@@ -78,6 +84,24 @@ pub fn info(player: u64, mut out: [u8]) -> u32 {
     n.to_u32()
 }
 
+/// Writes when and how sounds play, nine numbers for each stretch, in the order of the fields of
+/// `lottie.Cue`. Returns the size of all of them in bytes, and writes nothing when they don't fit.
+@export("lottie_cues")
+pub fn cues(player: u64, mut out: [u8]) -> u32 {
+    std.hot.try_with_box<Player, u32>(player) { p =>
+        let size = p.score.cues.len() * 72
+        if size > out.len() { return size.to_u32() }
+        let at: u64 = 0
+        for c in p.score.cues {
+            for v in [c.sound.to_f64(), c.t0, c.t1, c.s0, c.s1, c.l0, c.l1, c.r0, c.r1] {
+                std.bytes.store_u64_le_slice(mut out, at, std.f64.to_bits(v))
+                at += 8
+            }
+        }
+        size.to_u32()
+    } ?? 0
+}
+
 /// Gives image asset `id` its picture, as straight RGBA.
 @export("lottie_image")
 pub fn set_image(player: u64, id: [u8], width: u32, height: u32, rgba: [u8]) -> bool {
@@ -85,7 +109,7 @@ pub fn set_image(player: u64, id: [u8], width: u32, height: u32, rgba: [u8]) -> 
     std.hot.try_with_box_mut<Player, bool>(player) { mut p =>
         let ok = false
         for a in mut p.doc.assets {
-            if a.path != "" && a.id == name { ok = a.set_pixels(width.to_u64(), height.to_u64(), rgba.to_vec()) }
+            if a.path != "" && !a.is_sound && a.id == name { ok = a.set_pixels(width.to_u64(), height.to_u64(), rgba.to_vec()) }
         }
         ok
     } ?? false

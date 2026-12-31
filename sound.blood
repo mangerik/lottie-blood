@@ -1,0 +1,373 @@
+/// Audio layers: when each one is heard, which part of its sound plays, and how loud.
+///
+/// This part only knows about time. The command line (`mixer.blood`) and `player.js` both decode
+/// the sounds and mix them by the cues made here.
+namespace lottie
+
+/// A stretch of the animation in which one sound plays evenly. Everything goes in straight lines
+/// from the start to the end, so a remapped or fading sound takes many short cues.
+@derive(Copy)
+pub struct Cue {
+    /// Its place in `Score.sounds`.
+    pub sound: u64,
+    /// Seconds from the start of the animation.
+    pub t0: f64,
+    pub t1: f64,
+    /// Seconds into the sound. Going backwards plays it in reverse.
+    pub s0: f64,
+    pub s1: f64,
+    /// The volume of the left and right channel at both ends. 1 leaves it as it is.
+    pub l0: f64,
+    pub l1: f64,
+    pub r0: f64,
+    pub r1: f64,
+}
+
+/// Everything that is heard in an animation.
+pub struct Score {
+    pub cues: Vec<Cue>,
+    /// The sounds the cues use, as places in `Doc.assets`.
+    pub sounds: Vec<u64>,
+    /// What was left out, for the warnings.
+    pub notes: Vec<str>,
+}
+
+/// Longer animations are silent after this many seconds. Bounds the memory a mix takes.
+pub const MAX_SECONDS: f64 = 600.0
+priv const MAX_SOUNDS: u64 = 100
+/// How often eased and scripted values are read, in seconds.
+priv const TICK: f64 = 0.005
+/// All the work for one score, about one unit per layer, keyframe or cue looked at.
+priv const SCORE_WORK: u64 = 20_000_000
+/// What reading a value costs, besides its keyframes.
+priv const READ_COST: u64 = 50
+/// And the steps that all volume and time remapping scripts may take together.
+priv const SCORE_STEPS: u64 = 100_000_000
+/// Values next to a keyframe are read this many frames away from it, so a jump stays a jump.
+priv const NUDGE: f64 = 1e-6
+/// All the sound to mix, in seconds. Fast sounds count more than once.
+priv const MAX_MIXED: f64 = 6000.0
+/// Ten times as loud as the sound itself.
+priv const MAX_VOLUME: f64 = 1000.0
+/// Sounds that go faster than this are not heard.
+priv const MAX_RATE: f64 = 16.0
+
+/// Whether layer type 6 plays the asset. Images and sounds are listed the same way in the file.
+priv fn plays(list: [Layer], ids: std.Map<str, u64>, mut heard: Vec<bool>, mut seen: Vec<bool>) {
+    for l in list {
+        if l.ty != AUDIO && l.ty != 2 { continue }
+        if ids.get_cloned(l.asset) is .Some(i) { if l.ty == AUDIO { heard[i] = true } else { seen[i] = true } }
+    }
+}
+
+/// The first asset of each name, which is the one that layers use.
+priv fn asset_places(assets: [Asset]) -> std.Map<str, u64> {
+    let ids: std.Map<str, u64> = std.Map.new()
+    for i in 0..assets.len() { if ids.get_cloned(assets[i].id) is .None { ids.insert(assets[i].id.clone(), i) } }
+    ids
+}
+
+/// Marks the assets that are sounds.
+pub fn mark_sounds(layers: [Layer], mut assets: Vec<Asset>) {
+    let ids = asset_places(assets)
+    let heard: Vec<bool> = [false for _ in assets]
+    let seen: Vec<bool> = [false for _ in assets]
+    plays(layers, ids, mut heard, mut seen)
+    for a in assets { plays(a.layers, ids, mut heard, mut seen) }
+    for i in 0..assets.len() {
+        if assets[i].path != "" { assets[i].is_sound = !seen[i] && (heard[i] || assets[i].path.starts_with("data:audio/")) }
+    }
+}
+
+/// A stretch of the animation in seconds, and the frames of a composition that it goes through.
+@derive(Copy)
+priv struct Pass { t0: f64, t1: f64, u0: f64, u1: f64 }
+
+/// The seconds at which frame `u` is reached.
+priv fn Pass.when(s: Pass, u: f64) -> f64 { s.t0 + (s.t1 - s.t0) * ((u - s.u0) / (s.u1 - s.u0)) }
+
+/// The part between frames `lo` and `hi`. Nothing when there is none, or when time stands still.
+priv fn Pass.within(s: Pass, lo: f64, hi: f64) -> Option<Pass> {
+    let ahead = s.u1 >= s.u0
+    let a = std.num.max<f64>(if ahead { s.u0 } else { s.u1 }, lo)
+    let b = std.num.min<f64>(if ahead { s.u1 } else { s.u0 }, hi)
+    if !(b - a > NUDGE * 2.0) { return .None }
+    let u0 = if ahead { a } else { b }
+    let u1 = if ahead { b } else { a }
+    .Some(Pass { t0: if u0 == s.u0 { s.t0 } else { s.when(u0) }, t1: if u1 == s.u1 { s.t1 } else { s.when(u1) }, u0, u1 })
+}
+
+/// A layer that is heard, or that has some in it, and its asset.
+@derive(Copy)
+priv struct Link { layer: u64, asset: u64 }
+
+priv struct Scorer {
+    score: Score,
+    /// The layers worth looking at in every composition, numbered as in `Doc.comp_layers`.
+    links: Vec<Vec<Link>>,
+    run: Run,
+    work: u64,
+    steps: u64,
+    mixed: f64,
+    /// Whether values go in curves even between plain keyframes, as decibels do.
+    curved: bool,
+    /// Set when something did not fit.
+    full: bool,
+}
+
+/// Finds the layers that are heard, and drops precomps without any.
+priv fn links_of(doc: Doc, mut notes: Vec<str>) -> Vec<Vec<Link>> {
+    let ids = asset_places(doc.assets)
+    let all: Vec<Vec<Link>> = []
+    for comp in 0..=doc.assets.len() {
+        let list: Vec<Link> = []
+        let layers = doc.comp_layers(comp)
+        for i in 0..layers.len() {
+            let l = layers[i]
+            if l.hidden || (l.ty != 0 && l.ty != AUDIO) { continue }
+            if l.ty == AUDIO && l.volume.script == 0 && !l.volume.in_decibels() && !l.volume.holds({ v => v > 0.0 }) {
+                notes.push("audio layer `${l.name}`, whose volume is never above 0")
+                continue
+            }
+            let to = ids.get_cloned(l.asset)
+            if to is .Some(asset) { if l.ty == 0 || doc.assets[asset].is_sound { list.push(Link { layer: i, asset }); continue } }
+            if l.ty == AUDIO { notes.push("audio layer `${l.name}`, which has no sound") }
+        }
+        all.push(move list)
+    }
+    let loud: Vec<bool> = [false for _ in all]
+    // Each round finds precomps one level further up. Deeper ones are not played either.
+    for _ in 0..=MAX_DEPTH {
+        let more = false
+        for comp in 0..all.len() {
+            if loud[comp] { continue }
+            for k in all[comp] { if doc.assets[k.asset].is_sound || loud[k.asset + 1] { loud[comp] = true; more = true; break } }
+        }
+        if !more { break }
+    }
+    for comp in 0..all.len() { all[comp] = [k for k in all[comp] if doc.assets[k.asset].is_sound || loud[k.asset + 1]] }
+    all
+}
+
+/// Whether any value of the property, on or off keyframes, passes `check`.
+priv fn Prop.holds(p: Prop, check: fn(f64) -> bool) -> bool { p.fixed.any { v => check(v) } || p.keys.any { k => k.s.any({ v => check(v) }) || k.e.any({ v => check(v) }) } }
+
+/// Whether a volume is in decibels. lottie-web reads all of them as percent, but the exporter writes
+/// the levels of After Effects unchanged, where 0 leaves a sound as it is. They have two channels,
+/// and read as percent they would be silent or below 0.
+pub fn Prop.in_decibels(p: Prop) -> bool {
+    let pairs = p.fixed.len() == 2 || p.keys.any { k => k.s.len() == 2 }
+    p.script == 0 && pairs && (p.holds { v => v < 0.0 } || !p.holds { v => v > 0.0 })
+}
+
+/// The place of the keyframe that `t` comes after, for keyframes in order.
+priv fn key_before(keys: [Key], t: f64) -> u64 {
+    let lo: u64 = 0
+    let hi = keys.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if keys[mid].t <= t { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The value at frame `t`, also with many keyframes.
+priv fn Prop.near(p: Prop, t: f64) -> Vec<f64> {
+    if p.keys.len() < 4 { return p.on_keys(t) }
+    let i = std.num.min<u64>(key_before(p.keys, t), p.keys.len() - 2)
+    let two = Prop.none()
+    two.keys = [p.keys[i].clone(), p.keys[i + 1].clone()]
+    two.on_keys(t)
+}
+
+/// False when there is no work left.
+priv fn Scorer.take(mut s: Scorer, cost: u64) -> bool {
+    s.work = s.work.saturating_sub(cost)
+    if s.work == 0 { s.full = true }
+    s.work > 0
+}
+
+priv fn Scorer.value(mut s: Scorer, doc: Doc, comp: u64, layer: u64, p: Prop, t: f64) -> Vec<f64> {
+    if p.script == 0 || s.steps == 0 { return p.near(t) }
+    s.run.start(doc)
+    let v = s.run.driven(doc, comp, layer, p, t)
+    s.steps = s.steps.saturating_sub(MAX_STEPS - s.run.steps + doc.scripts.len())
+    v
+}
+
+/// Adds the frames inside `at` where `p` stops going in a straight line.
+priv fn Scorer.bends(mut s: Scorer, p: Prop, at: Pass, mut out: Vec<f64>) {
+    let lo = std.num.min<f64>(at.u0, at.u1)
+    let hi = std.num.max<f64>(at.u0, at.u1)
+    // Frames of this composition in one tick.
+    let step = (hi - lo) / (at.t1 - at.t0) * TICK
+    if p.script > 0 { s.ticks(lo, hi, step, mut out); return }
+    if !s.take(p.keys.len()) { return }
+    for i in 0..p.keys.len() {
+        let k = p.keys[i]
+        if k.t > lo && k.t < hi { out.push(k.t) }
+        if i + 1 == p.keys.len() || k.hold || !s.curved && (k.ox.len() == 0 || k.ix.len() == 0) && k.to.len() == 0 && k.ti.len() == 0 { continue }
+        s.ticks(std.num.max<f64>(k.t, lo), std.num.min<f64>(p.keys[i + 1].t, hi), step, mut out)
+    }
+}
+
+priv fn Scorer.ticks(mut s: Scorer, lo: f64, hi: f64, step: f64, mut out: Vec<f64>) {
+    if !(hi > lo) || !(step > 0.0) { return }
+    let count = std.f64.ceil((hi - lo) / step)
+    if !(count * READ_COST.to_f64() < s.work.to_f64()) { s.full = true; s.work = 0; return }
+    let n = count.to_u64()
+    let _ = s.take(n * READ_COST)
+    for i in 1..n { out.push(lo + (hi - lo) * i.to_f64() / n.to_f64()) }
+}
+
+/// Sorts numbers that mostly are in order already. The sort of the standard library would add 7 KB
+/// to the web module.
+priv fn in_order(mut v: Vec<f64>) {
+    let gap = v.len() / 2
+    while gap > 0 {
+        for i in gap..v.len() {
+            let x = v[i]
+            let k = i
+            while k >= gap && v[k - gap] > x { v[k] = v[k - gap]; k -= gap }
+            v[k] = x
+        }
+        gap /= 2
+    }
+}
+
+/// Cuts `at` into pieces in which `values` go in straight lines, near enough.
+priv fn Scorer.pieces(mut s: Scorer, values: [Prop], at: Pass) -> Vec<Pass> {
+    let cuts: Vec<f64> = []
+    for p in values { s.bends(p, at, mut cuts) }
+    if cuts.len() == 0 { return [at] }
+    in_order(mut cuts)
+    if at.u1 < at.u0 { cuts = [cuts[cuts.len() - 1 - i] for i in 0..cuts.len()] }
+    cuts.push(at.u1)
+    let out: Vec<Pass> = []
+    let from = at.u0
+    for u in cuts {
+        if std.f64.abs(u - from) <= NUDGE * 4.0 && u != at.u1 { continue }
+        out.push(Pass { t0: at.when(from), t1: at.when(u), u0: from, u1: u })
+        from = u
+    }
+    out
+}
+
+/// The frame of the layer's own content at both ends of `at`.
+priv fn Scorer.inner(mut s: Scorer, doc: Doc, comp: u64, k: Link, at: Pass) -> (f64, f64) {
+    // Indexing the call itself would copy the layer.
+    let list = doc.comp_layers(comp)
+    let l = list[k.layer]
+    if !l.has_remap { return ((at.u0 - l.st) / l.stretch, (at.u1 - l.st) / l.stretch) }
+    let (a, b) = at.ends()
+    let from = s.value(doc, comp, k.layer, l.remap, a)
+    let to = s.value(doc, comp, k.layer, l.remap, b)
+    (pick(from, 0, 0.0), pick(to, 0, 0.0))
+}
+
+/// Both ends of `at`, moved inwards a little.
+priv fn Pass.ends(at: Pass) -> (f64, f64) {
+    let way = if at.u1 > at.u0 { NUDGE } else { -NUDGE }
+    (at.u0 + way, at.u1 - way)
+}
+
+priv fn loudness(v: f64, decibels: bool) -> f64 {
+    // After Effects calls its lowest level silence.
+    if decibels { return if v > -192.0 { volume_of(std.f64.pow(10.0, std.num.min<f64>(v, 100.0) / 20.0) * 100.0) } else { 0.0 } }
+    volume_of(v)
+}
+
+priv fn volume_of(v: f64) -> f64 { if v > 0.0 { std.num.min<f64>(v, MAX_VOLUME) / 100.0 } else { 0.0 } }
+
+/// Goes through composition `comp` for the frames in `at`.
+priv fn Scorer.comp(mut s: Scorer, doc: Doc, comp: u64, at: Pass, depth: u64) {
+    if depth > MAX_DEPTH { return }
+    let list = doc.comp_layers(comp)
+    for n in 0..s.links[comp].len() {
+        if !s.take(1) { return }
+        let k = s.links[comp][n]
+        let l = list[k.layer]
+        let .Some(shown) = at.within(l.ip, l.op) else { continue }
+        if l.ty == AUDIO { s.layer(doc, comp, k, shown); continue }
+        let parts: Vec<Pass> = [shown]
+        if l.has_remap { parts = s.pieces([l.remap.clone()], shown) }
+        for p in parts {
+            if !s.take(READ_COST) { return }
+            let (u0, u1) = s.inner(doc, comp, k, p)
+            s.comp(doc, k.asset + 1, Pass { t0: p.t0, t1: p.t1, u0, u1 }, depth + 1)
+        }
+    }
+}
+
+/// Writes the cues of one audio layer.
+priv fn Scorer.layer(mut s: Scorer, doc: Doc, comp: u64, k: Link, at: Pass) {
+    let list = doc.comp_layers(comp)
+    let l = list[k.layer]
+    let known: Option<u64> = .None
+    for i in 0..s.score.sounds.len() { if s.score.sounds[i] == k.asset { known = .Some(i) } }
+    if known is .None && s.score.sounds.len() >= MAX_SOUNDS { s.full = true; return }
+    let sound = known ?? s.score.sounds.len()
+    let first = s.score.cues.len()
+    let decibels = l.volume.in_decibels()
+    s.curved = decibels
+    let parts = if l.has_remap { s.pieces([l.remap.clone(), l.volume.clone()], at) } else { s.pieces([l.volume.clone()], at) }
+    s.curved = false
+    for p in parts {
+        if !s.take(READ_COST) { return }
+        let (u0, u1) = s.inner(doc, comp, k, p)
+        let (a, b) = p.ends()
+        let from = s.value(doc, comp, k.layer, l.volume, a)
+        let to = s.value(doc, comp, k.layer, l.volume, b)
+        let c = Cue {
+            sound, t0: p.t0, t1: p.t1, s0: u0 / doc.fps, s1: u1 / doc.fps,
+            l0: loudness(pick(from, 0, 100.0), decibels), l1: loudness(pick(to, 0, 100.0), decibels),
+            r0: loudness(pick(from, 1, 100.0), decibels), r1: loudness(pick(to, 1, 100.0), decibels),
+        }
+        if !c.is_heard() { continue }
+        s.mixed += std.num.max<f64>(c.t1 - c.t0, std.f64.abs(c.s1 - c.s0))
+        if s.mixed > MAX_MIXED { s.full = true; return }
+        let n = s.score.cues.len()
+        if n > first { if s.score.cues[n - 1].joined(c) is .Some(both) { s.score.cues[n - 1] = both; continue } }
+        s.score.cues.push(c)
+    }
+    if known is .None && s.score.cues.len() > first { s.score.sounds.push(k.asset) }
+}
+
+priv fn Cue.is_heard(c: Cue) -> bool {
+    let time = c.t1 - c.t0
+    let far = std.f64.abs(c.s1 - c.s0)
+    if !(time > 0.0) || !std.f64.is_finite(c.s0) || !std.f64.is_finite(c.s1) { return false }
+    if c.s0 < 0.0 && c.s1 < 0.0 || std.num.max<f64>(c.s0, c.s1) > 1e7 { return false }
+    // A sound that stands still is silent.
+    far > time * 1e-4 && far < time * MAX_RATE && c.l0 + c.l1 + c.r0 + c.r1 > 0.0
+}
+
+/// Whether the line from `a` to `b`, made `k` times as long, ends at `to` and has `from` where it ended.
+priv fn goes_on(a: f64, b: f64, from: f64, to: f64, k: f64, slack: f64) -> bool {
+    std.f64.abs(b - from) < slack && std.f64.abs(a + (b - a) * k - to) < slack
+}
+
+/// One cue for both, when `next` goes on in the same straight line.
+priv fn Cue.joined(c: Cue, next: Cue) -> Option<Cue> {
+    let k = (next.t1 - c.t0) / (c.t1 - c.t0)
+    if std.f64.abs(next.t0 - c.t1) > 1e-9 || !goes_on(c.s0, c.s1, next.s0, next.s1, k, 2e-6) { return .None }
+    if !goes_on(c.l0, c.l1, next.l0, next.l1, k, 1e-4) || !goes_on(c.r0, c.r1, next.r0, next.r1, k, 1e-4) { return .None }
+    .Some(Cue { t1: next.t1, s1: next.s1, l1: next.l1, r1: next.r1, ..c })
+}
+
+/// How many seconds of sound a video of this animation has.
+pub fn Doc.sound_seconds(d: Doc) -> f64 { std.num.min<f64>(d.frames().to_f64() / d.fps, MAX_SECONDS) }
+
+/// Works out what is heard. Quick when the animation has no sound.
+pub fn Doc.score(d: Doc) -> Score {
+    let score = Score { cues: [], sounds: [], notes: [] }
+    if !(d.layers.any({ l => l.ty == AUDIO }) || d.assets.any({ a => a.layers.any({ l => l.ty == AUDIO }) })) { return score }
+    let links = links_of(d, mut score.notes)
+    let s = Scorer { score: move score, links: move links, run: Run.new(), work: SCORE_WORK, steps: SCORE_STEPS, mixed: 0.0, curved: false, full: false }
+    let time = d.sound_seconds()
+    if time > 0.0 { s.comp(d, 0, Pass { t0: 0.0, t1: time, u0: d.ip, u1: d.ip + time * d.fps }, 0) }
+    if s.full { s.score.notes.push("part of the sound, which is too complex") }
+    if d.frames().to_f64() / d.fps > MAX_SECONDS && s.score.cues.len() > 0 { s.score.notes.push("sound after the first ${MAX_SECONDS / 60.0} minutes") }
+    let Scorer { score: done, .. } = move s
+    done
+}

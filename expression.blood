@@ -102,6 +102,7 @@ pub fn Run.resolve(mut r: Run, doc: Doc, comp: u64, mut list: Vec<Layer>, t: f64
         if t < list[i].ip || t >= list[i].op { continue }
         r.fix(doc, comp, i, mut list[i].remap, t)
         r.fix(doc, comp, i, mut list[i].zoom, t)
+        r.fix(doc, comp, i, mut list[i].volume, t)
         r.fix_items(doc, comp, i, mut list[i].items, t)
         for k in 0..list[i].masks.len() {
             r.fix(doc, comp, i, mut list[i].masks[k].path, t)

@@ -19,7 +19,7 @@ Lottie Blood reads [Lottie](https://lottie.github.io) (Bodymovin) JSON and draws
 
 - **Video from the command line.** MP4, GIF, WebM with transparency, or single PNG frames.
 - **Video templates.** Swap text, pictures and colors, and make one video per row of a CSV file.
-- **Small on the web.** The module is about 340 KB gzipped and imports nothing.
+- **Small on the web.** The module is about 355 KB gzipped and imports nothing.
 - **Checked against lottie-web.** Frames are compared with the reference player, pixel by pixel.
 - **Safe with unknown files.** Every frame has a fixed work budget, far above what normal files need, so a broken or hostile file cannot hang the renderer while it draws.
 - **Honest about gaps.** The tool lists features a file uses that it cannot draw yet.
@@ -78,9 +78,9 @@ It has been built and tested on Linux x86-64. The result needs a processor with 
 | `--set NAME=VALUE` | Replaces the text, picture or color of the layer called `NAME` |
 | `--font NAME=FILE` | Uses a font file for the font called `NAME` in the animation |
 
-WebM keeps transparency. MP4 and GIF are drawn on white.
+WebM keeps transparency. MP4 and GIF are drawn on white. MP4 and WebM carry the animation's sound, and GIF is silent.
 
-Images can be inside the JSON or beside it. Files are only read from the animation's own folder and the folders in it.
+Images and sounds can be inside the JSON or beside it. Files are only read from the animation's own folder and the folders in it.
 
 Text is drawn from the letter shapes in the JSON when the file has them. Otherwise it needs a TrueType or OpenType font, from `--font` or, failing that, the closest one installed on the system. A variable font is drawn at the weight, width and slant that the animation asks for. Text drawn from a font file uses the font's own kerning, and joins letters such as `fi` when they are not spaced or animated one by one. lottie-web does neither, so such text can be slightly narrower here.
 
@@ -131,6 +131,7 @@ import { LottieModule, LottiePlayer } from "./player.js";
 const lottie = await LottieModule.load("lottie.wasm");
 const player = new LottiePlayer(lottie, document.querySelector("canvas"), jsonText);
 await player.loadImages(new URL("animations/", document.baseURI));   // only needed when the animation has images
+await player.loadSounds(new URL("animations/", document.baseURI));   // only needed when it has sound
 player.play();
 ```
 
@@ -141,19 +142,23 @@ player.play();
 | `resize(width, height)` | Redraw at a new pixel size, so shapes stay sharp |
 | `loadImages(base)` | Load images inside the file and, given a `base` URL, ones beside it. Resolves to the ids that failed |
 | `setImage(id, blob)` | Supply one image yourself |
+| `loadSounds(base)`, `setSound(id, blob)` | The same for sounds |
+| `volume`, `muted`, `hasSound` | Loudness from 0 to 1, silence, and whether the animation plays any sound |
 | `set(name, value)` | Replace the text or color of a layer |
 | `setFont(name, bytes)` | Supply a TrueType or OpenType font |
 | `speed`, `loop` | Playback rate, and whether to repeat |
-| `info` | Size, frame rate, frame count, warnings, replaceable fields, and the images and fonts still to load |
+| `info` | Size, frame rate, frame count, warnings, replaceable fields, and the images, sounds and fonts still to load |
 | `close()` | Free the animation's memory |
 
 The player is an `EventTarget` that sends `frame` and `state` events.
+
+Browsers only allow sound after a click or key press. Until then the animation plays silently.
 
 ## Feature support
 
 | Area | Supported | Not yet |
 |---|---|---|
-| **Layers** | Shape, solid, null, precomp, text, camera, image (PNG, JPEG, WebP) | Audio |
+| **Layers** | Shape, solid, null, precomp, text, camera, image (PNG, JPEG, WebP), audio (MP3, WAV, Ogg, Opus, FLAC, AAC) | |
 | **Text** | Embedded letters, TrueType and OpenType fonts with kerning and standard ligatures, text boxes, text on a path, tracking, animators with range and [expression](#expressions) selectors, letters that turn in 3D, blur or change hue, variable TrueType fonts | Variable fonts with CFF2 outlines |
 | **Shapes** | Path, rectangle, ellipse, star, polygon, group, repeater, rounded corners, merge paths, pucker & bloat, zig zag, twist, offset path | Wiggle paths |
 | **Paint** | Fill, stroke, dashes, linear and radial gradients with highlight | |
@@ -215,6 +220,8 @@ The picture above shows `features.json`, with one cell per feature. 23 of its 25
 
 **Stroke, levels, set matte and transform** are in `reveal.json`. They match lottie-web, with a lowest SSIM of 0.9975. Effects apply in the order of the file, as in After Effects, while lottie-web always draws strokes first and moves the layer last. lottie-web has no radial wipe, so that one follows After Effects and is not checked against a reference.
 
+**Audio** is in `audio.json`. The mix matches one worked out separately for trimmed, stretched, remapped, nested and fading sounds, to the sample and within 0.3 dB. In Chromium, sound and picture stay within a few milliseconds of each other while playing, and settle in the first moments after a start or a jump. Sound that is stretched changes its pitch. The After Effects exporter can write volumes in decibels, which lottie-web reads as percent, so a sound at its normal level is silent there. Lottie Blood plays such files when it can tell: when a volume has two channels and goes below 0, or never above it.
+
 Other known differences: `valueAtTime` on another layer includes that layer's expression, as in After Effects, while lottie-web leaves it out. A mask that expands gets round corners here and square ones there. And lottie-web turns 3D orientations at an even speed, while Lottie Blood follows the easing in the file.
 
 ## Speed
@@ -246,6 +253,7 @@ blood test
 | `nest.blood` | Collapsed precomps |
 | `text.blood`, `font.blood`, `variable.blood`, `letters.blood`, `cff.blood`, `kerning.blood` | Text layout and animators, and the font reader |
 | `script.blood`, `expression.blood`, `host.blood` | The expression parser, its interpreter, and what scripts can see and call |
+| `sound.blood`, `mixer.blood` | When each sound plays, and decoding and mixing them for videos |
 | `effects.blood`, `reveal.blood` | Blend modes and layer effects |
 | `template.blood` | Replacing text, pictures and colors |
 | `picture.blood` | Image loading, scaling and sampling |

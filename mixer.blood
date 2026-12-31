@@ -1,0 +1,243 @@
+/// The sound of a video: ffmpeg decodes each sound, and the cues say how to mix them.
+///
+/// The animation may come from anywhere, so ffmpeg only gets bytes whose format was recognized
+/// here, in a file with a name of our own, and is told which reader and decoders to use. Nothing
+/// from the animation ends up in its arguments.
+namespace lottie
+
+/// Samples per second of the mix, for each of its two channels.
+pub const RATE: u64 = 48000
+
+/// Larger sound files are left out.
+priv const MAX_FILE: u64 = 67_108_864
+/// How long decoding may take for all the sounds of one animation, in milliseconds.
+priv const DECODE_TIME: u64 = 60_000
+/// How ffmpeg should read one kind of file.
+pub struct SoundKind { pub reader: str, pub decoders: str }
+
+priv fn has_at(b: [u8], at: u64, text: str) -> bool { b.len() >= at + text.len() && b[at..at + text.len()] == std.bytes.of_str(text) }
+
+/// Recognizes a sound file by its first bytes. Playlists and other formats that can name more
+/// files are not among them.
+pub fn sound_kind(b: [u8]) -> Option<SoundKind> {
+    if has_at(b, 0, "RIFF") && has_at(b, 8, "WAVE") {
+        return .Some(SoundKind { reader: "wav", decoders: "pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le,pcm_alaw,pcm_mulaw,adpcm_ms,adpcm_ima_wav" })
+    }
+    if has_at(b, 0, "OggS") { return .Some(SoundKind { reader: "ogg", decoders: "vorbis,opus,libvorbis,libopus,flac" }) }
+    if has_at(b, 0, "fLaC") { return .Some(SoundKind { reader: "flac", decoders: "flac" }) }
+    if has_at(b, 4, "ftyp") { return .Some(SoundKind { reader: "mov", decoders: "aac,mp3float,mp3,alac,opus,libopus,flac" }) }
+    if b.len() < 4 { return .None }
+    if b[0] == 0x1A && b[1] == 0x45 && b[2] == 0xDF && b[3] == 0xA3 { return .Some(SoundKind { reader: "matroska", decoders: "opus,vorbis,libopus,libvorbis" }) }
+    if has_at(b, 0, "ID3") { return .Some(SoundKind { reader: "mp3", decoders: "mp3float,mp3" }) }
+    if b[0] != 0xFF || (b[1] & 0xE0) != 0xE0 { return .None }
+    // The same start for both: the bits after it are zero for AAC, and never for MP3.
+    if (b[1] & 0x06) == 0 { .Some(SoundKind { reader: "aac", decoders: "aac" }) } else { .Some(SoundKind { reader: "mp3", decoders: "mp3float,mp3" }) }
+}
+
+/// The command that decodes seconds `from` to `to` of the file at `path` to a plain 16-bit
+/// WAV file. Mono stays mono, as ffmpeg would make it quieter in stereo. More channels become two, at
+/// the levels that browsers use.
+pub fn decoder(path: str, kind: SoundKind, from: u64, to: u64) -> std.sys.Command {
+    let c = std.sys.command("ffmpeg")
+    let args: Vec<str> = [
+        "-v", "error", "-nostdin", "-max_alloc", "268435456",
+        "-protocol_whitelist", "file", "-format_whitelist", kind.reader.clone(), "-codec_whitelist", kind.decoders.clone(),
+        "-f", kind.reader.clone(), "-i", "file:$path",
+        "-map", "0:a:0", "-ss", "$from", "-t", "${to - from}", "-af", "aformat=channel_layouts=mono|stereo",
+        "-rematrix_maxval", "8", "-ar", "$RATE", "-c:a", "pcm_s16le", "-map_metadata", "-1", "-fflags", "+bitexact", "-f", "wav", "-",
+    ]
+    for a in args { std.sys.arg(mut c, a) }
+    c
+}
+
+/// A temporary file for ffmpeg to read.
+pub linear struct Scratch { file: std.fs_ops.TempFile, fd: std.os.Fd, path: str }
+
+/// Makes one. On Linux it loses its name right away and ffmpeg opens it through this program's
+/// list of open files, so that nothing stays behind however this program ends.
+pub fn Scratch.new() -> Option<Scratch> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let file = std.fs_ops.TempFile.create("lottie") catch { _ => return .None }
+    let name = file.path().clone()
+    let fd = std.sys.Fs.open(name, .Read) catch { _ => { std.fs_ops.TempFile.remove(move file); return .None } }
+    let open = "/proc/${std.sys.Process.pid()}/fd/${fd.borrow().raw_fd()}"
+    if !(std.sys.Fs.exists(open) catch { _ => false }) { return .Some(Scratch { file: move file, fd: move fd, path: move name }) }
+    std.sys.Fs.remove(name) catch { _ => {} }
+    .Some(Scratch { file: move file, fd: move fd, path: move open })
+}
+
+pub fn Scratch.write(s: Scratch, bytes: [u8]) -> bool needs { std.sys.Fs } { try { s.file.write_all(bytes)?; true } catch { _ => false } }
+
+/// Where ffmpeg finds it.
+pub fn Scratch.place(s: Scratch) -> str { s.path.clone() }
+
+pub fn Scratch.close(move s: Scratch) needs { std.sys.Fs } {
+    let Scratch { file, fd, .. } = move s
+    std.sys.Fs.close_quiet(move fd)
+    std.fs_ops.TempFile.remove(move file)
+}
+
+/// Decoded sound: 16-bit samples from byte `start` on.
+pub struct Pcm { bytes: Vec<u8>, start: u64, channels: u64 }
+
+/// Reads the head of a WAV file from ffmpeg. `.None` when there are no samples in it.
+pub fn Pcm.of_wav(move bytes: Vec<u8>) -> Option<Pcm> {
+    let channels: u64 = 0
+    let at: u64 = 12
+    while at + 8 < bytes.len() {
+        let size = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+        // ffmpeg cannot go back to write how long the samples are, so they go on to the end.
+        if has_at(bytes, at, "data") { return if channels == 1 || channels == 2 { .Some(Pcm { start: at + 8, channels, bytes: move bytes }) } else { .None } }
+        if has_at(bytes, at, "fmt ") && at + 12 <= bytes.len() { channels = bytes[at + 10].to_u64() }
+        at += 8 + size
+    }
+    .None
+}
+
+/// Runs `c` and returns what it writes, at most `limit` bytes, or tells why not. It is stopped
+/// when `time` runs out, which is in milliseconds and goes down by what it took.
+priv fn output_of(c: std.sys.Command, limit: u64, mut time: u64) -> Result<Vec<u8>, str> needs { std.sys.Process, std.sys.Clock } {
+    let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(c, how) catch { _ => return .Err("because ffmpeg cannot be started") }
+    let begin = std.sys.Clock.now()
+    let all = time * 1_000_000
+    let out = std.bytes.Bytes.new()
+    loop {
+        let left = all.saturating_sub(std.sys.Clock.now() - begin)
+        if left == 0 || out.len() > limit { break }
+        let n = child.read_stdout_within(mut out, left) catch { _ => 0u64 }
+        if n == 0 { break }
+    }
+    let left = all.saturating_sub(std.sys.Clock.now() - begin)
+    let end: Option<std.sys.Exit> = if left == 0 || out.len() > limit { .None } else { child.wait_within(left) catch { _ => .None } }
+    time = all.saturating_sub(std.sys.Clock.now() - begin) / 1_000_000
+    if end is .None { std.sys.IoChild.abort(move child) } else { let _ = std.sys.IoChild.wait(move child) catch { _ => .Unknown } }
+    if time == 0 { return .Err("because decoding took too long") }
+    if end is .Some(.Code(0)) { .Ok(std.bytes.Bytes.into_vec(move out)) } else { .Err("which cannot be decoded") }
+}
+
+/// Decodes a sound file, or tells why not. It takes what it needs from `time`, in milliseconds.
+priv fn decode(bytes: [u8], kind: SoundKind, from: u64, to: u64, mut time: u64) -> Result<Pcm, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if time == 0 { return .Err("because decoding took too long") }
+    let file = Scratch.new() ?? return .Err("because no temporary file can be made")
+    let got: Result<Vec<u8>, str> = .Err("because no temporary file can be written")
+    if file.write(bytes) { got = output_of(decoder(file.place(), kind, from, to), (to - from) * RATE * 4 + 65536, mut time) }
+    Scratch.close(move file)
+    match got {
+        .Ok(wav) => { if Pcm.of_wav(wav) is .Some(pcm) { .Ok(pcm) } else { .Err("which cannot be decoded") } },
+        .Err(why) => .Err(why),
+    }
+}
+
+/// One channel of the sample `i`, or silence outside of the sound.
+@inline
+priv fn Pcm.at(p: Pcm, i: i64, channel: u64) -> f64 {
+    if i < 0 { return 0.0 }
+    let at = p.start + (i.to_u64() * p.channels + std.num.min<u64>(channel, p.channels - 1)) * 2
+    if at + 2 > p.bytes.len() { return 0.0 }
+    let v = (p.bytes[at].to_u32() | (p.bytes[at + 1].to_u32() << 8u32)).to_i64()
+    (if v >= 32768 { v - 65536 } else { v }).to_f64() / 32768.0
+}
+
+/// The sound between samples, on a smooth curve through the four around it.
+priv fn Pcm.between(p: Pcm, at: f64, channel: u64) -> f64 {
+    let i = std.f64.floor(at)
+    let f = at - i
+    let k = i.to_i64()
+    let a = p.at(k - 1, channel)
+    let b = p.at(k, channel)
+    let c = p.at(k + 1, channel)
+    let d = p.at(k + 2, channel)
+    b + 0.5 * f * (c - a + f * (2.0 * a - 5.0 * b + 4.0 * c - d + f * (3.0 * (b - c) + d - a)))
+}
+
+/// Adds what `c` plays to `mix`. `pcm` starts `from` seconds into the sound. `player.js` has the same.
+pub fn Cue.add(c: Cue, pcm: Pcm, from: f64, mut mix: [f32]) {
+    let rate = RATE.to_f64()
+    let time = c.t1 - c.t0
+    let speed = (c.s1 - c.s0) / time
+    // Without a change of speed, samples are copied as they are.
+    let plain = std.f64.abs(c.s1 - c.s0 - time) * rate < 0.5
+    let shift = std.f64.floor((c.s0 - c.t0 - from) * rate + 0.5001).to_i64()
+    // A sound that goes faster is averaged over the samples it skips.
+    let taps = std.num.clamp<f64>(std.f64.ceil(std.f64.abs(speed) - 0.01), 1.0, MAX_RATE)
+    let end = std.num.min<u64>(first_sample(c.t1), mix.len() / 2)
+    for n in first_sample(c.t0)..end {
+        let along = n.to_f64() / rate - c.t0
+        let f = along / time
+        for channel in 0..2u64 {
+            let v: f64 = 0.0
+            if plain { v = pcm.at(n.to_i64() + shift, channel) } else {
+                let at = (c.s0 + speed * along - from) * rate
+                for k in 0..taps.to_u64() { v += pcm.between(at + ((k.to_f64() + 0.5) / taps - 0.5) * speed, channel) / taps }
+            }
+            let gain = if channel == 0 { c.l0 + (c.l1 - c.l0) * f } else { c.r0 + (c.r1 - c.r0) * f }
+            mix[n * 2 + channel] += (v * gain).to_f32()
+        }
+    }
+}
+
+/// The first sample at or after `t` seconds. The small step back is for times that fall right on one.
+priv fn first_sample(t: f64) -> u64 { std.f64.ceil(std.num.max<f64>(t * RATE.to_f64() - 1e-5, 0.0)).to_u64() }
+
+/// The bytes of a sound, inside the file or beside it, or what is wrong with it.
+priv fn sound_bytes(a: Asset, folder: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    if a.is_embedded() {
+        let at = a.path.find(";base64,") catch { _ => return .Err("which cannot be decoded") }
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(a.path[at + 8..a.path.len()]), .Standard) catch { _ => return .Err("which cannot be decoded") }
+        return if bytes.len() > MAX_FILE { .Err("which is too large") } else { .Ok(bytes) }
+    }
+    if !stays_inside(a.path) { return .Err("outside the animation's folder") }
+    let bytes = std.sys.Fs.read_regular_bounded("$folder${a.path}", MAX_FILE) catch { _ => return .Err("which cannot be read or is too large") }
+    .Ok(std.bytes.Bytes.into_vec(move bytes))
+}
+
+/// Mixes everything that is heard, as left and right samples by turns. Empty when that is nothing.
+/// Sounds that cannot be played are added to the warnings.
+pub fn mix_of(mut doc: Doc, folder: str) -> Vec<f32> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let score = doc.score()
+    for n in score.notes { doc.warnings.push(n.clone()) }
+    let mix: Vec<f32> = []
+    let time = DECODE_TIME
+    for i in 0..score.sounds.len() {
+        let a = doc.assets[score.sounds[i]].clone()
+        let name = if a.is_embedded() { "`${a.id}`" } else { a.path.clone() }
+        let bytes = match sound_bytes(a, folder) { .Ok(b) => b, .Err(why) => { doc.warnings.push("sound $name, $why"); continue } }
+        let kind = sound_kind(bytes) ?? { doc.warnings.push("sound $name, whose format is not known"); continue }
+        let (from, to) = score.range(i)
+        let pcm = match decode(bytes, kind, from, to, mut time) { .Ok(b) => b, .Err(why) => { doc.warnings.push("sound $name, $why"); continue } }
+        if mix.len() == 0 { mix = [0.0f32 for _ in 0..std.f64.floor(doc.sound_seconds() * RATE.to_f64() + 0.5).to_u64() * 2] }
+        let out = mix.slice_mut(0, mix.len())
+        for c in score.cues { if c.sound == i { c.add(pcm, from.to_f64(), mut out) } }
+    }
+    mix
+}
+
+/// The whole seconds of sound `i` that are needed, at most `MAX_SECONDS` of them.
+priv fn Score.range(s: Score, i: u64) -> (u64, u64) {
+    let lo: f64 = 1e9
+    let hi: f64 = 0.0
+    for c in s.cues {
+        if c.sound != i { continue }
+        lo = std.num.min<f64>(lo, std.num.min<f64>(c.s0, c.s1))
+        hi = std.num.max<f64>(hi, std.num.max<f64>(c.s0, c.s1))
+    }
+    let from = std.f64.floor(std.num.max<f64>(lo - 0.01, 0.0))
+    (from.to_u64(), std.f64.ceil(std.num.min<f64>(hi + 0.01, from + MAX_SECONDS + 1.0)).to_u64())
+}
+
+/// Writes the mix as 16-bit samples. False when the disk is full.
+pub fn write_mix(file: Scratch, mix: [f32]) -> bool needs { std.sys.Fs } {
+    let part: Vec<u8> = []
+    for i in 0..mix.len() {
+        let v = std.num.clamp<f64>(mix[i].to_f64() * 32768.0, -32768.0, 32767.0)
+        let whole = std.f64.floor(v + 0.5).to_i64()
+        let bits = (if whole < 0 { whole + 65536 } else { std.num.min<i64>(whole, 32767) }).to_u32()
+        part.push((bits & 255u32).to_u8())
+        part.push((bits >> 8u32).to_u8())
+        if part.len() >= 1_048_576 || i + 1 == mix.len() {
+            if !file.write(part) { return false }
+            part.clear()
+        }
+    }
+    true
+}
