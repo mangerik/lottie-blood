@@ -18,7 +18,7 @@ Lottie Blood reads [Lottie](https://lottie.github.io) (Bodymovin) JSON and draws
 
 - **Video from the command line.** MP4, GIF, WebM with transparency, or single PNG frames.
 - **Video templates.** Swap text, pictures and colors, and make one video per row of a CSV file.
-- **Small on the web.** The module is about 320 KB gzipped and imports nothing.
+- **Small on the web.** The module is about 330 KB gzipped and imports nothing.
 - **Checked against lottie-web.** Frames are compared with the reference player, pixel by pixel.
 - **Safe with unknown files.** Every frame has a fixed work budget, far above what normal files need, so a broken or hostile file cannot hang the renderer while it draws.
 - **Honest about gaps.** The tool lists features a file uses that it cannot draw yet.
@@ -145,7 +145,7 @@ The player is an `EventTarget` that sends `frame` and `state` events.
 | **Animation** | Easing, hold, motion paths, trim paths, parenting, time remapping, auto-orient, [expressions](#expressions) | |
 | **Compositing** | Opacity, alpha and luma mattes, masks in every mode, with expansion and feather | |
 | **Blend modes** | All 16 in the format | |
-| **Effects** | Gaussian blur, drop shadow, fill, tint, tritone | Others |
+| **Effects** | Gaussian blur, drop shadow, fill, tint, tritone, stroke, levels, set matte (alpha), transform, radial wipe | Others |
 | **3D** | Layers, rotation, orientation, parenting, cameras, depth order, layers that cut through each other | 3D inside a precomp mixing with layers outside it, lights |
 
 ### Expressions
@@ -196,6 +196,8 @@ The picture above shows `features.json`, with one cell per feature. 23 of its 25
 
 **Path modifiers** are in `modifiers.json`. Pucker & bloat, zig zag and offset path match lottie-web, with a lowest SSIM of 0.9986. lottie-web has no twist, so that one follows how After Effects draws it: close for a single path, but not checked for several paths under one twist.
 
+**Stroke, levels, set matte and transform** are in `reveal.json`. They match lottie-web, with a lowest SSIM of 0.9975. Effects apply in the order of the file, as in After Effects, while lottie-web always draws strokes first and moves the layer last. lottie-web has no radial wipe, so that one follows After Effects and is not checked against a reference.
+
 Other known differences: `valueAtTime` on another layer includes that layer's expression, as in After Effects, while lottie-web leaves it out. A mask that expands gets round corners here and square ones there. And lottie-web turns 3D orientations at an even speed, while Lottie Blood follows the easing in the file.
 
 ## Speed
@@ -226,7 +228,7 @@ blood test
 | `space.blood`, `depth.blood` | 3D layers, cameras and depth order, and layers that cross |
 | `text.blood`, `font.blood`, `letters.blood`, `cff.blood`, `kerning.blood` | Text layout and animators, and the font reader |
 | `script.blood`, `expression.blood`, `host.blood` | The expression parser, its interpreter, and what scripts can see and call |
-| `effects.blood` | Blend modes and layer effects |
+| `effects.blood`, `reveal.blood` | Blend modes and layer effects |
 | `template.blood` | Replacing text, pictures and colors |
 | `picture.blood` | Image loading, scaling and sampling |
 | `render.blood` | Layers, masks, mattes and painting |

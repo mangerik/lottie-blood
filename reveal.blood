@@ -1,0 +1,283 @@
+/// Layer effects that work with outlines and other layers: transform, stroke, radial wipe and set matte.
+namespace lottie
+
+/// How many controls an effect needs before it can be drawn.
+priv fn controls_of(ty: u64) -> u64 { match ty { TRANSFORM => 9, STROKE => 11, LEVELS => 36, WIPE => 5, MATTE => 1, _ => 0 } }
+
+priv fn Effect.point(e: Effect, i: u64, t: f64) -> (f64, f64) { if i < e.values.len() { e.values[i].xy(t) } else { (0.0, 0.0) } }
+priv fn Effect.moves(e: Effect) -> bool { e.drawn && e.ty == TRANSFORM }
+
+/// Where a transform effect puts things. As in lottie-web, it turns before it skews.
+priv fn Effect.motion(e: Effect, t: f64) -> svg.Transform {
+    let (ax, ay) = e.point(0, t)
+    let (px, py) = e.point(1, t)
+    let high = e.num(3, t) / 100.0
+    let wide = if e.num(2, t) == 1.0 { high } else { e.num(4, t) / 100.0 }
+    let m = svg.tf_mul(svg.tf_scale(wide, high), svg.tf_translate(-ax, -ay))
+    m = svg.tf_mul(svg.tf_rotate_deg(e.num(7, t)), m)
+    let skew = e.num(5, t)
+    if skew != 0.0 {
+        let axis = e.num(6, t) + 90.0
+        m = svg.tf_mul(svg.tf_rotate_deg(axis), m)
+        m = svg.tf_mul(svg.tf_skew_x_deg(-skew), m)
+        m = svg.tf_mul(svg.tf_rotate_deg(-axis), m)
+    }
+    svg.tf_mul(svg.tf_translate(px, py), m)
+}
+
+/// Transform effects move the outlines, not the pixels, so that edges stay sharp. The first of
+/// these places is for the layer itself. Number `k + 1` is for effect `k`: only the ones after it move it.
+pub fn Layer.effect_places(l: Layer, t: f64, m: svg.Transform) -> Vec<svg.Transform> {
+    let k = l.effects.len()
+    let out = [m for _ in 0..k + 1]
+    while k > 0 {
+        k -= 1
+        out[k] = if l.effects[k].moves() { svg.tf_mul(out[k + 1], l.effects[k].motion(t)) } else { out[k + 1] }
+    }
+    out
+}
+
+priv fn Effect.fade(e: Effect, t: f64) -> f64 { std.num.clamp<f64>(e.num(8, t) / 100.0, 0.0, 1.0) }
+
+/// How many effects need the layer on a sheet of its own, and the opacity from the ones after them.
+pub fn Layer.effect_end(l: Layer, t: f64) -> (u64, f64) {
+    let n = l.effects.len()
+    let fade: f64 = 1.0
+    while n > 0 {
+        let e = l.effects[n - 1]
+        if e.moves() { fade *= e.fade(t) } else if e.drawn { break }
+        n -= 1
+    }
+    (n, fade)
+}
+
+/// Applies the first `count` effects of layer `i` to `own`. A layer drawn `alone` takes no mattes.
+pub fn Renderer.effects(mut r: Renderer, doc: Doc, list: [Layer], i: u64, count: u64, t: f64, places: [svg.Transform], at: Comp, alone: bool, mut own: Sheet) fails { svg.Error } {
+    let l = list[i]
+    for k in 0..count {
+        let e = l.effects[k]
+        if !e.drawn { continue }
+        if !r.work.take(EFFECT_COST) { return }
+        let m = places[k + 1]
+        if e.ty == TRANSFORM {
+            own.fade(e.fade(t))
+            let _ = r.wash(own.used, 1.0)
+        } else if e.ty == STROKE {
+            r.stroke_masks(l, e, t, m, mut own)?
+        } else if e.ty == WIPE {
+            r.wipe(e, t, m, mut own)?
+        } else if e.ty == LEVELS {
+            r.levels(doc, l, e, t, m, mut own)?
+        } else if e.ty != MATTE {
+            r.effect(e, t, svg.tf_mul(r.near, m), mut own)?
+        } else if !alone {
+            r.set_matte(doc, list, e, t, at, mut own)?
+        }
+    }
+}
+
+priv fn Sheet.fade(mut s: Sheet, opacity: f64) {
+    let a = to_byte(opacity)
+    if a < 255u32 { each(mut s, { p => scale_px(p, a) }) }
+}
+
+priv fn Sheet.clear(mut s: Sheet) {
+    fill_box(mut s.c.pixels, s.c.width, s.used, 0u32)
+    s.used = Box.none()
+}
+
+/// Keeps `own` where another layer is, seen where it stands in the composition. That layer may be
+/// hidden, and its own mattes do not count, so layers that refer to each other come to an end.
+priv fn Renderer.set_matte(mut r: Renderer, doc: Doc, list: [Layer], e: Effect, t: f64, at: Comp, mut own: Sheet) fails { svg.Error } {
+    if !r.work.take(list.len() * 2) { return }
+    let want = e.num(0, t)
+    let found: Option<u64> = .None
+    for i in 0..list.len() { if list[i].ind.to_f64() == want { found = .Some(i) } }
+    let .Some(i) = found else { return }
+    let lens = r.lens
+    let near = r.near
+    r.lens = at.lens
+    r.near = at.near
+    let source = r.grab()?
+    r.place(doc, list, i, t, at, true, mut source)?
+    keep(mut own, source, false)
+    let _ = r.wash(own.used, 1.0)
+    r.spare.push(move source)
+    r.lens = lens
+    r.near = near
+}
+
+// Stroke: a line along the masks of the layer.
+
+/// The paint styles.
+priv const ON_ORIGINAL: f64 = 1.0
+priv const ON_NOTHING: f64 = 2.0
+priv const REVEAL: f64 = 3.0
+
+priv fn Renderer.stroke_masks(mut r: Renderer, l: Layer, e: Effect, t: f64, m: svg.Transform, mut own: Sheet) fails { svg.Error } {
+    let style = e.num(10, t)
+    if style != ON_ORIGINAL && style != ON_NOTHING && style != REVEAL { return }
+    let line = r.grab()?
+    let color = if style == REVEAL { WHITE } else { premul(e.color(3, t), 0, 1.0) }
+    for i in 0..l.masks.len() {
+        if e.num(1, t) != 1.0 && e.num(0, t) != (i + 1).to_f64() { continue }
+        if r.work.is_empty() { break }
+        r.brush(e, Contour.from_vertices(l.masks[i].path.at(t), l.masks[i].closed), t, m, color, mut line)
+    }
+    line.fade(e.num(6, t))
+    let _ = r.wash(own.used.join(line.used), 2.0)
+    if style == REVEAL {
+        keep(mut own, line, false)
+    } else {
+        if style == ON_NOTHING { own.clear() }
+        over(mut own, line, 1.0)
+    }
+    r.spare.push(move line)
+}
+
+/// Draws the part of `c` that the effect asks for. As in lottie-web, the line is made of round
+/// dabs one unit long, the brush size is its radius, and the last dab is a dot.
+priv fn Renderer.brush(mut r: Renderer, e: Effect, c: Contour, t: f64, m: svg.Transform, color: u32, mut line: Sheet) {
+    let size = e.num(4, t)
+    if !(size > 0.0) || !r.work.take(c.segs.len() * BRUSH_COST) { return }
+    let gap = 2.0 * size * e.num(9, t) / 100.0
+    let step = if gap > 0.0 { 1.0 + gap } else { 1.0 }
+    let lens = c.lengths()
+    let long = total_of(lens)
+    let low = std.num.clamp<f64>(std.num.min<f64>(e.num(7, t), e.num(8, t)), 0.0, 100.0)
+    let high = std.num.clamp<f64>(std.num.max<f64>(e.num(7, t), e.num(8, t)), 0.0, 100.0)
+    let whole = low <= 0.0 && high >= 100.0
+    let from = long * low / 100.0 - 1.0
+    let dabs = if whole { std.f64.ceil((long + 1.0) / step) } else { std.f64.floor(long * (high - low) / 100.0 / step) }
+    let end = from + dabs * step
+    let parts: Vec<Contour> = []
+    let zoom = std.num.max<f64>(r.zoom(m), 0.0001)
+    let cost = std.num.clamp<f64>(dabs, 0.0, 1e9) * (c.segs.len() + 100).to_f64()
+    // Dabs too close to tell apart, or too many to draw, make a plain line.
+    if notch(size, gap) * zoom > 0.1 && dabs < MAX_DABS && r.work.extra(cost.to_u64()) {
+        for k in 0..std.num.max<f64>(dabs, 0.0).to_u64() {
+            let start = from + k.to_f64() * step
+            parts.push(c.piece(lens, start, start + 1.0))
+        }
+    } else if whole && gap <= 0.0 {
+        parts.push(c.clone())
+    } else {
+        // The dab that would end at the start of the path does not show, so the next one is the first.
+        parts.push(c.piece(lens, if from < 0.0 && gap > 0.0 { from + step } else { from }, if whole { long } else { end }))
+    }
+    if !whole && end >= 0.0 { parts.push(c.piece(lens, end, end + 0.01)) }
+    to_path(parts, mut r.outline)
+    svg.expand_stroke(r.outline, svg.StrokeStyle { width: size * 2.0, cap: .Round, join: .Round, miter_limit: 4.0 }, 0.1 / zoom, mut r.stroke, mut r.path)
+    r.fill(m, .NonZero, color, mut line)
+}
+
+/// Most dabs along one path.
+priv const MAX_DABS: f64 = 20000.0
+
+/// How deep the edge of the line goes in between two dabs.
+priv fn notch(size: f64, gap: f64) -> f64 {
+    let half = gap / 2.0
+    if !(half > 0.0) { return 0.0 }
+    if half >= size { size } else { size - std.f64.sqrt(size * size - half * half) }
+}
+
+priv fn Contour.piece(c: Contour, lens: [f64], from: f64, to: f64) -> Contour {
+    let segs: Vec<Cubic> = []
+    c.cut(lens, from, to, mut segs)
+    Contour { segs: move segs, closed: false }
+}
+
+// Radial wipe.
+
+/// Takes away what a hand on a clock has passed, or two hands that part.
+priv fn Renderer.wipe(mut r: Renderer, e: Effect, t: f64, m: svg.Transform, mut own: Sheet) fails { svg.Error } {
+    let sweep = std.num.clamp<f64>(e.num(0, t), 0.0, 100.0) * 3.6
+    if own.used.x1 <= own.used.x0 || !(sweep > 0.0) { return }
+    if sweep >= 360.0 { own.clear(); return }
+    let way = e.num(3, t)
+    let first = e.num(1, t) - (if way == 2.0 { sweep } else if way == 3.0 { sweep / 2.0 } else { 0.0 })
+    let (x, y) = e.point(2, t)
+    let gone = r.grab()?
+    to_path([slice(x, y, r.far_from(x, y, m), first, sweep)], mut r.path)
+    r.fill(m, .NonZero, WHITE, mut gone)
+    let sigma = std.num.max<f64>(e.num(4, t), 0.0) * 0.3 * r.zoom(m)
+    if sigma > 0.0 {
+        blur(mut gone, sigma, sigma)
+        let _ = r.wash(gone.used, BLUR_COST)
+    }
+    keep(mut own, gone, true)
+    let _ = r.wash(own.used, 1.0)
+    r.spare.push(move gone)
+}
+
+/// A distance from `(x, y)` that is off the canvas in every direction.
+priv fn Renderer.far_from(r: Renderer, x: f64, y: f64, m: svg.Transform) -> f64 {
+    if r.lens is .Some(_) { return ANYWHERE }
+    let .Some(inv) = m.invert() else { return ANYWHERE }
+    let far: f64 = 1.0
+    let w = r.w.to_f64()
+    let h = r.h.to_f64()
+    for p in [inv.apply(0.0, 0.0), inv.apply(w, 0.0), inv.apply(0.0, h), inv.apply(w, h)] { far = std.num.max<f64>(far, dist(x, y, p.x, p.y)) }
+    far * 2.0
+}
+
+/// A slice of a disc, clockwise from `first` degrees, where 0 is up. Its rim is made of straight lines.
+priv fn slice(x: f64, y: f64, radius: f64, first: f64, sweep: f64) -> Contour {
+    let v: Vec<f64> = []
+    vertex(mut v, x, y, 0.0, 0.0, 0.0, 0.0)
+    for i in 0..=8u64 {
+        let a = (first + sweep * i.to_f64() / 8.0) * std.f64.PI / 180.0
+        vertex(mut v, x + std.f64.sin(a) * radius, y - std.f64.cos(a) * radius, 0.0, 0.0, 0.0, 0.0)
+    }
+    Contour.from_vertices(v, true)
+}
+
+// How far effects paint, for 3D layers.
+
+/// Whether an effect can paint where the layer has nothing.
+pub fn Layer.adds_paint(l: Layer) -> bool { l.effects.any { e => e.drawn && e.ty == STROKE } }
+
+/// The box that effects make of `b`, which strokes of the layer itself pass by `more`.
+pub fn Layer.effect_box(l: Layer, b: (f64, f64, f64, f64), more: f64, t: f64) -> (f64, f64, f64, f64) {
+    let all = b
+    let extra = more
+    let sum: f64 = 0.0
+    // Found once, as there may be many strokes along many masks.
+    let masks = if l.adds_paint() { l.mask_box(t) } else { svg.bbox_empty() }
+    for e in l.effects {
+        if !e.drawn { continue }
+        if e.ty == BLUR { sum += e.num(0, t) }
+        if e.ty == SHADOW { sum += std.f64.abs(e.num(3, t)) + e.num(4, t) }
+        if e.ty == LEVELS { sum += level_room(all) }
+        if e.ty != TRANSFORM && e.ty != STROKE { continue }
+        all = grown(all, extra + sum)
+        extra = 0.0
+        sum = 0.0
+        all = if e.ty == TRANSFORM { moved_box(all, e.motion(t)) } else { with_line(all, masks, e.num(4, t)) }
+    }
+    grown(all, extra + sum)
+}
+
+priv fn moved_box(b: (f64, f64, f64, f64), m: svg.Transform) -> (f64, f64, f64, f64) {
+    let out = svg.bbox_empty()
+    for p in [m.apply(b.0, b.1), m.apply(b.2, b.1), m.apply(b.0, b.3), m.apply(b.2, b.3)] { svg.bbox_include(mut out, p.x, p.y) }
+    (out.min_x, out.min_y, out.max_x, out.max_y)
+}
+
+/// The box around all masks of the layer, handles and all.
+priv fn Layer.mask_box(l: Layer, t: f64) -> svg.BBox {
+    let out = svg.bbox_empty()
+    for k in l.masks {
+        for s in Contour.from_vertices(k.path.at(t), k.closed).segs {
+            for (x, y) in [(s.x0, s.y0), (s.x1, s.y1), (s.x2, s.y2), (s.x3, s.y3)] { svg.bbox_include(mut out, x, y) }
+        }
+    }
+    out
+}
+
+/// `b` with a line of radius `size` around `masks`.
+priv fn with_line(b: (f64, f64, f64, f64), masks: svg.BBox, size: f64) -> (f64, f64, f64, f64) {
+    if !masks.valid { return b }
+    let line = grown((masks.min_x, masks.min_y, masks.max_x, masks.max_y), size)
+    (std.num.min<f64>(b.0, line.0), std.num.min<f64>(b.1, line.1), std.num.max<f64>(b.2, line.2), std.num.max<f64>(b.3, line.3))
+}

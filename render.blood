@@ -208,9 +208,13 @@ priv fn world(list: [Layer], i: u64, t: f64) -> svg.Transform {
 }
 
 pub fn Renderer.layer(mut r: Renderer, doc: Doc, list: [Layer], i: u64, t: f64, at: Comp, mut out: Sheet) fails { svg.Error } {
+    if !list[i].hidden { r.place(doc, list, i, t, at, false, mut out)? }
+}
+
+/// Draws layer `i` even if it is hidden, and without its mattes when it is drawn `alone`.
+pub fn Renderer.place(mut r: Renderer, doc: Doc, list: [Layer], i: u64, t: f64, at: Comp, alone: bool, mut out: Sheet) fails { svg.Error } {
     let l = list[i]
-    if l.hidden || t < l.ip || t >= l.op { return }
-    if !l.is_drawn() { return }
+    if t < l.ip || t >= l.op || !l.is_drawn() { return }
     let opacity = std.num.clamp<f64>(l.tr.opacity.num(t) / 100.0, 0.0, 1.0)
     if opacity <= 0.0 { return }
     let m = at.m
@@ -224,24 +228,31 @@ pub fn Renderer.layer(mut r: Renderer, doc: Doc, list: [Layer], i: u64, t: f64, 
             m = flat
         } else {
             let (x, y) = l.middle(doc, t)
-            r.look(.Some(lens), x, y)
+            let p = l.effect_places(t, svg.tf_identity())[0].apply(x, y)
+            r.look(.Some(lens), p.x, p.y)
             m = svg.tf_identity()
         }
     } else {
         m = svg.tf_mul(at.m, world(list, i, t))
     }
-    r.composite(doc, list, i, t, m, opacity, at, mut out)?
+    r.composite(doc, list, i, t, m, opacity, at, alone, mut out)?
     r.lens = at.lens
     r.near = at.near
 }
 
-/// Draws layer `i` placed by `m`, with everything that needs a sheet of its own.
-priv fn Renderer.composite(mut r: Renderer, doc: Doc, list: [Layer], i: u64, t: f64, m: svg.Transform, opacity: f64, at: Comp, mut out: Sheet) fails { svg.Error } {
+/// Draws layer `i` at `place`, with everything that needs a sheet of its own.
+priv fn Renderer.composite(mut r: Renderer, doc: Doc, list: [Layer], i: u64, t: f64, place: svg.Transform, full: f64, at: Comp, alone: bool, mut out: Sheet) fails { svg.Error } {
     let l = list[i]
+    let places = l.effect_places(t, place)
+    let m = places[0]
+    let (count, fade) = l.effect_end(t)
+    let opacity = full * fade
+    if opacity <= 0.0 { return }
+    let matted = l.matte > 0 && !alone
     let clip = l.ty == 0 && (r.lens is .Some(_) || !covers(m, l.w, l.h, r.w, r.h))
     let masked = l.masks.any { k => k.mode != .Skip }
     let plain = l.blend == 0 || l.blend > 16
-    if opacity >= 1.0 && !clip && !masked && l.matte == 0 && plain && !l.effects.any({ e => e.drawn }) {
+    if opacity >= 1.0 && !clip && !masked && !matted && plain && count == 0 {
         r.content(doc, l, t, m, at.depth, mut out)?
         return
     }
@@ -255,8 +266,9 @@ priv fn Renderer.composite(mut r: Renderer, doc: Doc, list: [Layer], i: u64, t: 
         r.spare.push(move cover)
     }
     if masked { r.mask(l, t, m, mut own)? }
-    for e in l.effects { if e.drawn { r.effect(e, t, svg.tf_mul(r.near, m), mut own)? } }
-    if l.matte > 0 && i > 0 {
+    r.effects(doc, list, i, count, t, places, at, alone, mut own)?
+    if fade < 1.0 { let _ = r.wash(own.used, 0.5) }
+    if matted && i > 0 {
         let source = r.grab()?
         r.lens = at.lens
         r.near = at.near

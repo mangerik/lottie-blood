@@ -1,0 +1,189 @@
+/// Tests of the effects that move, stroke, wipe, level and matte a layer. The helpers are those of lottie_tests.blood.
+namespace lottie
+
+/// One effect with these control values, as JSON, written one after the other with `;` in between.
+priv fn effect_of(ty: str, values: str) -> str {
+    let list = ""
+    for v in values.split(";") {
+        if list != "" { list.push(",") }
+        list.push(r#"{"ty":0,"nm":"N","v":V}"#.replace("N", "c${list.len()}").replace("V", if v.contains("{") { v } else { r#"{"k":V}"#.replace("V", v) }))
+    }
+    r#"{"ty":TY,"nm":"Fx","mn":"ADBE Fx","en":1,"ef":[LIST]}"#.replace("TY", ty).replace("LIST", list)
+}
+
+/// The red box, 5 to 15 both ways, with effects and other layer fields.
+priv fn treated(effects: str, more: str) -> str { file(RED_BOX, r#","ef":[EFFECTS]MORE"#.replace("EFFECTS", effects).replace("MORE", more)) }
+
+/// A mask along the box from 4 to 16. It cuts nothing off unless `mode` says so.
+priv fn square_mask(mode: str) -> str {
+    r#","hasMask":true,"masksProperties":[{"mode":"MODE","o":{"k":100},"x":{"k":0},"pt":{"k":{"c":true,"v":[[4,4],[16,4],[16,16],[4,16]],"i":[[0,0],[0,0],[0,0],[0,0]],"o":[[0,0],[0,0],[0,0],[0,0]]}}}]"#.replace("MODE", mode)
+}
+
+priv const PLAIN_RANGE: str = "0;1;1;0;1"
+/// Levels, given the range for all colors and the one for alpha.
+priv fn levels_of(colors: str, alpha: str) -> str {
+    let p = PLAIN_RANGE
+    effect_of("24", "1;0;0;$colors;0;0;$p;0;0;$p;0;0;$p;0;0;$alpha;0")
+}
+
+/// The red box, a green one on the left half of the file, and `effect` on the red one.
+priv fn beside(effect: str, green: str) -> str {
+    let two = r#"{"ty":1,"ind":7,"ip":0,"op":10,"st":0,"sw":10,"sh":20,"sc":"@00ff00","ks":{}MORE},{"ty":4,"ind":1"#.replace("@", "#").replace("MORE", green)
+    treated(effect, "").replace(r#"{"ty":4,"ind":1"#, two)
+}
+
+test "a transform effect moves the layer, then its own transform does" {
+    let c = first_frame(treated(effect_of("35", "[10,10];[10,10];1;50;0;0;0;0;100"), ""), 0.0)?
+    assert pixel(c, 10, 10) == IS_RED && pixel(c, 8, 8) == IS_RED
+    assert pixel(c, 6, 10) == 0u32
+    // Width and height apart, and half visible.
+    let wide = first_frame(treated(effect_of("35", "[10,10];[10,10];0;20;200;0;0;0;50"), ""), 0.0)?
+    assert pixel(wide, 1, 10) >> 24u32 == 128u32 && pixel(wide, 10, 7) == 0u32
+    // The box goes up by 10 in the layer, which is itself turned to the right.
+    let turned_box = treated(effect_of("35", "[0,0];[0,-10];1;100;0;0;0;0;100"), "").replace("\"ks\":{}", r#""ks":{"a":{"k":[10,10]},"p":{"k":[10,10]},"r":{"k":90}}"#)
+    let d = first_frame(turned_box, 0.0)?
+    assert pixel(d, 18, 10) == IS_RED && pixel(d, 12, 10) == 0u32
+}
+
+test "only transforms after an effect change its size" {
+    let shrink = effect_of("35", "[10,10];[10,10];1;50;0;0;0;0;100")
+    let shadow = effect_of("25", "[0,0,1,1];255;90;8;0")
+    // Shadow, then half the size: 4 to the right. The other way round it is the full 8.
+    let near_one = first_frame(treated("$shadow,$shrink", ""), 0.0)?
+    assert pixel(near_one, 15, 10) == IS_BLUE && pixel(near_one, 18, 10) == 0u32
+    let far_one = first_frame(treated("$shrink,$shadow", ""), 0.0)?
+    assert pixel(far_one, 13, 10) == 0u32 && pixel(far_one, 18, 10) == IS_BLUE
+}
+
+test "levels map each channel and leave clear pixels alone" {
+    let dim = first_frame(treated(levels_of("0;1;1;0.2;0.6", PLAIN_RANGE), ""), 0.0)?
+    assert pixel(dim, 10, 10) == 0xFF333399u32 && pixel(dim, 2, 2) == 0u32
+    let flipped = first_frame(treated(levels_of("1;0;1;0;1", PLAIN_RANGE), ""), 0.0)?
+    assert pixel(flipped, 10, 10) == 0xFFFFFF00u32
+    let half = first_frame(treated(levels_of(PLAIN_RANGE, "0;1;1;0;0.5"), ""), 0.0)?
+    assert pixel(half, 10, 10) == 0x80000080u32
+    // Alpha that starts above 0 also fills around the box, but no farther than a browser does.
+    let filled = first_frame(treated(levels_of(PLAIN_RANGE, "0;1;1;1;0"), ""), 0.0)?
+    assert pixel(filled, 10, 10) == 0u32 && pixel(filled, 4, 10) == 0xFF000000u32 && pixel(filled, 2, 10) == 0u32
+    let g = Range { black: 0.2, white: 0.6, gamma: 2.0, low: 0.0, high: 1.0 }
+    assert near(g.at(0.3), 0.5) && near(g.at(0.1), 0.0) && near(g.at(0.7), 1.0)
+}
+
+test "stroke follows the masks in its three styles" {
+    let on = effect_of("22", "1;0;0;[0,0,1,1];1;0;1;0;100;0;1")
+    let c = first_frame(treated(on, square_mask("n")), 0.0)?
+    assert pixel(c, 10, 4) == IS_BLUE && pixel(c, 4, 10) == IS_BLUE && pixel(c, 10, 10) == IS_RED && pixel(c, 1, 1) == 0u32
+    let alone = first_frame(treated(effect_of("22", "1;0;0;[0,0,1,1];1;0;1;0;100;0;2"), square_mask("n")), 0.0)?
+    assert pixel(alone, 10, 4) == IS_BLUE && pixel(alone, 10, 10) == 0u32
+    let shown = first_frame(treated(effect_of("22", "1;0;0;[0,0,1,1];3;0;1;0;100;0;3"), square_mask("n")), 0.0)?
+    assert pixel(shown, 10, 6) == IS_RED && pixel(shown, 10, 10) == 0u32 && pixel(shown, 10, 3) == 0u32
+    // The first quarter is the top edge. A mask that is not there draws nothing.
+    let part = first_frame(treated(effect_of("22", "1;0;0;[0,0,1,1];1;0;1;0;25;0;1"), square_mask("n")), 0.0)?
+    assert pixel(part, 10, 4) == IS_BLUE && pixel(part, 4, 10) == 0u32
+    let none = first_frame(treated(effect_of("22", "2;0;0;[0,0,1,1];1;0;1;0;100;0;1"), square_mask("n")), 0.0)?
+    assert none.pixels == first_frame(file(RED_BOX, ""), 0.0)?.pixels
+    // A mask cuts the layer, not the line.
+    let cut = first_frame(treated(on, square_mask("a")), 0.0)?
+    assert pixel(cut, 10, 3) == IS_BLUE
+}
+
+test "wide spacing makes separate dabs" {
+    let c = first_frame(treated(effect_of("22", "1;0;0;[0,0,1,1];0.5;0;1;0;100;500;2"), square_mask("n")), 0.0)?
+    let clear: u64 = 0
+    for x in 5..15u64 { if pixel(c, x, 4) == 0u32 { clear += 1 } }
+    assert clear >= 3 && clear <= 8
+}
+
+test "a radial wipe goes round from the top" {
+    let quarter = first_frame(treated(effect_of("26", "25;0;[10,10];1;0"), ""), 0.0)?
+    assert pixel(quarter, 12, 7) == 0u32 && pixel(quarter, 7, 7) == IS_RED && pixel(quarter, 12, 12) == IS_RED
+    let other = first_frame(treated(effect_of("26", "25;0;[10,10];2;0"), ""), 0.0)?
+    assert pixel(other, 7, 7) == 0u32 && pixel(other, 12, 7) == IS_RED
+    let both = first_frame(treated(effect_of("26", "50;0;[10,10];3;0"), ""), 0.0)?
+    assert pixel(both, 7, 7) == 0u32 && pixel(both, 12, 7) == 0u32 && pixel(both, 7, 12) == IS_RED
+    let all = first_frame(treated(effect_of("26", "100;0;[10,10];1;0"), ""), 0.0)?
+    for p in all.pixels { assert p == 0u8 }
+    assert first_frame(treated(effect_of("26", "0;0;[10,10];1;5"), ""), 0.0)?.pixels == first_frame(file(RED_BOX, ""), 0.0)?.pixels
+}
+
+test "a set matte keeps what another layer covers" {
+    let matte = effect_of("28", "7;4;0;0;1;1")
+    let c = first_frame(beside(matte, r#","hd":true"#), 0.0)?
+    assert pixel(c, 7, 10) == IS_RED && pixel(c, 12, 10) == 0u32 && pixel(c, 2, 10) == 0u32
+    // A layer that is not there changes nothing.
+    assert first_frame(treated(effect_of("28", "99;4;0;0;1;1"), ""), 0.0)?.pixels == first_frame(file(RED_BOX, ""), 0.0)?.pixels
+    // Itself, and each other.
+    assert pixel(first_frame(treated(effect_of("28", "1;4;0;0;1;1"), ""), 0.0)?, 10, 10) == IS_RED
+    let back = r#","ef":[EF]"#.replace("EF", effect_of("28", "1;4;0;0;1;1"))
+    let d = first_frame(beside(matte, back), 0.0)?
+    assert pixel(d, 7, 10) == IS_GREEN && pixel(d, 12, 10) == 0u32 && pixel(d, 2, 10) == 0u32
+}
+
+test "a set matte finds its layer in 3D" {
+    let two = beside(effect_of("28", "7;4;0;0;1;1"), r#","hd":true"#).replace(r#""ind":1"#, r#""ind":1,"ddd":1"#)
+    let flat = two.replace("\"ks\":{}", r#""ks":{"a":{"k":[0,0,0]},"p":{"k":[0,0,0]},"rx":{"k":0},"ry":{"k":0},"rz":{"k":0},"or":{"k":[0,0,0]}}"#)
+    let c = first_frame(flat, 0.0)?
+    assert pixel(c, 7, 10) == IS_RED && pixel(c, 12, 10) == 0u32
+}
+
+test "the box of a layer in space takes in its effects" {
+    let moved = parse(treated(effect_of("35", "[10,10];[110,10];1;200;0;0;0;0;100"), ""))?
+    let b = moved.layers[0].effect_box((5.0, 5.0, 15.0, 15.0), 1.0, 0.0)
+    assert near(b.0, 98.0) && near(b.2, 122.0) && near(b.1, -2.0)
+    let lined = parse(treated(effect_of("22", "1;0;0;[0,0,1,1];3;0;1;0;100;0;1"), square_mask("n")))?
+    let d = lined.layers[0].effect_box((5.0, 5.0, 15.0, 15.0), 0.0, 0.0)
+    assert near(d.0, 1.0) && near(d.3, 19.0)
+}
+
+test "controls move, take expressions and are found by them" {
+    let slide = r#"{"k":[{"t":0,"s":[0],"o":{"x":[0],"y":[0]},"i":{"x":[1],"y":[1]}},{"t":8,"s":[50]}]}"#
+    let doc = parse(treated(effect_of("26", "$slide;0;[10,10];1;0"), ""))?
+    assert doc.warnings.len() == 0
+    let r = Renderer.new(20, 20)
+    assert pixel(r.draw(doc, 0.0)?, 12, 12) == IS_RED
+    assert pixel(r.draw(doc, 8.0)?, 12, 12) == 0u32
+    let driven = parse(treated(effect_of("26", r#"{"k":0,"x":"40 + 10"};0;[10,10];1;0"#), ""))?
+    assert pixel(r.draw(driven, 0.0)?, 12, 12) == 0u32
+    // Another property reads a control by effect name and match name.
+    for name in ["Fx", "ADBE Fx"] {
+        let read = treated(effect_of("26", "0;0;[10,10];1;40"), "").replace("\"ks\":{}", r#""ks":{"o":{"k":100,"x":"var $$bm_rt; $$bm_rt = effect('NAME')(5) + 0;"}}"#.replace("NAME", name))
+        let c = first_frame(read, 0.0)?
+        assert pixel(c, 10, 10) >> 24u32 == 102u32
+    }
+}
+
+test "what is not drawn still warns" {
+    assert parse(treated(effect_of("27", "1"), ""))?.warnings.len() == 1
+    // Too few controls to draw it.
+    let short = parse(treated(effect_of("35", "[0,0];[0,0]"), ""))?
+    assert short.warnings.len() == 1 && !short.layers[0].effects[0].drawn
+    assert parse(treated(effect_of("28", "7;4;0;0;1;1"), ""))?.warnings.len() == 0
+    assert parse(treated(effect_of("28", "7;5;0;0;1;1"), ""))?.warnings.len() == 1
+    assert parse(treated(effect_of("28", "7;4;1;0;1;1"), ""))?.warnings.len() == 1
+}
+
+test "noise in effects does no harm" {
+    let odd: [f64; 9] = [0.0, 1.0, 3.0, -100.0, 1.0e300, -1.0e300, std.f64.NAN, std.f64.INFINITY, -std.f64.INFINITY]
+    let r = Renderer.new(20, 20)
+    let seed: u64 = 7
+    for ty in ["22", "24", "26", "28", "35"] {
+        let n: u64 = if ty == "24" { 36 } else { 12 }
+        let list = "1"
+        for _ in 1..n { list.push(";1") }
+        let doc = parse(treated(effect_of(ty, list), square_mask("a")))?
+        let deep = parse(treated(effect_of(ty, list), square_mask("a")).replace("\"ind\":1", r#""ind":1,"ddd":1"#))?
+        for round in 0..150u64 {
+            let which = round % n
+            for i in 0..n {
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                // At first one odd value at a time, and then many.
+                let v = if round < n * 3 && i != which { 1.0 } else { odd[(seed / 65536) % 9] }
+                let w = if round < n * 3 && i != which { 1.0 } else { odd[(seed / 1048576) % 9] }
+                doc.layers[0].effects[0].values[i] = Prop.fixed_at([v, w, v])
+                deep.layers[0].effects[0].values[i] = Prop.fixed_at([v, w, v])
+            }
+            let _ = r.draw(doc, 0.0)?
+            let _ = r.draw(deep, 0.0)?
+        }
+    }
+}

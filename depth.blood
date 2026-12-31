@@ -184,7 +184,7 @@ priv fn Layer.reach(l: Layer, doc: Doc, t: f64, c: Card) -> (f64, f64, f64, f64)
     if l.tr.opacity.num(t) <= 0.0 || (l.ty != 4 && l.ty != 5) { return l.painted(doc, t) }
     if l.ty == 5 { return all }
     let more = line_reach(l.items, t)
-    if more is .Some(d) { grown(c.outline, d + l.effect_reach(t)) } else { all }
+    if more is .Some(d) { l.effect_box(c.outline, d, t) } else { all }
 }
 
 /// The part of its own plane that a layer paints, with strokes and effects.
@@ -204,29 +204,19 @@ pub fn Layer.painted(l: Layer, doc: Doc, t: f64) -> (f64, f64, f64, f64) {
         ink.items(l.items, t, svg.tf_identity(), [])
         // Too much to measure, so it may paint anywhere.
         if ink.work.is_empty() { return (-ANYWHERE, -ANYWHERE, ANYWHERE, ANYWHERE) }
-        if !ink.box.valid { return (0.0, 0.0, 0.0, 0.0) }
-        b = (ink.box.min_x, ink.box.min_y, ink.box.max_x, ink.box.max_y)
+        if !ink.box.valid && !l.adds_paint() { return (0.0, 0.0, 0.0, 0.0) }
+        if ink.box.valid { b = (ink.box.min_x, ink.box.min_y, ink.box.max_x, ink.box.max_y) }
     }
-    grown(b, l.effect_reach(t))
+    l.effect_box(b, 0.0, t)
 }
 
 priv fn grown(b: (f64, f64, f64, f64), by: f64) -> (f64, f64, f64, f64) {
     if by <= 0.0 { b } else { (b.0 - by, b.1 - by, b.2 + by, b.3 + by) }
 }
 
-priv fn Layer.effect_reach(l: Layer, t: f64) -> f64 {
-    let sum: f64 = 0.0
-    for e in l.effects {
-        if !e.drawn { continue }
-        if e.ty == BLUR { sum += e.num(0, t) }
-        if e.ty == SHADOW { sum += std.f64.abs(e.num(3, t)) + e.num(4, t) }
-    }
-    sum
-}
-
 /// Letters as laid out, and as far around them as animators can move them. Letters with depth can be
 /// seen past any part of the layer's plane. Where layers cross, they still count as being in it.
-priv fn Layer.text_reach(l: Layer, doc: Doc, t: f64) -> (f64, f64, f64, f64) {
+pub fn Layer.text_reach(l: Layer, doc: Doc, t: f64) -> (f64, f64, f64, f64) {
     let x = l.text
     if x.path is .Some(_) || x.is_deep(t) { return (-ANYWHERE, -ANYWHERE, ANYWHERE, ANYWHERE) }
     if x.styles.len() == 0 { return (0.0, 0.0, 0.0, 0.0) }

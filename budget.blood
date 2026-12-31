@@ -50,6 +50,10 @@ priv const COPY_COST: u64 = 1_000
 priv const CURVE_COST: u64 = 10
 /// One step of the search for where an offset path meets itself.
 priv const TEST_COST: u64 = 15
+/// One effect on one layer, besides its pixels.
+priv const EFFECT_COST: u64 = 10_000
+/// Measuring one curve and drawing a line along it.
+priv const BRUSH_COST: u64 = 3_000
 /// Per pixel.
 priv const BLUR_COST: f64 = 12.0
 

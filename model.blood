@@ -675,8 +675,6 @@ priv fn parse_effects(o: std.json.Value, mut c: Ctx) -> Vec<Effect> {
         let .Some(e) = list.at_view(i) else { continue }
         let ty = std.num.max<i64>(int_of(e, "ty", 0), 0).to_u64()
         let on = if e.get_view("en") is .Some(_) { flag_of(e, "en") } else { true }
-        // Type 5 only holds sliders and colors for expressions to read.
-        if on && !known_effect(ty) && ty != 5 { warn(mut c, "effect `${text_of(e, "nm")}`") }
         let values: Vec<Prop> = []
         let names: Vec<str> = []
         let marks: Vec<str> = []
@@ -690,8 +688,15 @@ priv fn parse_effects(o: std.json.Value, mut c: Ctx) -> Vec<Effect> {
                 kinds.push(std.num.max<i64>(int_of(v, "ty", 0), 0).to_u64())
             }
         }
+        let whole = values.len() >= controls_of(ty)
+        // Type 5 only holds sliders and colors for expressions to read.
+        if on && !(known_effect(ty) && whole) && ty != 5 { warn(mut c, "effect `${text_of(e, "nm")}`") }
+        // Like lottie-web, a set matte only looks at how opaque the other layer is.
+        if on && ty == MATTE && ((values.len() > 1 && values[1].num(0.0) != 4.0) || (values.len() > 2 && values[2].num(0.0) != 0.0)) {
+            warn(mut c, "a set matte that is inverted or uses anything but alpha")
+        }
         out.push(Effect {
-            ty, drawn: on && known_effect(ty), name: text_of(e, "nm"), mark: text_of(e, "mn"),
+            ty, drawn: on && known_effect(ty) && whole, name: text_of(e, "nm"), mark: text_of(e, "mn"),
             values: move values, names: move names, marks: move marks, kinds: move kinds,
         })
     }

@@ -17,16 +17,21 @@ pub struct Effect {
 
 pub const TINT: u64 = 20
 pub const FILL: u64 = 21
+pub const STROKE: u64 = 22
 pub const TRITONE: u64 = 23
+pub const LEVELS: u64 = 24
 pub const SHADOW: u64 = 25
+pub const WIPE: u64 = 26
+pub const MATTE: u64 = 28
 pub const BLUR: u64 = 29
+pub const TRANSFORM: u64 = 35
 /// The type of a control that points to a layer.
 pub const LAYER_CONTROL: u64 = 10
 
-pub fn known_effect(ty: u64) -> bool { ty == TINT || ty == FILL || ty == TRITONE || ty == SHADOW || ty == BLUR }
+pub fn known_effect(ty: u64) -> bool { (ty >= TINT && ty <= WIPE) || ty == MATTE || ty == BLUR || ty == TRANSFORM }
 
 pub fn Effect.num(e: Effect, i: u64, t: f64) -> f64 { if i < e.values.len() { e.values[i].num(t) } else { 0.0 } }
-priv fn Effect.color(e: Effect, i: u64, t: f64) -> Vec<f64> {
+pub fn Effect.color(e: Effect, i: u64, t: f64) -> Vec<f64> {
     let c: Vec<f64> = if i < e.values.len() { e.values[i].at(t) } else { [] }
     while c.len() < 3 { c.push(0.0) }
     c
@@ -77,6 +82,66 @@ pub fn Renderer.effect(mut r: Renderer, e: Effect, t: f64, m: svg.Transform, mut
         })
     }
     let _ = r.wash(s.used, BLUR_COST)
+}
+
+/// One range of a levels effect: what is between `black` and `white` spreads from `low` to `high`.
+pub struct Range { black: f64, white: f64, gamma: f64, low: f64, high: f64 }
+
+priv fn Effect.range(e: Effect, i: u64, t: f64) -> Range {
+    Range { black: e.num(i, t), white: e.num(i + 1, t), gamma: e.num(i + 2, t), low: e.num(i + 3, t), high: e.num(i + 4, t) }
+}
+
+pub fn Range.at(g: Range, x: f64) -> f64 {
+    let flipped = g.white < g.black
+    if x <= std.num.min<f64>(g.black, g.white) { return if flipped { g.high } else { g.low } }
+    if x >= std.num.max<f64>(g.black, g.white) { return if flipped { g.low } else { g.high } }
+    g.low + (g.high - g.low) * std.f64.pow((x - g.black) / (g.white - g.black), 1.0 / g.gamma)
+}
+
+priv fn Range.table(g: Range) -> Vec<u32> { [to_byte(g.at(i.to_f64() / 255.0)) for i in 0..256u64] }
+
+/// Levels. Red, green, blue and alpha have a range each, and then one works on all three colors.
+pub fn Renderer.levels(mut r: Renderer, doc: Doc, l: Layer, e: Effect, t: f64, m: svg.Transform, mut s: Sheet) fails { svg.Error } {
+    let both = e.range(3, t).table()
+    let red = [both[v.to_u64()] for v in e.range(10, t).table()]
+    let green = [both[v.to_u64()] for v in e.range(17, t).table()]
+    let blue = [both[v.to_u64()] for v in e.range(24, t).table()]
+    let alpha = e.range(31, t).table()
+    let clear = scale_px(red[0] | (green[0] << 8u32) | (blue[0] << 16u32) | 0xFF00_0000u32, alpha[0])
+    let around = r.grab()?
+    // Alpha that starts above 0 also fills the empty parts of the layer.
+    if clear != 0u32 {
+        to_path([l.level_area(doc, t, m)], mut r.path)
+        r.fill(svg.tf_identity(), .NonZero, WHITE, mut around)
+        s.used = s.used.join(around.used)
+    }
+    let b = s.used
+    for y in b.y0..b.y1 {
+        for x in b.x0..b.x1 {
+            let i = y * s.c.width + x
+            let p = std.bytes.load_u32_le(s.c.pixels, i * 4)
+            let a = p >> 24u32
+            if a == 0u32 {
+                if clear != 0u32 { put_px(mut s.c.pixels, i, scale_px(clear, std.bytes.load_u32_le(around.c.pixels, i * 4) >> 24u32)) }
+                continue
+            }
+            let c = red[straight_channel(p, 0u32, a)] | (green[straight_channel(p, 8u32, a)] << 8u32) | (blue[straight_channel(p, 16u32, a)] << 16u32)
+            put_px(mut s.c.pixels, i, scale_px(c | 0xFF00_0000u32, alpha[a.to_u64()]))
+        }
+    }
+    r.spare.push(move around)
+    let _ = r.wash(s.used, BLUR_COST)
+}
+
+/// How far around its layer a filter reaches in a browser, which is where lottie-web stops.
+priv fn level_room(b: (f64, f64, f64, f64)) -> f64 { std.num.max<f64>(b.2 - b.0, b.3 - b.1) / 10.0 }
+
+priv fn Layer.level_area(l: Layer, doc: Doc, t: f64, m: svg.Transform) -> Contour {
+    let (x0, y0, x1, y1) = if l.ty == 5 { l.text_reach(doc, t) } else { l.bounds(doc, t) }
+    let part = if l.ty == 0 { 1.0 } else { 1.2 }
+    let c = Contour.rect((x0 + x1) / 2.0, (y0 + y1) / 2.0, (x1 - x0) * part, (y1 - y0) * part, 0.0)
+    c.transform(m)
+    c
 }
 
 @overflow(wrap)

@@ -234,7 +234,7 @@ pub fn Contour.lengths(c: Contour) -> Vec<f64> {
 }
 
 /// Appends the part between lengths `from` and `to` onto `out`.
-priv fn Contour.cut(c: Contour, lens: [f64], from: f64, to: f64, mut out: Vec<Cubic>) {
+pub fn Contour.cut(c: Contour, lens: [f64], from: f64, to: f64, mut out: Vec<Cubic>) {
     let pos: f64 = 0.0
     for i in 0..c.segs.len() {
         let len = lens[i]
