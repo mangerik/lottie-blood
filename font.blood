@@ -4,6 +4,8 @@ namespace lottie
 /// A parsed font file. Reads past the end of a damaged file give zeros, never a trap.
 pub struct Font {
     data: Vec<u8>,
+    /// Where the font's list of tables is.
+    base: u64,
     upem: f64,
     /// Ascent for a text size of 1.
     pub ascent: f64,
@@ -18,6 +20,8 @@ pub struct Font {
     /// The outlines of an OpenType font. They replace `loca` and `glyf`.
     cff: Option<Cff>,
     shaping: Shaping,
+    /// What a variable font can vary. It draws its default style until `turn_to`.
+    pub vary: Option<Vary>,
 }
 
 priv fn u16_at(d: [u8], at: u64) -> u64 {
@@ -72,9 +76,10 @@ pub fn Font.parse(move data: Vec<u8>) -> Option<Font> {
     let long_loca = u16_at(data, head + 50) != 0
     let metrics = u16_at(data, hhea + 34)
     let shaping = Shaping.parse(data, base)
+    let vary: Option<Vary> = if cff is .None { Vary.parse(data, base) } else { .None }
     .Some(Font {
-        data: move data, upem, ascent, glyphs, long_loca, loca, glyf, hmtx, metrics,
-        cmap: if wide != 0 { wide } else { narrow }, cmap_wide: wide != 0, cff: move cff, shaping: move shaping,
+        data: move data, base, upem, ascent, glyphs, long_loca, loca, glyf, hmtx, metrics,
+        cmap: if wide != 0 { wide } else { narrow }, cmap_wide: wide != 0, cff: move cff, shaping: move shaping, vary: move vary,
     })
 }
 
@@ -110,42 +115,78 @@ pub fn Font.glyph(f: Font, code: u32) -> u64 {
 }
 
 /// Advance width of a glyph for a text size of 1.
-pub fn Font.advance(f: Font, glyph: u64) -> f64 {
+pub fn Font.advance(f: Font, glyph: u64) -> f64 { f.width_of(glyph, mut Budget.side()) }
+
+pub fn Font.width_of(f: Font, glyph: u64, mut work: Budget) -> f64 {
     if f.metrics == 0 { return 0.0 }
-    u16_at(f.data, f.hmtx + std.num.min<u64>(glyph, f.metrics - 1) * 4).to_f64() / f.upem
+    let w = u16_at(f.data, f.hmtx + std.num.min<u64>(glyph, f.metrics - 1) * 4).to_f64()
+    if f.vary is .Some(v) { if v.moved { w = std.num.max<f64>(w + f.widened(v, glyph, mut work), 0.0) } }
+    w / f.upem
+}
+
+/// How much wider the chosen style makes a glyph, in font units.
+priv fn Font.widened(f: Font, v: Vary, glyph: u64, mut work: Budget) -> f64 {
+    let d = f.data.view_of()
+    if v.width_change(d, glyph, mut work) is .Some(by) { return by }
+    let n: u64 = 0
+    if f.place_of(glyph) is .Some(at) {
+        let count = i16_at(d, at)
+        n = if count < 0.0 { parts_in(d, at + 10) } else if count > 0.0 { u16_at(d, at + 8 + count.to_u64() * 2) + 1 } else { 0 }
+    }
+    let by = v.shifts(d, glyph, [], [], n, mut work) ?? return 0.0
+    by[n + 1].x - by[n].x
 }
 
 /// The outline of a glyph for a text size of 1, with y pointing down.
-pub fn Font.outline(f: Font, glyph: u64) -> Vec<Contour> {
+pub fn Font.outline(f: Font, glyph: u64) -> Vec<Contour> { f.trace(glyph, mut Budget.side()) }
+
+/// The same, paid from `work`.
+pub fn Font.trace(f: Font, glyph: u64, mut work: Budget) -> Vec<Contour> {
     let out: Vec<Contour> = []
-    if f.cff is .Some(c) { c.draw(f.data, glyph, mut out) } else { f.gather(glyph, 0, mut out) }
+    let own = Budget.side()
+    let left: f64 = 0.0
+    if f.cff is .Some(c) { c.draw(f.data, glyph, mut out) } else { left = f.gather(glyph, 0, mut own, mut out) }
+    work.take(own.spent())
     let k = 1.0 / f.upem
     for c in mut out { c.transform(svg.tf_scale(k, -k)) }
+    if left != 0.0 { for c in mut out { c.transform(svg.tf_translate(-left * k, 0.0)) } }
     out
 }
+
+/// More parts than this in one glyph are left out.
+priv const MOST_PARTS: u64 = 64
+/// What starting on a glyph or a part of one costs.
+priv const PART_WORK: u64 = 16
 
 @derive(Copy)
 priv struct Dot { x: f64, y: f64, on: bool }
 
 priv fn middle(a: Dot, b: Dot) -> Dot { Dot { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0, on: true } }
 
-priv fn Font.gather(f: Font, glyph: u64, depth: u64, mut out: Vec<Contour>) {
-    if glyph >= f.glyphs || depth > 6 || out.len() > 5000 { return }
+/// Where a glyph's outline is, or None when it has none.
+priv fn Font.place_of(f: Font, glyph: u64) -> Option<u64> {
+    if glyph >= f.glyphs { return .None }
     let d = f.data.view_of()
     let from = if f.long_loca { u32_at(d, f.loca + glyph * 4) } else { u16_at(d, f.loca + glyph * 2) * 2 }
     let to = if f.long_loca { u32_at(d, f.loca + glyph * 4 + 4) } else { u16_at(d, f.loca + glyph * 2 + 2) * 2 }
-    if to <= from { return }
-    let at = f.glyf + from
+    if to <= from { .None } else { .Some(f.glyf + from) }
+}
+
+/// Collects a glyph's contours in font units, and returns how far its left edge has moved.
+priv fn Font.gather(f: Font, glyph: u64, depth: u64, mut work: Budget, mut out: Vec<Contour>) -> f64 {
+    if depth > 6 || out.len() > 5000 || !work.take(PART_WORK) { return 0.0 }
+    let d = f.data.view_of()
+    let at = f.place_of(glyph) ?? return 0.0
     let count = i16_at(d, at)
-    if count < 0.0 { f.parts(at + 10, depth, mut out); return }
+    if count < 0.0 { return f.parts(glyph, at + 10, depth, mut work, mut out) }
     let n = count.to_u64()
-    if n == 0 { return }
+    if n == 0 { return 0.0 }
     let ends = at + 10
     let total = u16_at(d, ends + (n - 1) * 2) + 1
     let p = ends + n * 2 + 2 + u16_at(d, ends + n * 2)
     let flags: Vec<u8> = []
     while flags.len() < total {
-        if p >= d.len() { return }
+        if p >= d.len() { return 0.0 }
         let flag = d[p]
         p += 1
         flags.push(flag)
@@ -165,13 +206,27 @@ priv fn Font.gather(f: Font, glyph: u64, depth: u64, mut out: Vec<Contour>) {
         y += step_of(d, mut p, (flags[i] & 4u8) != 0u8, (flags[i] & 32u8) != 0u8)
         dots[i].y = y
     }
+    let left = f.reshape(glyph, ends, n, mut work, mut dots)
     let first: u64 = 0
     for c in 0..n {
         let last = u16_at(d, ends + c * 2) + 1
-        if last > total || last < first { return }
+        if last > total || last < first { return left }
         if last - first >= 2 { out.push(contour_of(dots[first..last])) }
         first = last
     }
+    left
+}
+
+/// Moves a glyph's points to the chosen style, and returns how far its left edge moves.
+priv fn Font.reshape(f: Font, glyph: u64, ends: u64, contours: u64, mut work: Budget, mut dots: Vec<Dot>) -> f64 {
+    let v = f.vary ?? return 0.0
+    if !v.moved { return 0.0 }
+    let d = f.data.view_of()
+    let n = dots.len()
+    let stops: Vec<u64> = [u16_at(d, ends + c * 2) + 1 for c in 0..contours]
+    let by = v.shifts(d, glyph, dots, stops, n, mut work) ?? return 0.0
+    for i in 0..n { dots[i].x += by[i].x; dots[i].y += by[i].y }
+    by[n].x
 }
 
 /// One coordinate step. `short` ones are a byte with the sign in `same`.
@@ -219,10 +274,19 @@ priv fn contour_of(dots: [Dot]) -> Contour {
 }
 
 /// Draws a glyph made of other glyphs, such as an accented letter.
-priv fn Font.parts(f: Font, start: u64, depth: u64, mut out: Vec<Contour>) {
+priv fn Font.parts(f: Font, id: u64, start: u64, depth: u64, mut work: Budget, mut out: Vec<Contour>) -> f64 {
     let d = f.data.view_of()
     let p = start
-    for _ in 0..64 {
+    let by: Option<Vec<Dot>> = .None
+    let left: f64 = 0.0
+    if f.vary is .Some(v) {
+        if v.moved {
+            let n = parts_in(d, start)
+            by = v.shifts(d, id, [], [], n, mut work)
+            if by is .Some(list) { left = list[n].x }
+        }
+    }
+    for i in 0..MOST_PARTS {
         let flags = u16_at(d, p)
         let glyph = u16_at(d, p + 2)
         p += 4
@@ -236,6 +300,7 @@ priv fn Font.parts(f: Font, start: u64, depth: u64, mut out: Vec<Contour>) {
         }
         // Without this flag the numbers are point indexes to line up, which fonts hardly use.
         if (flags & 2) == 0 { dx = 0.0; dy = 0.0 }
+        if (flags & 2) != 0 { if by is .Some(list) { dx += list[i].x; dy += list[i].y } }
         let m = svg.tf_identity()
         if (flags & 8) != 0 {
             let s = i16_at(d, p) / 16384.0
@@ -247,8 +312,23 @@ priv fn Font.parts(f: Font, start: u64, depth: u64, mut out: Vec<Contour>) {
             p += 8
         }
         let from = out.len()
-        f.gather(glyph, depth + 1, mut out)
-        for i in from..out.len() { out[i].transform(svg.tf_mul(svg.tf_translate(dx, dy), m)) }
+        let edge = f.gather(glyph, depth + 1, mut work, mut out)
+        // Such a part gives the whole glyph its edges.
+        if (flags & 512) != 0 { left = edge }
+        for k in from..out.len() { out[k].transform(svg.tf_mul(svg.tf_translate(dx, dy), m)) }
         if (flags & 32) == 0 { break }
     }
+    left
+}
+
+/// How many other glyphs a glyph is made of.
+priv fn parts_in(d: [u8], start: u64) -> u64 {
+    let p = start
+    for i in 0..MOST_PARTS {
+        let flags = u16_at(d, p)
+        if (flags & 32) == 0 { return i + 1 }
+        p += if (flags & 1) != 0 { 8 } else { 6 }
+        p += if (flags & 8) != 0 { 2 } else if (flags & 64) != 0 { 4 } else if (flags & 128) != 0 { 8 } else { 0 }
+    }
+    MOST_PARTS
 }

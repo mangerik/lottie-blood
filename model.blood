@@ -234,6 +234,12 @@ priv fn text_of(o: std.json.Value, key: str) -> str {
     if o.get_view(key) is .Some(v) { v.as_str() ?? "" } else { "" }
 }
 
+/// Text that some programs write as a number.
+priv fn loose_text(o: std.json.Value, key: str) -> str {
+    let n = num_of(o, key, 0.0)
+    if n != 0.0 { number_text(n) } else { text_of(o, key) }
+}
+
 priv fn push_shape(o: std.json.Value, mut out: Vec<f64>) {
     let .Some(vs) = o.get_view("v") else { return }
     let .Some(ins) = o.get_view("i") else { return }
@@ -822,7 +828,7 @@ pub fn parse(text: str) -> Doc fails { Error } {
         if set.get_view("list") is .Some(list) {
             for k in 0..list.len() {
                 if list.at_view(k) is .Some(f) {
-                    fonts.push(FontRef { name: text_of(f, "fName"), family: text_of(f, "fFamily"), style: text_of(f, "fStyle"), ascent: num_of(f, "ascent", 0.0), file: .None })
+                    fonts.push(FontRef { name: text_of(f, "fName"), family: text_of(f, "fFamily"), style: text_of(f, "fStyle"), weight: loose_text(f, "fWeight"), ascent: num_of(f, "ascent", 0.0), file: .None })
                 }
             }
         }

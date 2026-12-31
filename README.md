@@ -18,7 +18,7 @@ Lottie Blood reads [Lottie](https://lottie.github.io) (Bodymovin) JSON and draws
 
 - **Video from the command line.** MP4, GIF, WebM with transparency, or single PNG frames.
 - **Video templates.** Swap text, pictures and colors, and make one video per row of a CSV file.
-- **Small on the web.** The module is about 330 KB gzipped and imports nothing.
+- **Small on the web.** The module is about 340 KB gzipped and imports nothing.
 - **Checked against lottie-web.** Frames are compared with the reference player, pixel by pixel.
 - **Safe with unknown files.** Every frame has a fixed work budget, far above what normal files need, so a broken or hostile file cannot hang the renderer while it draws.
 - **Honest about gaps.** The tool lists features a file uses that it cannot draw yet.
@@ -67,7 +67,7 @@ WebM keeps transparency. MP4 and GIF are drawn on white.
 
 Images can be inside the JSON or beside it. Files are only read from the animation's own folder and the folders in it.
 
-Text is drawn from the letter shapes in the JSON when the file has them. Otherwise it needs a TrueType or OpenType font, from `--font` or, failing that, the closest one installed on the system. Text drawn from a font file uses the font's own kerning, and joins letters such as `fi` when they are not spaced or animated one by one. lottie-web does neither, so such text can be slightly narrower here.
+Text is drawn from the letter shapes in the JSON when the file has them. Otherwise it needs a TrueType or OpenType font, from `--font` or, failing that, the closest one installed on the system. A variable font is drawn at the weight, width and slant that the animation asks for. Text drawn from a font file uses the font's own kerning, and joins letters such as `fi` when they are not spaced or animated one by one. lottie-web does neither, so such text can be slightly narrower here.
 
 ## Templates
 
@@ -139,7 +139,7 @@ The player is an `EventTarget` that sends `frame` and `state` events.
 | Area | Supported | Not yet |
 |---|---|---|
 | **Layers** | Shape, solid, null, precomp, text, camera, image (PNG, JPEG, WebP) | Audio |
-| **Text** | Embedded letters, TrueType and OpenType fonts with kerning and standard ligatures, text boxes, text on a path, tracking, animators with range and [expression](#expressions) selectors, letters that turn in 3D, blur or change hue | Variable fonts |
+| **Text** | Embedded letters, TrueType and OpenType fonts with kerning and standard ligatures, text boxes, text on a path, tracking, animators with range and [expression](#expressions) selectors, letters that turn in 3D, blur or change hue, variable TrueType fonts | Variable fonts with CFF2 outlines |
 | **Shapes** | Path, rectangle, ellipse, star, polygon, group, repeater, rounded corners, merge paths, pucker & bloat, zig zag, twist, offset path | Wiggle paths |
 | **Paint** | Fill, stroke, dashes, linear and radial gradients with highlight | |
 | **Animation** | Easing, hold, motion paths, trim paths, parenting, time remapping, auto-orient, [expressions](#expressions) | |
@@ -226,7 +226,7 @@ blood test
 | `eval.blood` | Keyframes, easing and transforms |
 | `geom.blood`, `modify.blood`, `merge.blood` | Contours, trimming and dashes, path modifiers, and merge paths |
 | `space.blood`, `depth.blood` | 3D layers, cameras and depth order, and layers that cross |
-| `text.blood`, `font.blood`, `letters.blood`, `cff.blood`, `kerning.blood` | Text layout and animators, and the font reader |
+| `text.blood`, `font.blood`, `variable.blood`, `letters.blood`, `cff.blood`, `kerning.blood` | Text layout and animators, and the font reader |
 | `script.blood`, `expression.blood`, `host.blood` | The expression parser, its interpreter, and what scripts can see and call |
 | `effects.blood`, `reveal.blood` | Blend modes and layer effects |
 | `template.blood` | Replacing text, pictures and colors |

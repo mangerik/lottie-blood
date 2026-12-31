@@ -1,0 +1,220 @@
+namespace lottie
+
+/// A font whose weight goes from 100 to 900, its width from 75 to 100 and its slant from -10 to 0.
+/// `A` is a box, 100 wide and 500 high, that becomes 300 by 600 at weight 900. Two of its corners only
+/// follow the others. `V` has a curve and moves 40 to the right, plus 16 around the middle weights.
+/// `B` is an `A` and, 500 to the right, a `V`. Only the `V` moves, by 100 and 50.
+/// Letters get 100 wider with weight and 125 narrower with width, AV is kerned by -100 to -160, and
+/// `avar` bends weight 650 from 0.5 to 0.6. It names the styles Heavy One (800), Bold and Condensed.
+priv const DIAL_TTF: str = """
+00010000000e0080000300604744454604394013000002980000003d47504f53b04c3eaf000002d80000005848564152fe2602410000033000000066617661722672200600000398000000
+36636d61700057012d0000017c0000004866766172745b4e79000003d00000007c676c796652efd765000001d00000004867766172a26327160000044c000000c2686561643151c0100000
+00ec00000036686865610642038a0000012400000024686d74780abe000000000168000000146c6f636100180030000001c40000000c6d617870000b000f00000148000000206e616d650b
+3a1d2e000002180000008000010000000100003d6590995f0f3cf5000303e800000000e75bbe9e00000000e75bbe9e00000000038401f40000000300020000000000000001000002bcff38
+000003e8000000640384000100000000000000000000000000000005000100000005000400010008000200020000000000000000000000000002000101f4000000fa000001f4000001f400
+0003e8000000000002000000030000001400030001000000140004003400000008000800020000002000420056ffff0000002000410056ffffffe10000ffad000100000006000000000002
+0004000000000000000c00180024000100000000006401f400030000311133116401f4fe0c00000100000000019001f40003000031102111019001f4fe0cffff00000000038401f4002600
+0200000007000301f4000000000006004e00030001040901000002000000030001040901010002000200030001040901020002000400030001040901030012000600030001040901040008
+0018000300010409010500120020005700440053004800650061007600790020004f006e00650042006f006c00640043006f006e00640065006e0073006500640001000300000000000000
+0000000000001200010000000c000100000022000300010000400040000000000000000000000000000001000000010000c400000000010000000a001e002c000144464c54000800040000
+0000ffff0001000000016b65726e00080000000100000001000400020000000100080001000c004400000001001200010001000200010003ff9c0008000000008000000100000000001400
+000000000000000000000000010000000c00010000003400030002000040004000000000000000000000000000000000000000c000c0000000000000000000000500020002000000010000
+0000006400000064ff830064ff8300c8ff06000000010000000000030004c000c0000000000020002667400040000003c000c00000000000400040000003c000c000000000004000400000
+0000010000001000020003001400030010776768740064000001900000038400000000010077647468004b0000006400000064000000000101736c6e74fff6000000000000000000000000
+0102010300000320000000640000000000000104000002bc000000640000000000000105000001900000004b000000000000000100000003000200000020000500000000002c0000000000
+0700240040004b4000000000000000c000000080010008000500000080006481838003001600142000000800010006800000000000c000000605000202010101804000c880006481800064
+838103d8d80083818780015a5a84870080030022000400000006e0002000000000001000000000003000000000000007200102010302012864810100000010800083011497818700800100
+08000c000000800164004000c88180003283000000
+"""
+
+/// The same font without a table, by a change to its name.
+priv fn dial_font(hide: str) -> Vec<u8> {
+    let bytes = from_hex(DIAL_TTF)
+    for i in 0..u16_at(bytes, 4) {
+        let at = 12 + i * 16
+        if hide != "" && u32_at(bytes, at) == tag_of(hide) { bytes[at] = 33u8 }
+    }
+    bytes
+}
+
+priv fn entry(style: str, weight: str, name: str) -> FontRef {
+    FontRef { name: name.clone(), family: "T", style: style.clone(), weight: weight.clone(), ascent: 0.0, file: .None }
+}
+
+/// That font turned to a style.
+priv fn dial(hide: str, style: str, weight: str) -> Font fails { Error } {
+    let f = Font.parse(dial_font(hide)) ?? fail Error.NotLottie
+    f.turn_to(entry(style, weight, "T"))
+    f
+}
+
+/// The box around a glyph, in font units with y up: left, bottom, right, top.
+priv fn box_of(f: Font, c: u32) -> [i64; 4] {
+    let b = svg.bbox_empty()
+    for k in f.outline(f.glyph(c)) { for s in k.segs { svg.bbox_include(mut b, s.x0 * 1000.0, -s.y0 * 1000.0) } }
+    [rounded(b.min_x), rounded(b.min_y), rounded(b.max_x), rounded(b.max_y)]
+}
+priv fn rounded(v: f64) -> i64 { std.f64.floor(v + 0.5).to_i64() }
+priv fn wide(f: Font, c: u32) -> i64 { rounded(f.advance(f.glyph(c)) * 1000.0) }
+
+test "a style moves points, and those between them follow" {
+    let plain = dial("", "Regular", "")?
+    assert box_of(plain, 65u32) == [0, 0, 100, 500]
+    assert box_of(plain, 86u32) == [0, 0, 400, 500]
+    let black = dial("", "Black", "")?
+    assert box_of(black, 65u32) == [0, 0, 300, 600]
+    assert box_of(black, 86u32) == [40, 0, 440, 500]
+    // Thin has no moves of its own here, so it looks like Regular.
+    assert box_of(dial("", "Thin", "")?, 65u32) == [0, 0, 100, 500]
+    assert box_of(dial("", "Condensed", "")?, 65u32) == [0, 0, 60, 500]
+    // Leaning moves the top.
+    assert box_of(dial("", "Italic", "")?, 65u32) == [0, 0, 190, 500]
+}
+
+test "avar bends the way to a weight" {
+    let f = dial("", "", "650")?
+    let v = f.vary ?? return
+    assert near(std.f64.floor(v.at[0] * 1000.0), 600.0)
+    assert box_of(f, 65u32) == [0, 0, 220, 560]
+    let straight = dial("avar", "", "650")?
+    assert box_of(straight, 65u32) == [0, 0, 200, 550]
+    // Half of 40, and all of the 16 that only count in the middle.
+    assert box_of(straight, 86u32) == [36, 0, 436, 500]
+}
+
+test "parts of a glyph move, and change by themselves" {
+    let f = dial("", "Black", "")?
+    // The V stands at 600, 50, and moves by 40 in itself.
+    assert box_of(f, 66u32) == [0, 0, 1040, 600]
+    assert box_of(dial("", "Regular", "")?, 66u32) == [0, 0, 900, 500]
+}
+
+test "widths come from HVAR, or else from the outlines" {
+    for hide in ["", "HVAR"] {
+        let f = dial(hide, "Black", "")?
+        assert wide(f, 32u32) == 350
+        assert wide(f, 65u32) == 600
+        assert wide(f, 86u32) == 600
+        assert wide(f, 66u32) == 1200
+        assert wide(dial(hide, "Regular", "")?, 65u32) == 500
+        assert wide(dial(hide, "Condensed", "")?, 65u32) == 375
+    }
+}
+
+test "kerning changes with the style" {
+    let list: Vec<(str, f64)> = [("Regular", -100.0), ("Black", -160.0), ("Condensed", -100.0)]
+    for (style, want) in list {
+        let f = dial("", style, "")?
+        assert near(f.kern(f.glyph(65u32), f.glyph(86u32)) * 1000.0, want)
+    }
+    let f = dial("GDEF", "Black", "")?
+    assert near(f.kern(f.glyph(65u32), f.glyph(86u32)) * 1000.0, -100.0)
+}
+
+/// Where an entry turns the font, and what it says about that.
+priv fn dialed(style: str, weight: str, name: str) -> str {
+    let f = Font.parse(dial_font("")) ?? return ""
+    f.turn_to(entry(style, weight, name))
+    let v = f.vary ?? return ""
+    "${rounded(v.at[0] * 100.0)} ${rounded(v.at[1] * 100.0)} ${rounded(v.at[2] * 100.0)} ${v.name}${if v.exact { "" } else { "?" }}"
+}
+
+test "a font entry decides the style" {
+    assert dialed("Bold", "", "") == "68 0 0 Bold"
+    assert dialed("Heavy One", "", "") == "84 0 0 Heavy One"
+    assert dialed("SemiBold", "", "") == dialed("Demi Bold", "", "")
+    assert dialed("Condensed Bold", "", "") == "68 -100 0 at weight 700 width 75"
+    assert dialed("Bold Condensed Oblique", "", "") == "68 -100 -100 at weight 700 width 75"
+    assert dialed("LightItalic", "", "") == "-33 0 -100 at weight 300 width 100"
+    // The weight wins over the style, and both over the font's name.
+    assert dialed("Bold", "400", "") == "0 0 0 at weight 400 width 100"
+    assert dialed("Regular", "bold", "") == "68 0 0 Bold"
+    assert dialed("Regular", "", "T-Bold") == "0 0 0 at weight 400 width 100"
+    assert dialed("", "", "T-BoldItalic") == "68 0 -100 at weight 700 width 100"
+    assert dialed("", "", "T Condensed") == "0 -100 0 Condensed"
+    assert dialed("", "", "") == "0 0 0 at weight 400 width 100"
+}
+
+test "a style the font lacks is drawn as close as it goes" {
+    assert dialed("Extra Black", "", "") == "100 0 0 at weight 900 width 100?"
+    assert dialed("Expanded", "", "") == "0 0 0 at weight 400 width 100?"
+    assert dialed("Ultra Condensed", "", "") == "0 -100 0 Condensed?"
+    assert dialed("Shadow", "", "") == "0 0 0 at weight 400 width 100?"
+    assert dialed("", "99999999999999999999999", "") == "0 0 0 at weight 400 width 100"
+}
+
+test "fonts of one style stay as they are" {
+    let f = Font.parse(pair_font("")) ?? return
+    f.turn_to(entry("Bold", "", ""))
+    assert f.vary is .None
+    let bare = dial("fvar", "Black", "")?
+    assert bare.vary is .None
+    assert box_of(bare, 65u32) == [0, 0, 100, 500]
+}
+
+test "a text layer gets the style of its font" {
+    let source = text_file(r#""t":"AV","j":0"#, "").replace("\"fStyle\":\"R\"", "\"fStyle\":\"Black\",\"fWeight\":900")
+    let from = source.find("\"chars\"") catch { _ => 0 }
+    let to = source.find("\"layers\"") catch { _ => 0 }
+    let doc = parse("${source[0..from]}${source[to..source.len()]}")?
+    assert doc.fonts[0].weight == "900"
+    assert doc.set_font("F-R", dial_font(""))
+    let n = lay_out(doc, doc.fonts[0], doc.layers[0].text, doc.layers[0].text.styles[0])
+    assert near(n.width, 10.4)
+    let (left, top, _, _) = doc.text_bounds(doc.layers[0].text, 0.0)
+    assert near(left, 0.0) && near(top, -6.0)
+}
+
+/// Everything a font can be asked for. Returns how many curves its letters have.
+priv fn use_all(move bytes: Vec<u8>) -> u64 {
+    let n: u64 = 0
+    let f = Font.parse(move bytes) ?? return 0
+    for style in ["Black Condensed Italic", "Heavy One"] {
+        f.turn_to(entry(style, "", ""))
+        for g in 0..6u64 {
+            for c in f.outline(g) { n += c.segs.len() }
+            let _ = f.advance(g)
+            let _ = f.kern(g, 3)
+        }
+    }
+    n
+}
+
+test "damaged variations never stop the program" {
+    for hide in ["", "HVAR"] {
+        let bytes = dial_font(hide)
+        assert use_all(bytes.clone()) == 28
+        for i in 0..bytes.len() {
+            assert use_all([bytes[k] for k in 0..i]) < 2000
+            for wrong in [0u8, 1u8, 127u8, 128u8, 255u8] {
+                let bad = bytes.clone()
+                bad[i] = wrong
+                assert use_all(move bad) < 200000
+            }
+        }
+    }
+}
+
+test "a glyph whose moves are cut off keeps its default outline" {
+    let bytes = dial_font("")
+    let (gvar, _) = table_span(bytes, 0, "gvar")
+    // The first moves of `A` claim to be longer than all of them.
+    let at = gvar + u32_at(bytes, gvar + 16) + u16_at(bytes, gvar + 20 + 4) * 2 + 4
+    bytes[at] = 255u8
+    let f = Font.parse(move bytes) ?? return
+    f.turn_to(entry("Black", "", ""))
+    assert box_of(f, 65u32) == [0, 0, 100, 500]
+    assert box_of(f, 86u32) == [40, 0, 440, 500]
+}
+
+test "a glyph made of itself over and over ends" {
+    let bytes = dial_font("")
+    let (glyf, _) = table_span(bytes, 0, "glyf")
+    let (loca, _) = table_span(bytes, 0, "loca")
+    let at = glyf + u16_at(bytes, loca + 8) * 2 + 10
+    // Every part is the glyph itself, and says that another follows.
+    for i in at..bytes.len() - 4 {
+        if (i - at) % 6 == 1 { bytes[i] = 32u8 } else if (i - at) % 6 == 3 { bytes[i] = 4u8 } else { bytes[i] = 0u8 }
+    }
+    assert use_all(move bytes) < 200000
+}

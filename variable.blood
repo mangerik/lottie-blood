@@ -1,0 +1,551 @@
+/// Variable fonts: one file that holds every weight, width and slant. Picks the place on the font's
+/// axes that a style asks for, and works out how far that moves points, widths and kerning.
+/// Damaged data never counts: what cannot be read stays as the font draws it by default.
+namespace lottie
+
+/// What a font can vary, and the place on its axes that was chosen.
+pub struct Vary {
+    axes: Vec<Dial>,
+    /// The chosen place, where 0 is an axis's default and -1 and 1 are its ends.
+    at: Vec<f64>,
+    /// Whether that differs from the default.
+    moved: bool,
+    /// What the place is called, such as `Bold`.
+    pub name: str,
+    /// Whether it is just what was asked for.
+    pub exact: bool,
+    /// The `gvar` table's place and end.
+    moves: u64,
+    end: u64,
+    /// How strongly each of its shared places counts.
+    shared: Vec<f64>,
+    /// Changes to widths, and the list that says which glyph has which, or 0 without one.
+    widths: Option<Store>,
+    width_map: u64,
+    kerns: Option<Store>,
+}
+
+@derive(Copy)
+priv struct Dial { tag: u64, low: f64, usual: f64, high: f64 }
+
+/// A list of changes that apply in regions of the axes, and how strongly each region counts.
+priv struct Store { at: u64, regions: Vec<f64> }
+
+/// More than this is taken for damage. Real fonts have up to about 20 axes and 300 styles.
+priv const MOST_AXES: u64 = 64
+priv const MOST_STYLES: u64 = 1024
+priv const MOST_REGIONS: u64 = 4096
+priv const MOST_NAMES: u64 = 4096
+/// The spread of the numbers -1 to 1 in a font file.
+priv const UNIT: f64 = 16384.0
+
+/// Finds the axes of a TrueType font. None for a font that has just one style.
+pub fn Vary.parse(d: [u8], base: u64) -> Option<Vary> {
+    let fvar = whole_table(d, base, "fvar")
+    let (moves, size) = table_span(d, base, "gvar")
+    if fvar == 0 || whole_table(d, base, "gvar") == 0 { return .None }
+    let count = u16_at(d, fvar + 8)
+    if count == 0 || count > MOST_AXES || u16_at(d, fvar + 10) < 20 { return .None }
+    if u16_at(d, moves) != 1 || u16_at(d, moves + 4) != count || u16_at(d, moves + 6) > MOST_REGIONS { return .None }
+    let axes: Vec<Dial> = []
+    for i in 0..count {
+        let at = fvar + u16_at(d, fvar + 4) + i * u16_at(d, fvar + 10)
+        let a = Dial { tag: u32_at(d, at), low: fixed_at(d, at + 4), usual: fixed_at(d, at + 8), high: fixed_at(d, at + 12) }
+        if a.low > a.usual || a.usual > a.high { return .None }
+        axes.push(a)
+    }
+    .Some(Vary {
+        axes: move axes, at: [0.0 for _ in 0..count], moved: false, name: "", exact: true,
+        moves, end: moves + size, shared: [], widths: .None, width_map: 0, kerns: .None,
+    })
+}
+
+priv fn fixed_at(d: [u8], at: u64) -> f64 { signed(u32_at(d, at), 4294967296) / 65536.0 }
+priv fn unit_at(d: [u8], at: u64) -> f64 { i16_at(d, at) / UNIT }
+
+/// How strongly something counts at `c` that is full at `peak` and gone at `from` and `to`.
+priv fn tent(c: f64, from: f64, peak: f64, to: f64) -> f64 {
+    if peak == 0.0 || c == peak || from > peak || peak > to || (from < 0.0 && to > 0.0) { return 1.0 }
+    if c <= from || c >= to { return 0.0 }
+    if c < peak { (c - from) / (peak - from) } else { (to - c) / (to - peak) }
+}
+
+/// The same for a place on all axes. `edges` has the starts and then the ends, or is 0 for the usual ones.
+priv fn Vary.strength(v: Vary, d: [u8], peaks: u64, edges: u64) -> f64 {
+    let k: f64 = 1.0
+    let n = v.at.len()
+    for i in 0..n {
+        let peak = unit_at(d, peaks + i * 2)
+        let from = if edges > 0 { unit_at(d, edges + i * 2) } else { std.num.min<f64>(peak, 0.0) }
+        let to = if edges > 0 { unit_at(d, edges + (n + i) * 2) } else { std.num.max<f64>(peak, 0.0) }
+        k *= tent(v.at[i], from, peak, to)
+        if k == 0.0 { break }
+    }
+    k
+}
+
+/// Goes to a place given in the units of the axes.
+priv fn Vary.go(mut v: Vary, d: [u8], base: u64, goal: [f64]) {
+    let bends = whole_table(d, base, "avar")
+    if u16_at(d, bends + 6) != v.axes.len() { bends = 0 }
+    let list = bends + 8
+    v.moved = false
+    for i in 0..v.axes.len() {
+        let a = v.axes[i]
+        let want = std.num.clamp<f64>(goal[i], a.low, a.high)
+        let c: f64 = if want < a.usual { (want - a.usual) / (a.usual - a.low) } else if want > a.usual { (want - a.usual) / (a.high - a.usual) } else { 0.0 }
+        if bends > 0 {
+            c = bent(d, list, c)
+            list += 2 + u16_at(d, list) * 4
+        }
+        v.at[i] = std.f64.floor(std.num.clamp<f64>(c, -1.0, 1.0) * UNIT + 0.5) / UNIT
+        if v.at[i] != 0.0 { v.moved = true }
+    }
+    if !v.moved { return }
+    let peaks = v.moves + u32_at(d, v.moves + 8)
+    let shared: Vec<f64> = [v.strength(d, peaks + i * v.at.len() * 2, 0) for i in 0..u16_at(d, v.moves + 6)]
+    v.shared = move shared
+    let hvar = whole_table(d, base, "HVAR")
+    if hvar > 0 && u16_at(d, hvar) == 1 {
+        v.widths = v.store(d, hvar, u32_at(d, hvar + 4))
+        v.width_map = if u32_at(d, hvar + 8) > 0 { hvar + u32_at(d, hvar + 8) } else { 0 }
+    }
+    let gdef = whole_table(d, base, "GDEF")
+    if gdef > 0 && u32_at(d, gdef) >= 0x10003 { v.kerns = v.store(d, gdef, u32_at(d, gdef + 14)) }
+}
+
+/// Bends a place on an axis by the list at `at`, which pairs places before and after.
+priv fn bent(d: [u8], at: u64, c: f64) -> f64 {
+    let n = u16_at(d, at)
+    if n < 2 { return c }
+    for i in 0..n {
+        let x = unit_at(d, at + 2 + i * 4)
+        let y = unit_at(d, at + 4 + i * 4)
+        if c > x { continue }
+        if i == 0 || c == x { return y }
+        let x0 = unit_at(d, at + i * 4 - 2)
+        let y0 = unit_at(d, at + i * 4)
+        return if x > x0 { y0 + (y - y0) * (c - x0) / (x - x0) } else { y }
+    }
+    unit_at(d, at + n * 4)
+}
+
+/// The list of changes at `offset` in a table, or None when it does not fit the font.
+priv fn Vary.store(v: Vary, d: [u8], table: u64, offset: u64) -> Option<Store> {
+    let at = table + offset
+    if offset == 0 || u16_at(d, at) != 1 { return .None }
+    let list = at + u32_at(d, at + 2)
+    let n = v.at.len()
+    let count = u16_at(d, list + 2)
+    if u16_at(d, list) != n || count > MOST_REGIONS || list + 4 + count * n * 6 > d.len() { return .None }
+    let regions: Vec<f64> = []
+    for r in 0..count {
+        let k: f64 = 1.0
+        for i in 0..n {
+            let one = list + 4 + (r * n + i) * 6
+            k *= tent(v.at[i], unit_at(d, one), unit_at(d, one + 2), unit_at(d, one + 4))
+        }
+        regions.push(k)
+    }
+    .Some(Store { at, regions: move regions })
+}
+
+/// The change with number `inner` in part `outer`, or 0 when there is none.
+priv fn Store.change(s: Store, d: [u8], outer: u64, inner: u64, mut work: Budget) -> f64 {
+    if outer >= u16_at(d, s.at + 6) { return 0.0 }
+    let part = s.at + u32_at(d, s.at + 8 + outer * 4)
+    let flags = u16_at(d, part + 2)
+    let regions = u16_at(d, part + 4)
+    // The first few numbers of a row are twice as long as the others.
+    let long = flags % 32768
+    let size: u64 = if flags >= 32768 { 2 } else { 1 }
+    if inner >= u16_at(d, part) || long > regions || regions > s.regions.len() || !work.take(regions) { return 0.0 }
+    let at = part + 6 + regions * 2 + inner * (regions + long) * size
+    if at + (regions + long) * size > d.len() { return 0.0 }
+    let sum: f64 = 0.0
+    for i in 0..regions {
+        let bytes = if i < long { size * 2 } else { size }
+        let k = u16_at(d, part + 6 + i * 2)
+        if k < s.regions.len() { sum += s.regions[k] * number_of(d, at, bytes) }
+        at += bytes
+    }
+    sum
+}
+
+/// A whole number of 1, 2 or 4 bytes that may be negative.
+priv fn number_of(d: [u8], at: u64, bytes: u64) -> f64 {
+    if bytes == 1 { signed(u8_at(d, at), 256) } else if bytes == 2 { i16_at(d, at) } else { signed(u32_at(d, at), 4294967296) }
+}
+
+/// What the chosen place adds to a kerning value, whose list of changes `at` names.
+pub fn Vary.kern_change(v: Vary, d: [u8], at: u64, mut work: Budget) -> f64 {
+    if !v.moved || u16_at(d, at + 4) != 0x8000 { return 0.0 }
+    if v.kerns is .Some(s) { s.change(d, u16_at(d, at), u16_at(d, at + 2), mut work) } else { 0.0 }
+}
+
+/// What the chosen place adds to a glyph's width. None when only its points can tell.
+pub fn Vary.width_change(v: Vary, d: [u8], glyph: u64, mut work: Budget) -> Option<f64> {
+    let .Some(s) = v.widths else { return .None }
+    if v.width_map == 0 { return .Some(s.change(d, 0, glyph, mut work)) }
+    let form = u8_at(d, v.width_map + 1)
+    let wide = u8_at(d, v.width_map) == 1
+    let count = if wide { u32_at(d, v.width_map + 2) } else { u16_at(d, v.width_map + 2) }
+    if count == 0 { return .Some(0.0) }
+    let bytes = form / 16 % 4 + 1
+    let i = std.num.min<u64>(glyph, count - 1)
+    let entry = number_at(d, v.width_map + (if wide { 6 } else { 4 }) + i * bytes, bytes)
+    let split: u64 = 2
+    for _ in 0..form % 16 { split *= 2 }
+    .Some(s.change(d, entry / split, entry % split, mut work))
+}
+
+// Points.
+
+/// Which points a list of moves is for.
+priv struct Picks { all: bool, list: Vec<u64> }
+
+/// Reads point numbers, stored as steps from one to the next. None when they go past `end`.
+priv fn picks_at(d: [u8], mut at: u64, end: u64) -> Option<Picks> {
+    let count = u8_at(d, at)
+    at += 1
+    if count >= 128 { count = (count - 128) * 256 + u8_at(d, at); at += 1 }
+    let list: Vec<u64> = []
+    let point: u64 = 0
+    while list.len() < count {
+        let run = u8_at(d, at)
+        at += 1
+        let size: u64 = if run >= 128 { 2 } else { 1 }
+        for _ in 0..run % 128 + 1 {
+            if at + size > end || list.len() == count { return .None }
+            point += number_at(d, at, size)
+            at += size
+            list.push(point)
+        }
+    }
+    if at > end { .None } else { .Some(Picks { all: count == 0, list: move list }) }
+}
+
+/// Reads `count` moves into `out`. False when they go past `end`.
+priv fn steps_at(d: [u8], mut at: u64, end: u64, count: u64, mut out: Vec<f64>) -> bool {
+    out.clear()
+    while out.len() < count {
+        if at >= end { return false }
+        let run = u8_at(d, at)
+        at += 1
+        let n = run % 64 + 1
+        let kind = run / 64
+        let size: u64 = if kind == 0 { 1 } else if kind == 1 { 2 } else if kind == 2 { 0 } else { 4 }
+        if out.len() + n > count || at + n * size > end { return false }
+        for _ in 0..n {
+            out.push(if size == 0 { 0.0 } else { number_of(d, at, size) })
+            at += size
+        }
+    }
+    true
+}
+
+/// How far the chosen place moves a glyph's points. After its own points come four for its
+/// measures, the first of them its left edge and the second its right edge. `ends` says where each
+/// contour ends, or is empty when points do not pull others along. None when nothing moves or the
+/// data is damaged.
+pub fn Vary.shifts(v: Vary, d: [u8], glyph: u64, dots: [Dot], ends: [u64], count: u64, mut work: Budget) -> Option<Vec<Dot>> {
+    if !v.moved || glyph >= u16_at(d, v.moves + 12) { return .None }
+    let long = u16_at(d, v.moves + 14) % 2 == 1
+    let slot = v.moves + 20 + glyph * (if long { 4 } else { 2 })
+    let from = if long { u32_at(d, slot) } else { u16_at(d, slot) * 2 }
+    let to = if long { u32_at(d, slot + 4) } else { u16_at(d, slot + 2) * 2 }
+    let data = v.moves + u32_at(d, v.moves + 16)
+    let end = data + to
+    if from >= to || end > v.end { return .None }
+    let total = count + 4
+    let sum: Vec<Dot> = [Dot { x: 0.0, y: 0.0, on: false } for _ in 0..total]
+    let own: Vec<Dot> = []
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    let head = data + from + 4
+    let at = data + from + u16_at(d, data + from + 2)
+    let sets = u16_at(d, data + from)
+    let common = Picks { all: true, list: [] }
+    if sets >= 32768 { common = picks_at(d, mut at, end) ?? return .None }
+    let n = v.at.len()
+    for _ in 0..sets % 4096 {
+        let flags = u16_at(d, head + 2)
+        let next = at + u16_at(d, head)
+        if next > end || !work.take(n + 4) { return .None }
+        let peaks: u64 = 0
+        head += 4
+        if flags >= 32768 { peaks = head; head += n * 2 }
+        let edges: u64 = 0
+        if flags / 16384 % 2 == 1 { edges = head; head += n * 4 }
+        if peaks == 0 && flags % 4096 >= v.shared.len() { return .None }
+        let k = if peaks == 0 && edges == 0 { v.shared[flags % 4096] } else {
+            v.strength(d, if peaks > 0 { peaks } else { v.moves + u32_at(d, v.moves + 8) + flags % 4096 * n * 2 }, edges)
+        }
+        if k == 0.0 { at = next; continue }
+        if !work.take(total * 4) { return .None }
+        let given: Option<Picks> = .None
+        if flags / 8192 % 2 == 1 { given = .Some(picks_at(d, mut at, next) ?? return .None) }
+        let picks = given ?? Picks { all: common.all, list: common.list.clone() }
+        let many = if picks.all { total } else { picks.list.len() }
+        if !steps_at(d, mut at, next, many, mut xs) || !steps_at(d, mut at, next, many, mut ys) { return .None }
+        if picks.all {
+            for i in 0..total { sum[i].x += xs[i] * k; sum[i].y += ys[i] * k }
+        } else {
+            own.clear()
+            for _ in 0..total { own.push(Dot { x: 0.0, y: 0.0, on: false }) }
+            for i in 0..many {
+                let p = picks.list[i]
+                if p < total { own[p] = Dot { x: xs[i], y: ys[i], on: true } }
+            }
+            pull(dots, ends, mut own)
+            for i in 0..total { sum[i].x += own[i].x * k; sum[i].y += own[i].y * k }
+        }
+        at = next
+    }
+    .Some(move sum)
+}
+
+/// Moves the points that have no move of their own (`on` is false) along with their neighbors.
+priv fn pull(dots: [Dot], ends: [u64], mut own: Vec<Dot>) {
+    let first: u64 = 0
+    for end in ends {
+        if end > dots.len() || end < first { return }
+        let start = first
+        while start < end && !own[start].on { start += 1 }
+        if start < end {
+            // From one moved point to the next, and around from the last to the first.
+            let a = start
+            let count = end - first
+            for i in 1..=count {
+                let b = first + (start - first + i) % count
+                if !own[b].on { continue }
+                let p = first + (a - first + 1) % count
+                while p != b {
+                    own[p].x = between(dots[p].x, dots[a].x, dots[b].x, own[a].x, own[b].x)
+                    own[p].y = between(dots[p].y, dots[a].y, dots[b].y, own[a].y, own[b].y)
+                    p = first + (p - first + 1) % count
+                }
+                a = b
+            }
+        }
+        first = end
+    }
+}
+
+/// The move of a point at `c`, between points at `a` and `b` that move by `da` and `db`.
+priv fn between(c: f64, a: f64, b: f64, da: f64, db: f64) -> f64 {
+    if a == b { return if da == db { da } else { 0.0 } }
+    if a > b { return between(c, b, a, db, da) }
+    if c <= a { da } else if c >= b { db } else { da + (db - da) * (c - a) / (b - a) }
+}
+
+// Styles.
+
+/// What a style's name asks for. `rest` is the part that says nothing known.
+priv struct Wish { weight: Option<f64>, width: Option<f64>, slant: bool, rest: str }
+
+/// Longer names come first, since they contain the others.
+priv const WEIGHTS: [(str, f64); 23] = [
+    ("extrablack", 950.0), ("ultrablack", 950.0), ("extralight", 200.0), ("ultralight", 200.0),
+    ("extrabold", 800.0), ("ultrabold", 800.0), ("semilight", 350.0), ("demilight", 350.0),
+    ("semibold", 600.0), ("demibold", 600.0), ("hairline", 100.0), ("regular", 400.0),
+    ("medium", 500.0), ("normal", 400.0), ("black", 900.0), ("heavy", 900.0), ("light", 300.0), ("roman", 400.0),
+    ("thin", 100.0), ("bold", 700.0), ("book", 400.0), ("demi", 600.0), ("plain", 400.0),
+]
+priv const WIDTHS: [(str, f64); 18] = [
+    ("ultracondensed", 50.0), ("extracondensed", 62.5), ("semicondensed", 87.5), ("condensed", 75.0),
+    ("ultraexpanded", 200.0), ("extraexpanded", 150.0), ("semiexpanded", 112.5), ("expanded", 125.0),
+    ("ultraextended", 200.0), ("extraextended", 150.0), ("semiextended", 112.5), ("extended", 125.0),
+    ("extranarrow", 62.5), ("seminarrow", 87.5), ("narrow", 75.0), ("compressed", 62.5), ("cond", 75.0), ("wide", 125.0),
+]
+priv const SLANTS: [str; 4] = ["italic", "oblique", "slanted", "ital"]
+
+/// Letters and digits only, in lower case, so that `Semi Bold` and `SemiBold` are the same.
+priv fn squash(text: str) -> str {
+    let out = ""
+    for c in text.lower().chars() { if c > 127u32 || (c >= 97u32 && c <= 122u32) || (c >= 48u32 && c <= 57u32) { out.push(std.text.from_scalar(c)) } }
+    out
+}
+
+priv fn wish_of(style: str) -> Wish {
+    let w = Wish { weight: .None, width: .None, slant: false, rest: squash(style) }
+    for s in SLANTS { if w.rest.contains(s) { w.slant = true; w.rest = w.rest.replace(s, "") } }
+    for (name, value) in WIDTHS { if w.rest.contains(name) { w.width = .Some(value); w.rest = w.rest.replace(name, "") } }
+    for (name, value) in WEIGHTS {
+        if !w.rest.contains(name) { continue }
+        // `Regular` next to another weight only means upright.
+        if w.weight is .None || value != 400.0 { w.weight = .Some(value) }
+        w.rest = w.rest.replace(name, "")
+    }
+    w
+}
+
+/// The weight in a font entry: a number or a name.
+priv fn weight_of(text: str) -> Option<f64> {
+    let n = std.num.parse_u64(text.trim()) catch { _ => return wish_of(text).weight }
+    if n >= 1 && n <= 1000 { .Some(n.to_f64()) } else { .None }
+}
+
+/// The style that a font's full name ends with, as in `Inter-SemiBoldItalic`.
+priv fn style_in(name: str, family: str) -> str {
+    if name.contains("-") { return name[(name.rfind("-") ?? 0) + 1..name.len()].clone() }
+    let all = squash(name)
+    let start = squash(family)
+    if start != "" && all.starts_with(start) { all[start.len()..all.len()].clone() } else { "" }
+}
+
+/// The style a font entry asks for. Like in a browser, `fWeight` wins over the style's name, and the
+/// font's full name only counts when the style says nothing.
+priv fn FontRef.wanted(f: FontRef) -> (str, Wish) {
+    let style = f.style.clone()
+    let wish = wish_of(style)
+    if wish.weight is .None && wish.width is .None && !wish.slant {
+        let other = style_in(f.name, f.family)
+        let more = wish_of(other)
+        if more.weight is .Some(_) || more.width is .Some(_) || more.slant { style = move other; wish = move more }
+    }
+    if weight_of(f.weight) is .Some(w) { wish.weight = .Some(w) }
+    (move style, move wish)
+}
+
+/// Whether the style asked for leans, as italics do.
+pub fn FontRef.leans(f: FontRef) -> bool {
+    let (_, wish) = f.wanted()
+    wish.slant
+}
+
+/// Whether the entry names no style at all.
+pub fn FontRef.asks_default(f: FontRef) -> bool { f.style == "" && f.weight == "" && style_in(f.name, f.family) == "" }
+
+priv fn tag_of(name: str) -> u64 { u32_at(std.bytes.of_str(name), 0) }
+
+/// Turns a variable font to the style that the entry asks for. Other fonts stay as they are.
+pub fn Font.turn_to(mut f: Font, entry: FontRef) {
+    let v = f.vary.clone() ?? return
+    let (style, wish) = entry.wanted()
+    let d = f.data.view_of()
+    let goal: Vec<f64> = [a.usual for a in v.axes]
+    v.exact = v.aim(wish, own_style(d, f.base), mut goal)
+    let still = true
+    for i in 0..goal.len() { if goal[i] != v.axes[i].usual { still = false } }
+    if !still || !v.exact {
+        if v.style_called(d, f.base, style) is .Some(places) {
+            let heavy = weight_of(entry.weight)
+            goal = move places
+            v.exact = true
+            if heavy is .Some(w) { v.exact = v.set_weight(w, mut goal) }
+        }
+    }
+    v.go(d, f.base, goal)
+    v.name = v.called(d, f.base, goal)
+    f.vary = .Some(move v)
+}
+
+/// The weight and width of a font's default style, and whether it leans.
+priv fn own_style(d: [u8], base: u64) -> (f64, f64, bool) {
+    let widths: [f64; 9] = [50.0, 62.5, 75.0, 87.5, 100.0, 112.5, 125.0, 150.0, 200.0]
+    let os2 = whole_table(d, base, "OS/2")
+    let head = table_at(d, base, "head")
+    let class = std.num.clamp<u64>(u16_at(d, os2 + 6), 1, 9)
+    if os2 == 0 { return (400.0, 100.0, u16_at(d, head + 44) / 2 % 2 == 1) }
+    (u16_at(d, os2 + 4).to_f64(), widths[class - 1], u16_at(d, head + 44) / 2 % 2 == 1)
+}
+
+/// Sets the axes a wish is about, and says whether they reach it.
+priv fn Vary.aim(v: Vary, wish: Wish, own: (f64, f64, bool), mut goal: Vec<f64>) -> bool {
+    let (weight, width, leans) = own
+    let ok = wish.rest == ""
+    let has_weight = false
+    for i in 0..v.axes.len() {
+        let a = v.axes[i]
+        if a.tag == tag_of("wght") { has_weight = true }
+        if a.tag == tag_of("wdth") && a.high > 10.0 {
+            width = wish.width ?? 100.0
+            goal[i] = std.num.clamp<f64>(width, a.low, a.high)
+            width = goal[i]
+        }
+        if a.tag == tag_of("ital") { goal[i] = if wish.slant { a.high } else { std.num.clamp<f64>(0.0, a.low, a.high) }; leans = goal[i] > 0.0 }
+        if a.tag == tag_of("slnt") && !leans {
+            // Leaning to the right counts as negative.
+            goal[i] = if !wish.slant { std.num.clamp<f64>(0.0, a.low, a.high) } else if a.low < 0.0 { a.low } else { a.high }
+            leans = goal[i] != 0.0
+        }
+    }
+    let reached = if has_weight { v.set_weight(wish.weight ?? 400.0, mut goal) } else { weight == (wish.weight ?? 400.0) }
+    ok && reached && width == (wish.width ?? 100.0) && leans == wish.slant
+}
+
+priv fn Vary.set_weight(v: Vary, weight: f64, mut goal: Vec<f64>) -> bool {
+    for i in 0..v.axes.len() {
+        let a = v.axes[i]
+        // A few old fonts count weights around 1, not up to 1000.
+        if a.tag != tag_of("wght") || a.high <= 10.0 { continue }
+        goal[i] = std.num.clamp<f64>(weight, a.low, a.high)
+        return goal[i] == weight
+    }
+    false
+}
+
+/// Where the styles that a font names itself are: the first, the size of each, and how many.
+priv fn Vary.styles(v: Vary, d: [u8], base: u64) -> (u64, u64, u64) {
+    let fvar = whole_table(d, base, "fvar")
+    let first = fvar + u16_at(d, fvar + 4) + v.axes.len() * u16_at(d, fvar + 10)
+    let size = u16_at(d, fvar + 14)
+    let count = u16_at(d, fvar + 12)
+    if size < 4 + v.axes.len() * 4 || count > MOST_STYLES || first + size * count > d.len() { (0, 0, 0) } else { (first, size, count) }
+}
+
+/// The place of the style with this name.
+priv fn Vary.style_called(v: Vary, d: [u8], base: u64, name: str) -> Option<Vec<f64>> {
+    let want = squash(name)
+    if want == "" { return .None }
+    let (first, size, count) = v.styles(d, base)
+    for i in 0..count {
+        let at = first + i * size
+        if squash(name_at(d, base, u16_at(d, at))) == want { return .Some([fixed_at(d, at + 4 + k * 4) for k in 0..v.axes.len()]) }
+    }
+    .None
+}
+
+/// What the font calls a place, or its weight and width when it has no name.
+priv fn Vary.called(v: Vary, d: [u8], base: u64, goal: [f64]) -> str {
+    let (first, size, count) = v.styles(d, base)
+    for i in 0..count {
+        let same = true
+        for k in 0..goal.len() { if fixed_at(d, first + i * size + 4 + k * 4) != goal[k] { same = false } }
+        if !same { continue }
+        let name = name_at(d, base, u16_at(d, first + i * size))
+        if name != "" { return name }
+    }
+    let out = "at"
+    for i in 0..goal.len() {
+        if v.axes[i].tag == tag_of("wght") { out.push(" weight ${number_text(goal[i])}") }
+        if v.axes[i].tag == tag_of("wdth") { out.push(" width ${number_text(goal[i])}") }
+    }
+    if out == "at" { "" } else { out }
+}
+
+/// A text from a font's list of names, in English when it has that.
+priv fn name_at(d: [u8], base: u64, id: u64) -> str {
+    let table = whole_table(d, base, "name")
+    let best = ""
+    let seen = false
+    for i in 0..std.num.min<u64>(u16_at(d, table + 2), MOST_NAMES) {
+        let at = table + 6 + i * 12
+        if table == 0 || u16_at(d, at + 6) != id { continue }
+        let english = u16_at(d, at + 4) == 0x409
+        if seen && !english { continue }
+        seen = true
+        // Macintosh names have one byte for a letter, all others two.
+        let step: u64 = if u16_at(d, at) == 1 { 1 } else { 2 }
+        let text = ""
+        let from = table + u16_at(d, table + 4) + u16_at(d, at + 10)
+        for k in 0..std.num.min<u64>(u16_at(d, at + 8), 128) / step {
+            let c = if step == 1 { u8_at(d, from + k) } else { u16_at(d, from + k * 2) }
+            if c >= 32 && (c < 0xD800 || c > 0xDFFF) { text.push(std.text.from_scalar(c.to_u32())) }
+        }
+        if english { return text }
+        best = move text
+    }
+    best
+}

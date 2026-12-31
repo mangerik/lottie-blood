@@ -171,12 +171,14 @@ priv fn numbers_in(flags: u64, bits: u64) -> u64 {
 }
 
 /// What a subtable adds between two glyphs, in font units, or None when it leaves them to the next.
-priv fn pair_in(d: [u8], at: u64, a: u64, b: u64) -> Option<f64> {
+/// The second number is where a variable font says how that changes, or 0.
+priv fn pair_in(d: [u8], at: u64, a: u64, b: u64) -> Option<(f64, u64)> {
     let i = covered(d, at + u16_at(d, at + 2), a) ?? return .None
     let format = u16_at(d, at)
     let has = u16_at(d, at + 4)
     let size = (numbers_in(has, 16) + numbers_in(u16_at(d, at + 6), 16)) * 2
     let found: u64 = 0
+    let home = at
     if format == 1 {
         if i >= u16_at(d, at + 8) { return .None }
         let set = at + u16_at(d, at + 10 + i * 2)
@@ -185,6 +187,7 @@ priv fn pair_in(d: [u8], at: u64, a: u64, b: u64) -> Option<f64> {
         found = set + 2 + k * (size + 2)
         if k >= count || u16_at(d, found) != b { return .None }
         found += 2
+        home = set
     } else if format == 2 {
         let left = class_of(d, at + u16_at(d, at + 8), a)
         let right = class_of(d, at + u16_at(d, at + 10), b)
@@ -195,17 +198,23 @@ priv fn pair_in(d: [u8], at: u64, a: u64, b: u64) -> Option<f64> {
         return .None
     }
     // Only the first glyph's advance matters. It comes after its two offsets.
-    .Some(if (has & 4) != 0 { i16_at(d, found + numbers_in(has, 2) * 2) } else { 0.0 })
+    let change = if (has & 64) != 0 { u16_at(d, found + numbers_in(has, 6) * 2) } else { 0 }
+    .Some((if (has & 4) != 0 { i16_at(d, found + numbers_in(has, 2) * 2) } else { 0.0 }, if change == 0 { 0 } else { home + change }))
 }
 
 /// What to add between two glyphs for a text size of 1. Negative moves them together.
-pub fn Font.kern(f: Font, a: u64, b: u64) -> f64 {
+pub fn Font.kern(f: Font, a: u64, b: u64) -> f64 { f.kern_of(a, b, mut Budget.side()) }
+
+priv fn Font.kern_of(f: Font, a: u64, b: u64, mut work: Budget) -> f64 {
     let d = f.data.view_of()
     let sum: f64 = 0.0
     let done: Option<u64> = .None
     for r in f.shaping.pairs {
         if done is .Some(n) { if n == r.lookup { continue } }
-        if pair_in(d, r.at, a, b) is .Some(v) { sum += v; done = .Some(r.lookup) }
+        let (add, change) = pair_in(d, r.at, a, b) ?? continue
+        sum += add
+        if change != 0 { if f.vary is .Some(v) { sum += v.kern_change(d, change, mut work) } }
+        done = .Some(r.lookup)
     }
     if a > 0xFFFF || b > 0xFFFF { return 0.0 }
     let want = a * 65536 + b
@@ -285,11 +294,12 @@ priv fn shape_text(f: Font, text: str, ligatures: bool) -> Vec<Sign> {
     let list: Vec<Sign> = []
     for c in text.chars() { list.push(Sign { code: c, glyph: if is_break(c) { 0 } else { f.glyph(c) }, width: 0.0, kern: 0.0 }) }
     if ligatures && f.shaping.joins.len() > 0 { list = f.join(move list) }
+    let work = Budget.side()
     let each = f.shaping.pairs.len() + f.shaping.old.len()
     for i in 0..list.len() {
         if is_break(list[i].code) { continue }
-        list[i].width = f.advance(list[i].glyph)
-        if i > 0 && i * each < MOST_TRIES && !is_break(list[i - 1].code) { list[i].kern = f.kern(list[i - 1].glyph, list[i].glyph) }
+        list[i].width = f.width_of(list[i].glyph, mut work)
+        if i > 0 && i * each < MOST_TRIES && !is_break(list[i - 1].code) { list[i].kern = f.kern_of(list[i - 1].glyph, list[i].glyph, mut work) }
     }
     list
 }

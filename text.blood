@@ -75,6 +75,8 @@ pub struct FontRef {
     pub name: str,
     pub family: str,
     pub style: str,
+    /// A number such as 700, or a name. Mostly empty.
+    pub weight: str,
     pub ascent: f64,
     pub file: Option<Font>,
 }
@@ -147,12 +149,13 @@ priv fn Doc.signs(d: Doc, f: FontRef, x: Text, s: TextStyle) -> Vec<Sign> {
         }
     }
     let out: Vec<Sign> = []
+    let work = Budget.side()
     for c in s.text.chars() {
         let sign = Sign { code: c, glyph: 0, width: 0.0, kern: 0.0 }
         if is_break(c) {
         } else if f.file is .Some(font) {
             sign.glyph = font.glyph(c)
-            sign.width = font.advance(sign.glyph)
+            sign.width = font.width_of(sign.glyph, mut work)
         } else if d.char_index(f, c) is .Some(i) {
             sign.width = d.chars[i].w / 100.0
         }
@@ -184,10 +187,12 @@ priv fn Doc.fonts_wanted(d: Doc, list: [Layer], mut out: Vec<str>) {
     }
 }
 
-/// Supplies the font file for the font called `name` in the animation.
+/// Supplies the font file for the font called `name` in the animation. The style that the animation asks
+/// for decides how a variable font looks.
 pub fn Doc.set_font(mut d: Doc, name: str, move bytes: Vec<u8>) -> bool {
     let .Some(font) = Font.parse(move bytes) else { return false }
     let i = d.font_index(name) ?? return false
+    font.turn_to(d.fonts[i])
     if d.fonts[i].ascent == 0.0 { d.fonts[i].ascent = font.ascent * 100.0 }
     d.fonts[i].file = .Some(move font)
     true
@@ -577,7 +582,7 @@ priv fn letter_shapes(d: Doc, f: FontRef, l: Letter, size: f64, t: f64, mut work
     let shapes: Vec<Contour> = []
     let scale = size
     if f.file is .Some(font) {
-        shapes = font.outline(l.glyph)
+        shapes = font.trace(l.glyph, mut work)
     } else if d.char_index(f, l.code) is .Some(i) {
         outlines(d.chars[i].items, t, mut shapes, mut work)
         scale = size / 100.0

@@ -38,17 +38,45 @@ priv fn pixels_of(doc: Doc, frame: u64, opaque: bool) -> Result<Vec<u8>, svg.Err
     }
 }
 
-/// Asks fontconfig for the installed font closest to `f`: its file and its real name. `format` can
-/// ask for more, in fontconfig's own notation.
-priv fn installed(f: FontRef, format: str) -> Option<(str, str)> needs { std.sys.Process } {
+/// A font that fontconfig knows. A `variable` one can turn to any style.
+priv struct Found { path: str, family: str, style: str, variable: bool }
+
+/// Asks fontconfig for the installed font closest to a pattern in its own notation.
+priv fn closest(pattern: str) -> Option<Found> needs { std.sys.Process } {
     let c = std.sys.command("fc-match")
-    for a in ["-f", "%{file}\n%{family[0]} %{style[0]}", "${f.family}:style=${f.style}$format"] { std.sys.arg(mut c, a) }
+    for a in ["-f", "%{file}\n%{family[0]}\n%{variable}\n%{style[0]}\n", pattern.clone()] { std.sys.arg(mut c, a) }
     let out = std.sys.run_bytes(c, 65536) catch { _ => return .None }
     if !(out.status is .Code(0)) { return .None }
     let text = std.text.from_utf8_lossy(out.stdout)
     let lines = text.lines()
-    if lines.len() < 2 { return .None }
-    .Some((lines[0].clone(), lines[1].clone()))
+    if lines.len() < 4 { return .None }
+    .Some(Found { path: lines[0].clone(), family: lines[1].clone(), style: lines[3].clone(), variable: lines[2] == "True" })
+}
+
+/// The installed font closest to `f`. `format` can ask for more, in fontconfig's own notation.
+priv fn installed(f: FontRef, format: str) -> Option<Found> needs { std.sys.Process } {
+    let first = closest("${f.family}:style=${f.style}$format") ?? return .None
+    if f.asks_default() || (first.family == f.family && first.style == f.style) { return .Some(first) }
+    // A variable font can also draw styles between those it has a name for.
+    let slant = if f.leans() { "italic" } else { "roman" }
+    if closest("${f.family}:slant=$slant:variable=true$format") is .Some(v) {
+        if v.variable && v.family == f.family { return .Some(v.clone()) }
+    }
+    .Some(first)
+}
+
+/// What to tell when `found` is not the font that `f` asks for.
+priv fn substitute(f: FontRef, found: Found) -> Option<str> {
+    let style = found.style.clone()
+    let same = found.style == f.style
+    if f.file is .Some(font) {
+        if font.vary is .Some(v) {
+            same = v.exact
+            if v.name != "" { style = v.name.clone() }
+        }
+    }
+    if same && found.family == f.family { return .None }
+    .Some("font ${f.name} is not installed, drawn with ${found.family} $style")
 }
 
 /// Finds a file for every font the text needs: one that was given, else the closest installed one.
@@ -62,13 +90,11 @@ priv fn load_fonts(mut doc: Doc, given: [(str, str)]) needs { std.sys.Fs, std.sy
     for name in doc.missing_fonts() {
         // The closest font may be in a format that cannot be read. TrueType always can.
         for format in ["", ":fontformat=TrueType"] {
-            let found: Option<(str, str)> = if doc.font_index(name) is .Some(i) { installed(doc.fonts[i], format) } else { .None }
-            let .Some(pair) = found else { continue }
-            let (path, real) = pair
-            let bytes = std.sys.Fs.read(path) catch { _ => continue }
+            let i = doc.font_index(name) ?? break
+            let found = installed(doc.fonts[i], format) ?? continue
+            let bytes = std.sys.Fs.read(found.path) catch { _ => continue }
             if !doc.set_font(name, move bytes) { continue }
-            let i = doc.font_index(name) ?? 0
-            if real != "${doc.fonts[i].family} ${doc.fonts[i].style}" { doc.warnings.push("font $name is not installed, drawn with $real") }
+            if substitute(doc.fonts[i], found) is .Some(note) { doc.warnings.push(note) }
             break
         }
         if doc.missing_fonts().any({ n => n == name }) { doc.warnings.push("text in font $name, which was not found. Give it with --font") }
