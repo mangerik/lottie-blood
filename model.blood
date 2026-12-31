@@ -619,9 +619,6 @@ priv fn maybe_prop(o: std.json.Value, key: str, mut c: Ctx) -> Option<Prop> {
 }
 
 priv fn parse_animator(sel: std.json.Value, a: std.json.Value, mut c: Ctx) -> Animator {
-    if int_of(sel, "t", 0) != 0 { warn(mut c, "text selectors driven by expressions") }
-    for key in ["rx", "ry"] { if a.get_view(key) is .Some(_) { warn(mut c, "3D text rotation") } }
-    for key in ["fh", "fs", "fb", "bl"] { if a.get_view(key) is .Some(_) { warn(mut c, "text hue, saturation, brightness or blur") } }
     Animator {
         start: prop_at(sel, "s", mut c, Prop.of(0.0)), end: maybe_prop(sel, "e", mut c),
         offset: prop_at(sel, "o", mut c, Prop.of(0.0)), amount: prop_at(sel, "a", mut c, Prop.of(100.0)),
@@ -632,6 +629,9 @@ priv fn parse_animator(sel: std.json.Value, a: std.json.Value, mut c: Ctx) -> An
         pos: maybe_prop(a, "p", mut c), anchor: maybe_prop(a, "a", mut c), scale: maybe_prop(a, "s", mut c), rot: maybe_prop(a, "r", mut c),
         skew: maybe_prop(a, "sk", mut c), skew_axis: maybe_prop(a, "sa", mut c), opacity: maybe_prop(a, "o", mut c), tracking: maybe_prop(a, "t", mut c),
         fill: maybe_prop(a, "fc", mut c), stroke: maybe_prop(a, "sc", mut c), stroke_width: maybe_prop(a, "sw", mut c),
+        rot_x: maybe_prop(a, "rx", mut c), rot_y: maybe_prop(a, "ry", mut c), blur: maybe_prop(a, "bl", mut c),
+        hue: maybe_prop(a, "fh", mut c), saturation: maybe_prop(a, "fs", mut c), brightness: maybe_prop(a, "fb", mut c),
+        by_script: int_of(sel, "t", 0) != 0, given: [],
     }
 }
 
@@ -647,12 +647,11 @@ priv fn parse_text(o: std.json.Value, mut c: Ctx) -> Text {
         x.script = parse_expression(d, mut c)
     }
     if t.get_view("p") is .Some(p) { if p.get_view("m") is .Some(_) {
-        let last = prop_at(p, "l", mut c, Prop.of(0.0))
-        if last.keys.len() > 0 || last.fixed.any({ v => v != 0.0 }) { warn(mut c, "the last margin of text on a path") }
         x.path = .Some(TextPath {
             mask: std.num.max<i64>(int_of(p, "m", 0), 0).to_u64(),
             first: prop_at(p, "f", mut c, Prop.of(0.0)), reverse: prop_at(p, "r", mut c, Prop.of(0.0)),
             across: prop_at(p, "p", mut c, Prop.of(1.0)), force: prop_at(p, "a", mut c, Prop.of(0.0)),
+            last: prop_at(p, "l", mut c, Prop.of(0.0)),
         })
     } }
     if t.get_view("m") is .Some(m) {

@@ -36,6 +36,8 @@ pub struct Renderer {
     /// perspective, and the flat map closest to it.
     priv lens: Option<Lens>,
     priv near: svg.Transform,
+    /// Where the text layer being drawn is, when it is a 3D layer.
+    priv space: Option<Space>,
     /// Runs expressions, and the copies of layers it writes to.
     priv run: Run,
     priv copies: Vec<CompCopy>,
@@ -44,6 +46,8 @@ pub struct Renderer {
     priv kept: u64,
     /// What the frame being drawn may still cost.
     priv work: Budget,
+    /// Pixels that single letters were blurred over in this frame.
+    priv blurred: u64,
 }
 
 priv struct CompCopy { comp: u64, layers: Vec<Layer> }
@@ -60,7 +64,7 @@ pub fn Renderer.new(w: u64, h: u64) -> Renderer {
         w, h, spare: [],
         raster: svg.raster_scratch_new(w, h), stroke: svg.stroke_scratch_new(),
         path: svg.path_buf_new(256), outline: svg.path_buf_new(256), straight: [],
-        lens: .None, near: svg.tf_identity(), run: Run.new(), copies: [], edits: 0, kept: 0,
+        lens: .None, near: svg.tf_identity(), space: .None, run: Run.new(), copies: [], edits: 0, kept: 0, blurred: 0,
         work: Budget.frame(),
     }
 }
@@ -125,6 +129,7 @@ priv fn Renderer.frame(mut r: Renderer, doc: Doc, frame: f64, mut out: Sheet) fa
     r.look(.None, 0.0, 0.0)
     r.kept = 0
     r.work = Budget.frame()
+    r.blurred = 0
     if doc.scripts.len() > 0 { r.run.start(doc) }
     if r.edits != doc.edits { r.copies.clear(); r.edits = doc.edits }
     let at = Comp { m: r.fit(doc), lens: .None, near: svg.tf_identity(), w: doc.w.to_f64(), h: doc.h.to_f64(), depth: 0 }
@@ -132,7 +137,7 @@ priv fn Renderer.frame(mut r: Renderer, doc: Doc, frame: f64, mut out: Sheet) fa
 }
 
 /// Draws through `lens` from here on. `(x, y)` is a point that sizes are taken at.
-priv fn Renderer.look(mut r: Renderer, lens: Option<Lens>, x: f64, y: f64) {
+pub fn Renderer.look(mut r: Renderer, lens: Option<Lens>, x: f64, y: f64) {
     r.lens = lens
     r.near = if lens is .Some(l) { l.near(x, y) } else { svg.tf_identity() }
 }
@@ -209,8 +214,10 @@ pub fn Renderer.layer(mut r: Renderer, doc: Doc, list: [Layer], i: u64, t: f64, 
     let opacity = std.num.clamp<f64>(l.tr.opacity.num(t) / 100.0, 0.0, 1.0)
     if opacity <= 0.0 { return }
     let m = at.m
+    r.space = .None
     if in_space(list, i) {
         let lens = Lens.of(at.m).mul(lens_of(list, i, t, at.w, at.h))
+        if l.ty == 5 { r.space = .Some(Space.of(list, i, t, at)) }
         if at.lens is .Some(b) { lens = b.mul(lens) }
         if lens.as_flat() is .Some(flat) {
             r.look(.None, 0.0, 0.0)

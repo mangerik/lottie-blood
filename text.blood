@@ -36,6 +36,12 @@ pub struct Animator {
     pub pos: Option<Prop>, pub anchor: Option<Prop>, pub scale: Option<Prop>, pub rot: Option<Prop>,
     pub skew: Option<Prop>, pub skew_axis: Option<Prop>, pub opacity: Option<Prop>, pub tracking: Option<Prop>,
     pub fill: Option<Prop>, pub stroke: Option<Prop>, pub stroke_width: Option<Prop>,
+    pub rot_x: Option<Prop>, pub rot_y: Option<Prop>, pub blur: Option<Prop>,
+    pub hue: Option<Prop>, pub saturation: Option<Prop>, pub brightness: Option<Prop>,
+    /// Whether the expression of `amount` gives every unit its weight, instead of a range.
+    pub by_script: bool,
+    /// What it gave for the frame being drawn: percentages for x, y and z of each unit.
+    pub given: Vec<f64>,
 }
 
 /// Text that runs along one of the layer's masks.
@@ -48,6 +54,9 @@ pub struct TextPath {
     pub across: Prop,
     /// Spreads the letters over the whole path.
     pub force: Prop,
+    /// Where the last letter ends, counted from the end of the path. Only text that is spread over
+    /// the path, centered or on the right uses it.
+    pub last: Prop,
 }
 
 pub struct Text {
@@ -354,6 +363,27 @@ priv fn Animator.weight(a: Animator, index: u64, count: u64, t: f64) -> f64 {
     v * a.amount.num(t) / 100.0
 }
 
+/// The weight along x, y and z. Only an expression can make them differ.
+priv fn Animator.weights(a: Animator, index: u64, count: u64, t: f64) -> [f64; 3] {
+    if a.by_script {
+        let i = index * 3
+        if i + 3 <= a.given.len() { return [a.given[i] / 100.0, a.given[i + 1] / 100.0, a.given[i + 2] / 100.0] }
+        if a.amount.script > 0 { return [1.0, 1.0, 1.0] }
+        let v = a.amount.num(t) / 100.0
+        return [v, v, v]
+    }
+    let v = a.weight(index, count, t)
+    [v, v, v]
+}
+
+/// How many units selector `a` tells apart in the text at `t`.
+pub fn Doc.unit_count(d: Doc, x: Text, a: u64, t: f64) -> u64 {
+    if x.styles.len() == 0 { return 0 }
+    let s = x.styles[x.at(t)]
+    let .Some(which) = d.font_index(s.font) else { return 0 }
+    lay_out(d, d.fonts[which], x, s).units[a]
+}
+
 priv fn toward_color(mut c: Vec<f64>, to: [f64], k: f64) {
     for i in 0..3u64 { if i < c.len() && i < to.len() { c[i] += (to[i] - c[i]) * k } }
 }
@@ -366,7 +396,7 @@ priv fn shift_lines(mut n: Lines, x: Text, s: TextStyle, t: f64) {
     for l in n.letters {
         if l.breaks { continue }
         for a in 0..x.animators.len() {
-            if x.animators[a].tracking is .Some(p) { extra[l.line] += p.num(t) * x.animators[a].weight(l.unit[a], n.units[a], t) * side }
+            if x.animators[a].tracking is .Some(p) { extra[l.line] += p.num(t) * x.animators[a].weights(l.unit[a], n.units[a], t)[0] * side }
         }
     }
     if s.align == 2 {
@@ -446,6 +476,11 @@ pub fn Renderer.text(mut r: Renderer, d: Doc, x: Text, masks: [Mask], t: f64, m:
     let along: f64 = 0.0
     let fresh = true
     let count = n.letters.len()
+    let deep = x.is_deep(t)
+    let in_space = r.space is .Some(_)
+    // Letters in space need an order, and blurred ones a sheet of their own.
+    let gather = (deep && in_space) || x.animators.any { a => a.blur is .Some(_) }
+    let stamps: Vec<Stamp> = []
     for i in 0..count {
         let l = n.letters[i]
         if l.breaks {
@@ -456,7 +491,7 @@ pub fn Renderer.text(mut r: Renderer, d: Doc, x: Text, masks: [Mask], t: f64, m:
             continue
         }
         pen += l.kern
-        let w: Vec<f64> = [x.animators[a].weight(l.unit[a], n.units[a], t) for a in 0..x.animators.len()]
+        let w: Vec<[f64; 3]> = [x.animators[a].weights(l.unit[a], n.units[a], t) for a in 0..x.animators.len()]
         let center = l.span / 2.0 - l.add
         let mid = gx * l.span * 0.005
         let k = svg.tf_translate(-center - mid, -cap)
@@ -467,47 +502,39 @@ pub fn Renderer.text(mut r: Renderer, d: Doc, x: Text, masks: [Mask], t: f64, m:
         let slide: f64 = 0.0
         if track is .Some(k) {
             if x.path is .Some(p) {
-                if fresh { along = p.first.num(t) + (k.long - n.widths[l.line]) * slack }
+                // The last margin counts from the end of the path, so it does not move text that starts at the first.
+                let last = if slack > 0.0 { p.last.num(t) } else { 0.0 }
+                if fresh { along = p.first.num(t) + last + (k.long - n.widths[l.line]) * slack }
                 if fresh || n.letters[i - 1].group != l.group { along += l.kern + l.span / 2.0 }
                 if p.force.num(t) != 0.0 {
                     // The first and the last letter touch the ends.
                     let a = n.letters[0].span / 2.0
                     let b = n.letters[count - 1].span / 2.0
                     let part = if count > 1 { l.group.to_f64() / (count - 1).to_f64() } else { 0.0 }
-                    along = p.first.num(t) + a + (k.long - p.first.num(t) - a - b) * part
+                    along = p.first.num(t) + a + (k.long + p.last.num(t) - p.first.num(t) - a - b) * part
                 }
             }
             fresh = false
         }
-        for a in 0..w.len() {
-            if x.animators[a].pos is .Some(p) { let (px, _) = p.xy(t); slide += px * w[a] }
-            if x.animators[a].anchor is .Some(p) { let (ax, _) = p.xy(t); slide += ax * w[a] }
-            if x.animators[a].tracking is .Some(p) { if pen != 0.0 || s.align != 0 { pen += p.num(t) * w[a] } }
-            if x.animators[a].anchor is .Some(p) { let (ax, ay) = p.xy(t); k = svg.tf_mul(svg.tf_translate(-ax * w[a], -ay * w[a]), k) }
-        }
-        for a in 0..w.len() {
-            if x.animators[a].scale is .Some(p) {
-                let (sx, sy) = p.xy(t)
-                k = svg.tf_mul(svg.tf_scale(1.0 + (sx / 100.0 - 1.0) * w[a], 1.0 + (sy / 100.0 - 1.0) * w[a]), k)
-            }
-        }
+        let soft: (f64, f64) = (0.0, 0.0)
         for a in 0..w.len() {
             let an = x.animators[a]
-            if an.skew is .Some(p) {
-                let axis = if an.skew_axis is .Some(q) { q.num(t) * w[a] } else { 0.0 }
-                k = svg.tf_mul(svg.tf_rotate_deg(axis), k)
-                k = svg.tf_mul(svg.tf_skew_x_deg(-p.num(t) * w[a]), k)
-                k = svg.tf_mul(svg.tf_rotate_deg(-axis), k)
-            }
-            if an.rot is .Some(p) { k = svg.tf_mul(svg.tf_rotate_deg(p.num(t) * w[a]), k) }
-            if an.opacity is .Some(p) { opacity += (p.num(t) / 100.0 * w[a] - opacity) * w[a] }
-            if an.stroke_width is .Some(p) { stroke_width += p.num(t) * w[a] }
-            if an.fill is .Some(p) { toward_color(mut fill, p.at(t), w[a]) }
-            if an.stroke is .Some(p) { toward_color(mut stroke, p.at(t), w[a]) }
+            if an.pos is .Some(p) { let (px, _) = p.xy(t); slide += px * w[a][0] }
+            if an.anchor is .Some(p) { let (ax, _) = p.xy(t); slide += ax * w[a][0] }
+            if an.tracking is .Some(p) { if pen != 0.0 || s.align != 0 { pen += p.num(t) * w[a][0] } }
+            if an.opacity is .Some(p) { opacity += (p.num(t) / 100.0 * w[a][0] - opacity) * w[a][0] }
+            if an.stroke_width is .Some(p) { stroke_width += p.num(t) * w[a][0] }
+            if an.fill is .Some(p) { toward_color(mut fill, p.at(t), w[a][0]) }
+            if an.stroke is .Some(p) { toward_color(mut stroke, p.at(t), w[a][0]) }
+            an.recolor(mut fill, w[a][0], t)
+            if an.blur is .Some(p) { let (bx, by) = p.xy(t); soft = (soft.0 + bx * w[a][0], soft.1 + by * w[a][1]) }
         }
-        for a in 0..w.len() {
-            // Along a path, `slide` has moved the letter sideways already.
-            if x.animators[a].pos is .Some(p) { let (px, py) = p.xy(t); k = svg.tf_mul(svg.tf_translate(if on_path { 0.0 } else { px * w[a] }, py * w[a]), k) }
+        let place = Plane.flat()
+        if deep {
+            place.shift(-center - mid, -cap, 0.0)
+            x.move_deep(w, on_path, t, mut place)
+        } else {
+            x.move_flat(w, on_path, t, mut k)
         }
         let left = pen + center + mid
         let top = down + cap - s.rise
@@ -519,17 +546,28 @@ pub fn Renderer.text(mut r: Renderer, d: Doc, x: Text, masks: [Mask], t: f64, m:
         }
         if track is .Some(way) {
             let (px, py, turn) = way.point(along + mid + slide)
+            if x.path is .Some(p) { if p.across.num(t) == 0.0 { turn = 0.0 } }
             k = svg.tf_mul(svg.tf_translate(0.0, down + cap - s.rise), k)
-            if x.path is .Some(p) { if p.across.num(t) != 0.0 { k = svg.tf_mul(svg.tf_rotate_deg(turn), k) } }
+            if turn != 0.0 { k = svg.tf_mul(svg.tf_rotate_deg(turn), k) }
             k = svg.tf_mul(svg.tf_translate(px, py), k)
-            for a in 0..w.len() { if x.animators[a].tracking is .Some(p) { along += p.num(t) * w[a] } }
+            place.shift(0.0, down + cap - s.rise, 0.0)
+            place.turn_z(turn)
+            place.shift(px, py, 0.0)
+            for a in 0..w.len() { if x.animators[a].tracking is .Some(p) { along += p.num(t) * w[a][0] } }
             if i + 1 < count && n.letters[i + 1].group != l.group { along += l.span / 2.0 + gap + (if x.group == 2 || x.group == 3 { l.width } else { 0.0 }) }
         } else {
             k = svg.tf_mul(svg.tf_translate(left, top), k)
+            place.shift(left, top, 0.0)
         }
         pen += l.width + gap
-        if opacity > 0.0 { r.letter(d, f, l, n.size, svg.tf_mul(m, k), fill, stroke, stroke_width, opacity, t, mut out)? }
+        if opacity > 0.0 {
+            // On a 2D layer, depth only shows in how letters narrow.
+            if deep && !in_space { k = place.as_flat() }
+            if !gather { r.letter(d, f, l, n.size, svg.tf_mul(m, k), fill, stroke, stroke_width, opacity, t, mut out)?; continue }
+            stamps.push(Stamp { letter: i, m: svg.tf_mul(m, k), place: if deep && in_space { .Some(place) } else { .None }, fill: move fill, stroke: move stroke, width: stroke_width, opacity, blur: soft })
+        }
     }
+    if stamps.len() > 0 { r.sheaf(d, Sheaf { font: which, size: n.size, t, letters: n.letters.clone(), stamps: move stamps }, m, mut out)? }
 }
 
 /// What it takes to lay out a text and move its letters.
@@ -580,7 +618,7 @@ pub fn Doc.measure_text(d: Doc, x: Text, t: f64, mut work: Budget) -> (f64, f64,
     if b.valid { (b.min_x, b.min_y, b.max_x, b.max_y) } else { (0.0, 0.0, 0.0, 0.0) }
 }
 
-priv fn Renderer.letter(mut r: Renderer, d: Doc, f: FontRef, l: Letter, size: f64, m: svg.Transform, fill: [f64], stroke: [f64], width: f64, opacity: f64, t: f64, mut out: Sheet) fails { svg.Error } {
+pub fn Renderer.letter(mut r: Renderer, d: Doc, f: FontRef, l: Letter, size: f64, m: svg.Transform, fill: [f64], stroke: [f64], width: f64, opacity: f64, t: f64, mut out: Sheet) fails { svg.Error } {
     let shapes = letter_shapes(d, f, l, size, t, mut r.work)
     if shapes.len() == 0 { return }
     let lined = stroke.len() >= 3 && width > 0.0

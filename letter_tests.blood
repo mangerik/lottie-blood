@@ -1,0 +1,187 @@
+namespace lottie
+
+/// An animator that changes every letter by `what` all the way.
+priv fn fully(what: str) -> str { r#"{"s":{"b":1,"sh":1,"s":{"k":0},"e":{"k":100},"r":1,"a":{"k":100}},"a":{WHAT}}"#.replace("WHAT", what) }
+
+/// One that changes them as much as the expression `script` says.
+priv fn by_expression(script: str, what: str) -> str { r#"{"s":{"t":1,"b":1,"a":{"k":100,"x":"SCRIPT"}},"a":{WHAT}}"#.replace("WHAT", what).replace("SCRIPT", script) }
+
+/// The text as a 3D layer turned by `turn`, with `others` below it, seen by a camera or not.
+priv fn text_in_space(style: str, moves: str, turn: str, eye: bool, others: str) -> str {
+    text_file(style, moves).replace(r#"{"ty":5,"ind":1,"ip":0,"op":10,"st":0,"ks":{"#, r#"EYE{"ty":5,"ddd":1,"ind":1,"ip":0,"op":10,"st":0,"ks":{"ry":{"k":TURN},"rz":{"k":0},"#)
+        .replace("EYE", if eye { EYE } else { "" }).replace("TURN", turn).replace("]}}]}", "]}}$others]}")
+}
+
+/// The fill of the first letter after `what`.
+priv fn tinted(color: [f64], what: str, k: f64) -> Vec<f64> fails { Error } {
+    let c = color.to_vec()
+    parse(text_file(r#""t":"a","j":0"#, fully(what)))?.layers[0].text.animators[0].recolor(mut c, k, 0.0)
+    c
+}
+priv fn is_color(c: [f64], r: f64, g: f64, b: f64) -> bool { c.len() == 3 && near(c[0], r) && near(c[1], g) && near(c[2], b) }
+
+test "hue goes round, and saturation and brightness stop at their ends" {
+    assert is_color(tinted([1.0, 0.0, 0.0], r#""fh":{"k":120}"#, 1.0)?, 0.0, 1.0, 0.0)
+    assert is_color(tinted([1.0, 0.0, 0.0], r#""fh":{"k":-240}"#, 0.5)?, 0.0, 0.0, 1.0)
+    assert is_color(tinted([1.0, 0.0, 0.0], r#""fh":{"k":720}"#, 1.0)?, 1.0, 0.0, 0.0)
+    assert is_color(tinted([1.0, 0.5, 0.5], r#""fs":{"k":90}"#, 1.0)?, 1.0, 0.0, 0.0)
+    assert is_color(tinted([1.0, 0.0, 0.0], r#""fs":{"k":-100}"#, 0.5)?, 1.0, 0.5, 0.5)
+    assert is_color(tinted([0.2, 0.4, 0.1], r#""fb":{"k":100}"#, 1.0)?, 0.5, 1.0, 0.25)
+    assert is_color(tinted([0.2, 0.4, 0.1], r#""fb":{"k":-100}"#, 1.0)?, 0.0, 0.0, 0.0)
+    // Grey has no hue, so it stays grey until it gets some color, which is then red.
+    assert is_color(tinted([0.5, 0.5, 0.5], r#""fh":{"k":90}"#, 1.0)?, 0.5, 0.5, 0.5)
+    assert is_color(tinted([0.5, 0.5, 0.5], r#""fs":{"k":100}"#, 1.0)?, 0.5, 0.0, 0.0)
+    for bad in ["1e308", "-1e308", "1e-300"] {
+        for key in ["fh", "fs", "fb"] { let _ = first_frame(text_file(r#""t":"ab","j":0"#, fully("\"$key\":{\"k\":$bad}")), 0.0)? }
+    }
+}
+
+test "finished features give no warning" {
+    let all = r#""rx":{"k":1},"ry":{"k":1},"bl":{"k":[1,1]},"fh":{"k":1},"fs":{"k":1},"fb":{"k":1}"#
+    assert parse(text_file(r#""t":"ab","j":0"#, "${fully(all)},${by_expression("textIndex", all)}"))?.warnings.len() == 0
+}
+
+test "letters of a flat layer turn without perspective" {
+    // Half as high, and the bottom stays on the line.
+    let c = first_frame(text_file(r#""t":"ab","j":0"#, fully(r#""rx":{"k":60}"#)), 0.0)?
+    assert pixel(c, 2, 18) == IS_RED && pixel(c, 12, 18) == IS_RED
+    assert pixel(c, 2, 16) == 0u32
+    // Around their middle, half as wide: from 3.75 to 6.25 becomes 2.5 to 5 around 5.
+    let d = first_frame(text_file(r#""t":"ab","j":0"#, fully(r#""ry":{"k":60}"#)), 0.0)?
+    assert pixel(d, 1, 17) == 0u32 && pixel(d, 3, 17) == IS_RED && pixel(d, 4, 17) == IS_RED
+}
+
+test "a turn of nothing changes nothing, on a line and on a path" {
+    let moves = r#""a":{"k":[1,2]},"p":{"k":[3,-4]},"r":{"k":30},"s":{"k":[150,80]},"sk":{"k":10},"sa":{"k":20},"t":{"k":2}"#
+    for source in [text_file(r#""t":"ab b","j":2"#, fully(moves)), on_path(r#""t":"ab b","j":0"#, r#""p":{"k":1}"#).replace(r#""a":[]"#, "\"a\":[${fully(moves)}]")] {
+        let flat = first_frame(source, 0.0)?
+        let deep = first_frame(source.replace(r#""sk":"#, r#""rx":{"k":0},"ry":{"k":0},"sk":"#), 0.0)?
+        for y in 0..flat.height { for x in 0..flat.width { for s in [0u32, 24u32] {
+            assert std.f64.abs((pixel(flat, x, y) >> s & 255u32).to_f64() - (pixel(deep, x, y) >> s & 255u32).to_f64()) <= 2.0
+        } } }
+    }
+}
+
+test "a camera sees letters nearer or farther by themselves" {
+    let whole = first_frame(text_in_space(r#""t":"a","j":0"#, fully(r#""p":{"k":[0,0,0]}"#), "0", true, ""), 0.0)?
+    let near_by = first_frame(text_in_space(r#""t":"a","j":0"#, fully(r#""p":{"k":[0,0,-30]}"#), "0", true, ""), 0.0)?
+    // Twice as near to the camera at (20, 20): from 0..5 to -20..-10, out of the picture.
+    assert pixel(whole, 2, 17) == IS_RED && pixel(near_by, 2, 17) == 0u32
+    let far = first_frame(text_in_space(r#""t":"a","j":0"#, fully(r#""p":{"k":[0,0,60]}"#), "0", true, ""), 0.0)?
+    // Twice as far: from 10 to 12.5, and 17.5 to 20.
+    assert pixel(far, 11, 18) == IS_RED && pixel(far, 2, 17) == 0u32 && pixel(far, 14, 18) == 0u32
+    // Behind the camera there is nothing.
+    let behind = first_frame(text_in_space(r#""t":"a","j":0"#, fully(r#""p":{"k":[20,0,-90]}"#), "0", true, ""), 0.0)?
+    for y in 0..40u64 { for x in 0..40u64 { assert pixel(behind, x, y) == 0u32 } }
+}
+
+test "in space the nearest letter is on top, and else the last one" {
+    // Both letters end up in one place, and the first is red and nearer.
+    let moves = "${by_expression("textIndex == 1 ? 100 : 0", r#""p":{"k":[10,0,-5]}"#)},${by_expression("textIndex == 2 ? 100 : 0", r#""fc":{"k":[0,0,1]}"#)}"
+    let style = r#""t":"ab","j":0"#
+    assert pixel(first_frame(text_file(style, moves), 0.0)?, 12, 17) == IS_BLUE
+    assert pixel(first_frame(text_in_space(style, moves, "0", false, ""), 0.0)?, 12, 17) == IS_RED
+    assert pixel(first_frame(text_in_space(style, moves.replace("0,-5", "0,5"), "0", false, ""), 0.0)?, 12, 17) == IS_BLUE
+    assert pixel(first_frame(text_in_space(style, moves.replace("0,-5", "0,0"), "0", false, ""), 0.0)?, 12, 17) == IS_BLUE
+}
+
+test "a layer with 3D letters crosses others in its own plane" {
+    // The text reaches from 0 to 35 and turns around its left end, so a wall at a depth cuts it.
+    let wall = ",${plate("0000ff", "40", "0,0,0", "20,20,-10", "")}"
+    let style = r#""t":"aaaa","j":0"#
+    let source = text_in_space(style, fully(r#""rx":{"k":10}"#), "45", false, wall)
+    let c = first_frame(source, 0.0)?
+    assert pixel(c, 1, 18) == IS_BLUE
+    assert pixel(c, 23, 18) == IS_RED
+    let doc = parse(source)?
+    // What letters paint can be anywhere, so the layer never counts as clear of another.
+    assert doc.layers[0].painted(doc, 0.0).0 <= -1e6
+}
+
+test "blur is wide, soft and different for each axis" {
+    let style = r#""t":"a","j":0"#
+    let shift = r#""p":{"k":[15,0]},"#
+    let sharp = first_frame(text_file(style, fully("${shift}\"bl\":{\"k\":[0,0]}")), 0.0)?
+    let plain = first_frame(text_file(style, fully(r#""p":{"k":[15,0]}"#)), 0.0)?
+    for y in 0..40u64 { for x in 0..40u64 { assert pixel(sharp, x, y) == pixel(plain, x, y) } }
+    let wide = first_frame(text_file(style, fully("${shift}\"bl\":{\"k\":[10,0]}")), 0.0)?
+    assert pixel(wide, 13, 17) >> 24u32 > 5u32 && pixel(wide, 17, 17) >> 24u32 < 250u32
+    assert pixel(wide, 17, 13) == 0u32 && pixel(wide, 17, 21) == 0u32
+    // Half the weight is half the blur.
+    let half = first_frame(text_file(style, "${fully(r#""p":{"k":[15,0]}"#)},${by_expression("50", r#""bl":{"k":[20,0]}"#)}"), 0.0)?
+    for x in 0..40u64 { assert pixel(half, x, 17) == pixel(wide, x, 17) }
+}
+
+test "many blurred letters share what is left of the work" {
+    let long = ""
+    for _ in 0..400 { long.push("ab") }
+    let doc = parse(text_file("\"t\":\"$long\",\"j\":0", fully(r#""bl":{"k":[4000,4000]}"#)))?
+    let r = Renderer.new(1000, 1000)
+    let _ = r.draw(doc, 0.0)?
+    // One letter may go over the limit, but no more.
+    assert r.blurred <= MAX_BLURRED + 1_000_000
+    assert r.blurred > 0
+}
+
+test "an expression weighs every letter, word or line" {
+    let doc = parse(text_file(r#""t":"ab a","j":0"#, by_expression("textIndex * 10 + textTotal", r#""p":{"k":[0,0]}"#)))?
+    assert doc.warnings.len() == 0
+    let x = after_scripts(doc, 0.0)[0].text.clone()
+    assert x.animators[0].given.len() == 12
+    assert x.animators[0].given[0] == 14.0 && x.animators[0].given[2] == 14.0
+    assert x.animators[0].given[11] == 44.0
+    let words = parse(text_file(r#""t":"ab a","j":0"#, by_expression("textIndex", r#""p":{"k":[0,0]}"#).replace(r#""b":1"#, r#""b":3"#)))?
+    assert after_scripts(words, 0.0)[0].text.animators[0].given.len() == 6
+}
+
+/// What selector expression `script` gives for a single letter.
+priv fn weighed(script: str) -> Vec<f64> fails { Error } {
+    let doc = parse(text_file(r#""t":"a","j":0"#, by_expression(script, r#""p":{"k":[0,0]}"#)))?
+    after_scripts(doc, 0.0)[0].text.animators[0].given.clone()
+}
+
+test "an expression can weigh each axis" {
+    assert weighed("[10, 20, 30]")? == [10.0, 20.0, 30.0]
+    assert weighed("[10, 20]")? == [10.0, 20.0, 100.0]
+    assert weighed("selectorValue / 4")? == [25.0, 25.0, 25.0]
+    // What fails leaves the selector's value.
+    assert weighed("nothing.there")? == [100.0, 100.0, 100.0]
+    assert weighed("0 / 0")? == [100.0, 100.0, 100.0]
+    let moved = first_frame(text_file(r#""t":"a","j":0"#, by_expression("[100, 0, 0]", r#""p":{"k":[10,10]}"#)), 0.0)?
+    assert pixel(moved, 12, 17) == IS_RED && pixel(moved, 12, 27) == 0u32
+}
+
+test "a selector's expression cannot take forever" {
+    let long = ""
+    for _ in 0..3000 { long.push("ab") }
+    for script in ["while (true) {}", "var s = 0; for (var i = 0; i < 400; i++) s += i; s"] {
+        let doc = parse(text_file("\"t\":\"$long\",\"j\":0", by_expression(script, r#""p":{"k":[0,5]}"#)))?
+        assert doc.warnings.len() == 0 || doc.warnings[0].contains("takes too long")
+        let r = Renderer.new(40, 40)
+        // All letters get the same then, in every frame.
+        for frame in [0.0f64, 1.0] { assert pixel(r.draw(doc, frame)?, 2, 22) == IS_RED }
+    }
+    // Outside a selector the names mean nothing.
+    assert parse(text_file(r#""t":"a","j":0"#, fully(r#""p":{"k":[0,0],"x":"[textIndex, 0]"}"#)))?.warnings.len() == 1
+}
+
+/// Where the red on the path of `on_path` begins and ends.
+priv fn ends(align: str, options: str) -> (u64, u64) fails { Error, svg.Error } {
+    let c = first_frame(on_path("\"t\":\"ab\",\"j\":$align", options), 0.0)?
+    let from: u64 = 40
+    let to: u64 = 0
+    for y in 0..40u64 { if pixel(c, 12, y) == IS_RED { from = std.num.min<u64>(from, y); to = y + 1 } }
+    (from, to)
+}
+
+test "the last margin moves the end of text on a path" {
+    let still = ends("1", r#""p":{"k":1}"#)?
+    let back = ends("1", r#""p":{"k":1},"l":{"k":-5}"#)?
+    assert still.0 == back.0 + 5 && still.1 == back.1 + 5
+    // Text that starts at the first margin does not care.
+    assert ends("0", r#""p":{"k":1}"#)? == ends("0", r#""p":{"k":1},"l":{"k":-5}"#)?
+    // When it is spread, only its end moves.
+    let wide = ends("0", r#""p":{"k":1},"a":{"k":1}"#)?
+    let narrow = ends("0", r#""p":{"k":1},"a":{"k":1},"l":{"k":-5}"#)?
+    assert wide.0 == narrow.0 && wide.1 == narrow.1 + 5
+}

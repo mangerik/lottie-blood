@@ -9,15 +9,15 @@ namespace lottie
 @derive(Copy)
 pub struct Plane { x: [f64; 4], y: [f64; 4], z: [f64; 4] }
 
-priv fn Plane.flat() -> Plane { Plane { x: [1.0, 0.0, 0.0, 0.0], y: [0.0, 1.0, 0.0, 0.0], z: [0.0, 0.0, 1.0, 0.0] } }
+pub fn Plane.flat() -> Plane { Plane { x: [1.0, 0.0, 0.0, 0.0], y: [0.0, 1.0, 0.0, 0.0], z: [0.0, 0.0, 1.0, 0.0] } }
 
-priv fn Plane.shift(mut p: Plane, x: f64, y: f64, z: f64) {
+pub fn Plane.shift(mut p: Plane, x: f64, y: f64, z: f64) {
     p.x[3] += x
     p.y[3] += y
     p.z[3] += z
 }
 
-priv fn Plane.scale(mut p: Plane, x: f64, y: f64, z: f64) {
+pub fn Plane.scale(mut p: Plane, x: f64, y: f64, z: f64) {
     for i in 0..4u64 { p.x[i] *= x; p.y[i] *= y; p.z[i] *= z }
 }
 
@@ -33,9 +33,29 @@ priv fn spin(mut a: [f64; 4], mut b: [f64; 4], degrees: f64) {
     }
 }
 
-priv fn Plane.turn_x(mut p: Plane, degrees: f64) { spin(mut p.y, mut p.z, degrees) }
-priv fn Plane.turn_y(mut p: Plane, degrees: f64) { spin(mut p.z, mut p.x, degrees) }
-priv fn Plane.turn_z(mut p: Plane, degrees: f64) { spin(mut p.x, mut p.y, degrees) }
+/// Leans x over y, along an axis.
+pub fn Plane.skew(mut p: Plane, degrees: f64, axis: f64) {
+    let lean = std.f64.tan(-degrees * std.f64.PI / 180.0)
+    p.turn_z(axis)
+    for i in 0..4u64 { p.x[i] += p.y[i] * lean }
+    p.turn_z(-axis)
+}
+
+/// First `b`, then `a`.
+pub fn Plane.mul(a: Plane, b: Plane) -> Plane { Plane { x: b.row(a.x), y: b.row(a.y), z: b.row(a.z) } }
+
+priv fn Plane.row(b: Plane, r: [f64; 4]) -> [f64; 4] {
+    let out: [f64; 4] = [0.0, 0.0, 0.0, r[3]]
+    for i in 0..4u64 { out[i] += r[0] * b.x[i] + r[1] * b.y[i] + r[2] * b.z[i] }
+    out
+}
+
+/// The plane seen from straight ahead.
+pub fn Plane.as_flat(p: Plane) -> svg.Transform { svg.Transform { a: p.x[0], b: p.y[0], c: p.x[1], d: p.y[1], e: p.x[3], f: p.y[3] } }
+
+pub fn Plane.turn_x(mut p: Plane, degrees: f64) { spin(mut p.y, mut p.z, degrees) }
+pub fn Plane.turn_y(mut p: Plane, degrees: f64) { spin(mut p.z, mut p.x, degrees) }
+pub fn Plane.turn_z(mut p: Plane, degrees: f64) { spin(mut p.x, mut p.y, degrees) }
 
 /// Moves the plane by a layer's transform. After Effects counts z away from the viewer.
 priv fn Plane.place(mut p: Plane, x: Xform, t: f64) {
@@ -44,13 +64,7 @@ priv fn Plane.place(mut p: Plane, x: Xform, t: f64) {
     p.shift(-pick(a, 0, 0.0), -pick(a, 1, 0.0), depth_of(a))
     p.scale(pick(s, 0, 100.0) / 100.0, pick(s, 1, 100.0) / 100.0, if s.len() > 2 { s[2] / 100.0 } else { 1.0 })
     let skew = x.skew.num(t)
-    if skew != 0.0 {
-        let axis = x.skew_axis.num(t)
-        let lean = std.f64.tan(-skew * std.f64.PI / 180.0)
-        p.turn_z(axis)
-        for i in 0..4u64 { p.x[i] += p.y[i] * lean }
-        p.turn_z(-axis)
-    }
+    if skew != 0.0 { p.skew(skew, x.skew_axis.num(t)) }
     p.turn_z(x.rot.num(t))
     p.turn_y(-x.rot_y.num(t))
     p.turn_x(-x.rot_x.num(t))
@@ -319,8 +333,12 @@ priv fn place_run(doc: Doc, list: [Layer], t: f64, v: View, mut run: Vec<Card>, 
 }
 
 priv fn card_of(doc: Doc, list: [Layer], i: u64, t: f64, camera: Option<u64>) -> Card {
-    let p = seen(list, i, t, camera)
     let (box, outline) = list[i].boxes(doc, t, mut Budget.side())
+    Card.on(i, seen(list, i, t, camera), box, outline)
+}
+
+/// A card that covers `box` in the plane `p`.
+pub fn Card.on(i: u64, p: Plane, box: (f64, f64, f64, f64), outline: (f64, f64, f64, f64)) -> Card {
     let corners = p.corners(box)
     let n: [f64; 3] = [p.y[0] * p.z[1] - p.z[0] * p.y[1], p.z[0] * p.x[1] - p.x[0] * p.z[1], p.x[0] * p.y[1] - p.y[0] * p.x[1]]
     let long = std.f64.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])

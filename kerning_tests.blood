@@ -93,7 +93,7 @@ test "ligatures form only where letters stay together" {
     assert pair_lines(pair_doc("fi", ",\"tr\":10", "")?).letters.len() == 2
     assert pair_lines(pair_doc("fi", "", STILL)?).letters.len() == 2
     let doc = pair_doc("fi", "", "")?
-    doc.layers[0].text.path = .Some(TextPath { mask: 0, first: Prop.pair(0.0, 0.0), reverse: Prop.pair(0.0, 0.0), across: Prop.pair(0.0, 0.0), force: Prop.pair(0.0, 0.0) })
+    doc.layers[0].text.path = .Some(TextPath { mask: 0, first: Prop.pair(0.0, 0.0), reverse: Prop.pair(0.0, 0.0), across: Prop.pair(0.0, 0.0), force: Prop.pair(0.0, 0.0), last: Prop.pair(0.0, 0.0) })
     assert pair_lines(doc).letters.len() == 2
     // A narrow box breaks around a ligature, not inside it.
     let thin = pair_lines(pair_doc("fifi", ",\"sz\":[5,100]", "")?)

@@ -188,7 +188,7 @@ priv fn Layer.reach(l: Layer, doc: Doc, t: f64, c: Card) -> (f64, f64, f64, f64)
 }
 
 /// The part of its own plane that a layer paints, with strokes and effects.
-priv fn Layer.painted(l: Layer, doc: Doc, t: f64) -> (f64, f64, f64, f64) {
+pub fn Layer.painted(l: Layer, doc: Doc, t: f64) -> (f64, f64, f64, f64) {
     if l.tr.opacity.num(t) <= 0.0 { return (0.0, 0.0, 0.0, 0.0) }
     let b = l.bounds(doc, t)
     if l.ty == 2 && (b.2 <= 0.0 || b.3 <= 0.0) {
@@ -224,24 +224,34 @@ priv fn Layer.effect_reach(l: Layer, t: f64) -> f64 {
     sum
 }
 
-/// Letters as laid out, and as far around them as animators can move them.
+/// Letters as laid out, and as far around them as animators can move them. Letters with depth can be
+/// seen past any part of the layer's plane. Where layers cross, they still count as being in it.
 priv fn Layer.text_reach(l: Layer, doc: Doc, t: f64) -> (f64, f64, f64, f64) {
     let x = l.text
-    if x.path is .Some(_) { return (-ANYWHERE, -ANYWHERE, ANYWHERE, ANYWHERE) }
+    if x.path is .Some(_) || x.is_deep(t) { return (-ANYWHERE, -ANYWHERE, ANYWHERE, ANYWHERE) }
     if x.styles.len() == 0 { return (0.0, 0.0, 0.0, 0.0) }
     let b = doc.text_bounds(x, t)
     let s = x.styles[x.at(t)]
     let more = s.stroke_width / 2.0
     let size = b.2 - b.0 + b.3 - b.1
     for a in x.animators {
-        if a.pos is .Some(p) { for v in p.at(t) { more += std.f64.abs(v) } }
-        if a.stroke_width is .Some(p) { more += std.f64.abs(p.num(t)) }
-        if a.tracking is .Some(p) { more += std.f64.abs(p.num(t)) / 1000.0 * s.size * s.text.len().to_f64() }
-        if a.anchor is .Some(p) { for v in p.at(t) { more += std.f64.abs(v) } }
+        let k = a.strongest(t)
+        if a.pos is .Some(p) { for v in p.at(t) { more += std.f64.abs(v) * k } }
+        if a.stroke_width is .Some(p) { more += std.f64.abs(p.num(t)) * k }
+        if a.tracking is .Some(p) { more += std.f64.abs(p.num(t)) * s.text.len().to_f64() * k }
+        if a.anchor is .Some(p) { for v in p.at(t) { more += std.f64.abs(v) * k } }
         if a.rot is .Some(_) || a.skew is .Some(_) { more += size }
-        if a.scale is .Some(p) { for v in p.at(t) { more += size * std.f64.abs(v) / 100.0 } }
+        if a.scale is .Some(p) { for v in p.at(t) { more += size * std.f64.abs(v) / 100.0 * k } }
+        if a.blur is .Some(p) { for v in p.at(t) { more += std.f64.abs(v) * k } }
     }
     grown(b, more)
+}
+
+/// The largest weight the animator can have, and at least 1.
+priv fn Animator.strongest(a: Animator, t: f64) -> f64 {
+    let most = std.num.max<f64>(std.f64.abs(a.amount.num(t)) / 100.0, 1.0)
+    for v in a.given { most = std.num.max<f64>(most, std.f64.abs(v) / 100.0) }
+    most
 }
 
 /// How far strokes can reach beyond outlines. None when that takes a closer look.

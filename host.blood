@@ -141,6 +141,9 @@ pub fn Run.global(mut r: Run, doc: Doc, me: Prop, name: str) -> Val fails { Faul
         "Infinity" => .Num(std.f64.INFINITY),
         "numKeys" | "velocity" | "speed" => r.host_member(doc, me, r.own_host(), name)?,
         "colorDepth" => .Num(8.0),
+        "textIndex" if r.at.unit.1 > 0.0 => .Num(r.at.unit.0),
+        "textTotal" if r.at.unit.1 > 0.0 => .Num(r.at.unit.1),
+        "selectorValue" if r.at.unit.1 > 0.0 => .Num(SELECTOR_VALUE),
         "transform" | "position" | "rotation" | "scale" | "opacity" | "anchorPoint" | "index" | "inPoint" | "outPoint" | "startTime" | "name"
             | "width" | "height" | "parent" | "hasParent" | "active" | "enabled" | "text" | "content" | "effect" | "mask" | "source"
             | "toComp" | "fromComp" | "toWorld" | "fromWorld" | "fromCompToSurface" | "sourceRectAtTime" | "timeRemap" | "marker" => {

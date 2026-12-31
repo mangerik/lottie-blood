@@ -18,7 +18,7 @@ Lottie Blood reads [Lottie](https://lottie.github.io) (Bodymovin) JSON and draws
 
 - **Video from the command line.** MP4, GIF, WebM with transparency, or single PNG frames.
 - **Video templates.** Swap text, pictures and colors, and make one video per row of a CSV file.
-- **Small on the web.** The module is about 310 KB gzipped and imports nothing.
+- **Small on the web.** The module is about 320 KB gzipped and imports nothing.
 - **Checked against lottie-web.** Frames are compared with the reference player, pixel by pixel.
 - **Safe with unknown files.** Every frame has a fixed work budget, far above what normal files need, so a broken or hostile file cannot hang the renderer while it draws.
 - **Honest about gaps.** The tool lists features a file uses that it cannot draw yet.
@@ -139,7 +139,7 @@ The player is an `EventTarget` that sends `frame` and `state` events.
 | Area | Supported | Not yet |
 |---|---|---|
 | **Layers** | Shape, solid, null, precomp, text, camera, image (PNG, JPEG, WebP) | Audio |
-| **Text** | Embedded letters, TrueType and OpenType fonts with kerning and standard ligatures, text boxes, text on a path, tracking, animators with range selectors | Variable fonts, 3D letters |
+| **Text** | Embedded letters, TrueType and OpenType fonts with kerning and standard ligatures, text boxes, text on a path, tracking, animators with range and [expression](#expressions) selectors, letters that turn in 3D, blur or change hue | Variable fonts |
 | **Shapes** | Path, rectangle, ellipse, star, polygon, group, repeater, rounded corners, merge paths, pucker & bloat, zig zag, twist, offset path | Wiggle paths |
 | **Paint** | Fill, stroke, dashes, linear and radial gradients with highlight | |
 | **Animation** | Easing, hold, motion paths, trim paths, parenting, time remapping, auto-orient, [expressions](#expressions) | |
@@ -156,10 +156,11 @@ After Effects expressions run in a small JavaScript interpreter that is part of 
 |---|---|
 | **Language** | Variables, functions and arrows, loops, conditions, `switch`, `try`, template strings, and the usual `Math`, array and string methods |
 | **Time** | `time`, `loopIn`, `loopOut`, `valueAtTime`, `velocityAtTime`, `key`, `nearestKey`, `posterizeTime`, `smooth` |
+| **Text selectors** | `textIndex`, `textTotal`, `selectorValue` |
 | **Links** | `thisComp.layer()`, `effect()`, `content()`, `mask()`, `parent`, `toComp`, `fromComp`, `sourceRectAtTime` |
 | **Values** | `linear`, `ease`, `clamp`, `wiggle`, `random`, `noise`, `length`, `lookAt`, color conversion, `createPath`, `text.sourceText` |
 
-An expression that fails, or runs for too long, leaves its property at the value it has without one, and `lottie info` says which layer it is on. `wiggle` and `random` give the same result on every run, but not the same numbers as After Effects. Expression selectors on text, regular expressions, classes and `Date` are not supported.
+An expression that fails, or runs for too long, leaves its property at the value it has without one, and `lottie info` says which layer it is on. `wiggle` and `random` give the same result on every run, but not the same numbers as After Effects. Regular expressions, classes and `Date` are not supported.
 
 ## Accuracy
 
@@ -191,6 +192,8 @@ The picture above shows `features.json`, with one cell per feature. 23 of its 25
 
 **Gradient highlights** match lottie-web with a lowest SSIM of 0.9988. The mask modes lighten, darken and difference, which it draws as plain adding, are tested by calculation instead. Both are in `paint.json`.
 
+**Letters in 3D** are in `letters.json`. On a 3D layer every letter turns in space by itself, as in After Effects, while lottie-web flattens them onto their layer. Compared with a file that has one 3D layer per letter, the lowest SSIM is 0.9957. Letter blur, checked the same way, gives 0.9992.
+
 **Path modifiers** are in `modifiers.json`. Pucker & bloat, zig zag and offset path match lottie-web, with a lowest SSIM of 0.9986. lottie-web has no twist, so that one follows how After Effects draws it: close for a single path, but not checked for several paths under one twist.
 
 Other known differences: `valueAtTime` on another layer includes that layer's expression, as in After Effects, while lottie-web leaves it out. A mask that expands gets round corners here and square ones there. And lottie-web turns 3D orientations at an even speed, while Lottie Blood follows the easing in the file.
@@ -221,7 +224,7 @@ blood test
 | `eval.blood` | Keyframes, easing and transforms |
 | `geom.blood`, `modify.blood`, `merge.blood` | Contours, trimming and dashes, path modifiers, and merge paths |
 | `space.blood`, `depth.blood` | 3D layers, cameras and depth order, and layers that cross |
-| `text.blood`, `font.blood`, `cff.blood`, `kerning.blood` | Text layout and animators, and the font reader |
+| `text.blood`, `font.blood`, `letters.blood`, `cff.blood`, `kerning.blood` | Text layout and animators, and the font reader |
 | `script.blood`, `expression.blood`, `host.blood` | The expression parser, its interpreter, and what scripts can see and call |
 | `effects.blood` | Blend modes and layer effects |
 | `template.blood` | Replacing text, pictures and colors |

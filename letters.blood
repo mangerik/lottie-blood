@@ -1,0 +1,229 @@
+/// Letters that animators change one by one beyond a flat move: turned in space, blurred, or
+/// with another hue, saturation or brightness.
+namespace lottie
+
+// Colors, by lottie-web's formulas.
+
+priv fn to_hsv(c: [f64]) -> (f64, f64, f64) {
+    let high = std.num.max<f64>(c[0], std.num.max<f64>(c[1], c[2]))
+    let d = high - std.num.min<f64>(c[0], std.num.min<f64>(c[1], c[2]))
+    if high <= 0.0 || d <= 0.0 { return (0.0, 0.0, high) }
+    let h = if high == c[0] { (c[1] - c[2]) / d } else if high == c[1] { (c[2] - c[0]) / d + 2.0 } else { (c[0] - c[1]) / d + 4.0 }
+    (h / 6.0, d / high, high)
+}
+
+priv fn from_hsv(h: f64, s: f64, v: f64) -> Vec<f64> {
+    let turn = (h - std.f64.floor(h)) * 6.0
+    let part = turn - std.f64.floor(turn)
+    let p = v * (1.0 - s)
+    let q = v * (1.0 - part * s)
+    let u = v * (1.0 - (1.0 - part) * s)
+    if turn < 1.0 { [v, u, p] } else if turn < 2.0 { [q, v, p] } else if turn < 3.0 { [p, v, u] }
+    else if turn < 4.0 { [p, q, v] } else if turn < 5.0 { [u, p, v] } else { [v, p, q] }
+}
+
+/// Changes an RGB color as strongly as `k` says.
+pub fn Animator.recolor(a: Animator, mut c: Vec<f64>, k: f64, t: f64) {
+    if c.len() < 3 { return }
+    if a.hue is .Some(p) { let (h, s, v) = to_hsv(c); c = from_hsv(h + p.num(t) * k / 360.0, s, v) }
+    if a.saturation is .Some(p) { let (h, s, v) = to_hsv(c); c = from_hsv(h, std.num.clamp<f64>(s + p.num(t) * k / 100.0, 0.0, 1.0), v) }
+    if a.brightness is .Some(p) { let (h, s, v) = to_hsv(c); c = from_hsv(h, s, std.num.clamp<f64>(v + p.num(t) * k / 100.0, 0.0, 1.0)) }
+}
+
+// Letters in space.
+
+priv fn has_depth(p: Option<Prop>, t: f64) -> bool { if p is .Some(q) { let v = q.at(t); v.len() > 2 && v[2] != 0.0 } else { false } }
+
+/// Whether animators may take letters out of the plane of their layer.
+pub fn Text.is_deep(x: Text, t: f64) -> bool {
+    x.animators.any { a => a.rot_x is .Some(_) || a.rot_y is .Some(_) || has_depth(a.pos, t) || has_depth(a.anchor, t) }
+}
+
+/// How animators, with their weights `w`, move a letter that `k` has put around its anchor.
+/// Along a path, letters have moved sideways already.
+pub fn Text.move_flat(x: Text, w: [[f64; 3]], on_path: bool, t: f64, mut k: svg.Transform) {
+    for a in 0..w.len() {
+        if x.animators[a].anchor is .Some(p) { let (ax, ay) = p.xy(t); k = svg.tf_mul(svg.tf_translate(-ax * w[a][0], -ay * w[a][1]), k) }
+    }
+    for a in 0..w.len() {
+        if x.animators[a].scale is .Some(p) {
+            let (sx, sy) = p.xy(t)
+            k = svg.tf_mul(svg.tf_scale(1.0 + (sx / 100.0 - 1.0) * w[a][0], 1.0 + (sy / 100.0 - 1.0) * w[a][1]), k)
+        }
+    }
+    for a in 0..w.len() {
+        let an = x.animators[a]
+        if an.skew is .Some(p) {
+            let axis = if an.skew_axis is .Some(q) { q.num(t) * w[a][1] } else { 0.0 }
+            k = svg.tf_mul(svg.tf_rotate_deg(axis), k)
+            k = svg.tf_mul(svg.tf_skew_x_deg(-p.num(t) * w[a][0]), k)
+            k = svg.tf_mul(svg.tf_rotate_deg(-axis), k)
+        }
+        if an.rot is .Some(p) { k = svg.tf_mul(svg.tf_rotate_deg(p.num(t) * w[a][2]), k) }
+    }
+    for a in 0..w.len() {
+        if x.animators[a].pos is .Some(p) {
+            let (px, py) = p.xy(t)
+            k = svg.tf_mul(svg.tf_translate(if on_path { 0.0 } else { px * w[a][0] }, py * w[a][if on_path { 0u64 } else { 1u64 }]), k)
+        }
+    }
+}
+
+/// The same in space, with the letter as a plane of its own.
+pub fn Text.move_deep(x: Text, w: [[f64; 3]], on_path: bool, t: f64, mut k: Plane) {
+    for a in 0..w.len() {
+        if x.animators[a].anchor is .Some(p) { let (ax, ay) = p.xy(t); k.shift(-ax * w[a][0], -ay * w[a][1], depth_of(p.at(t)) * w[a][2]) }
+    }
+    for a in 0..w.len() {
+        if x.animators[a].scale is .Some(p) {
+            let (sx, sy) = p.xy(t)
+            let s = p.at(t)
+            let sz = if s.len() > 2 { s[2] } else { 100.0 }
+            k.scale(1.0 + (sx / 100.0 - 1.0) * w[a][0], 1.0 + (sy / 100.0 - 1.0) * w[a][1], 1.0 + (sz / 100.0 - 1.0) * w[a][2])
+        }
+    }
+    for a in 0..w.len() {
+        let an = x.animators[a]
+        if an.skew is .Some(p) { k.skew(p.num(t) * w[a][0], if an.skew_axis is .Some(q) { q.num(t) * w[a][1] } else { 0.0 }) }
+        if an.rot is .Some(p) { k.turn_z(p.num(t) * w[a][2]) }
+        if an.rot_y is .Some(p) { k.turn_y(-p.num(t) * w[a][1]) }
+        if an.rot_x is .Some(p) { k.turn_x(-p.num(t) * w[a][0]) }
+    }
+    for a in 0..w.len() {
+        if x.animators[a].pos is .Some(p) {
+            let (px, py) = p.xy(t)
+            let z = -depth_of(p.at(t))
+            if on_path { k.shift(0.0, py * w[a][0], z * w[a][1]) } else { k.shift(px * w[a][0], py * w[a][1], z * w[a][2]) }
+        }
+    }
+}
+
+/// A 3D text layer: its plane as the camera sees it, the camera, and what the composition is seen through.
+@derive(Copy)
+priv struct Space { plane: Plane, view: View, outer: Lens }
+
+pub fn Space.of(list: [Layer], i: u64, t: f64, at: Comp) -> Space {
+    let camera: Option<u64> = if list[i].is_3d { camera_of(list, t) } else { .None }
+    let outer = Lens.of(at.m)
+    if at.lens is .Some(b) { outer = b.mul(outer) }
+    Space { plane: seen(list, i, t, camera), view: view_through(list, camera, t, at.w, at.h), outer }
+}
+
+priv fn Space.lens(s: Space, letter: Plane) -> Lens { s.outer.mul(s.plane.mul(letter).lens(s.view)) }
+
+/// A letter ready to be drawn. `place` is only for letters in space, and `m` for the others.
+priv struct Stamp {
+    letter: u64,
+    m: svg.Transform,
+    place: Option<Plane>,
+    fill: Vec<f64>, stroke: Vec<f64>, width: f64,
+    opacity: f64,
+    /// How wide it is blurred, across and down.
+    blur: (f64, f64),
+}
+
+/// The letters of a text, and what is the same for all of them.
+priv struct Sheaf { font: u64, size: f64, t: f64, letters: Vec<Letter>, stamps: Vec<Stamp> }
+
+/// The order to draw letters in. After Effects treats each one as a 3D layer of its own, so in space
+/// the farthest go first. Letters in one plane, and all those of a 2D layer, keep the order of the text.
+priv fn Sheaf.order(h: Sheaf, space: Option<Space>) -> Vec<u64> {
+    let cards: Vec<Card> = []
+    if space is .Some(s) {
+        for i in 0..h.stamps.len() {
+            if h.stamps[i].place is .Some(p) {
+                let box: (f64, f64, f64, f64) = (0.0, -0.72 * h.size, h.letters[h.stamps[i].letter].width, 0.2 * h.size)
+                cards.push(Card.on(i, s.plane.mul(p), box, box))
+            }
+        }
+        if cards.len() == h.stamps.len() { return settle(cards, s.view.has_camera) }
+    }
+    [i for i in 0..h.stamps.len()]
+}
+
+/// Draws a letter, not blurred yet, at `opacity`.
+priv fn Renderer.stamp_letter(mut r: Renderer, d: Doc, h: Sheaf, i: u64, opacity: f64, mut out: Sheet) fails { svg.Error } {
+    let s = h.stamps[i]
+    let l = h.letters[s.letter]
+    let m = s.m
+    let lens = r.lens
+    let near = r.near
+    if s.place is .Some(p) {
+        if r.space is .Some(space) {
+            let own = space.lens(p)
+            if own.as_flat() is .Some(flat) {
+                r.look(.None, 0.0, 0.0)
+                m = flat
+            } else {
+                r.look(.Some(own), l.width / 2.0, -0.35 * h.size)
+                m = svg.tf_identity()
+            }
+        }
+    }
+    r.letter(d, d.fonts[h.font], l, h.size, m, s.fill, s.stroke, s.width, opacity, h.t, mut out)?
+    r.lens = lens
+    r.near = near
+}
+
+/// How much bigger a pixel of the layer is on the canvas where a letter stands. Its own scale does not count.
+priv fn Renderer.blur_zoom(r: Renderer, h: Sheaf, i: u64, m: svg.Transform) -> f64 {
+    if h.stamps[i].place is .Some(p) {
+        if r.space is .Some(space) {
+            let mid = h.letters[h.stamps[i].letter].width / 2.0
+            let upright = Plane.flat()
+            upright.shift(p.x[0] * mid + p.x[3], p.y[0] * mid + p.y[3], p.z[0] * mid + p.z[3])
+            return space.lens(upright).near(0.0, 0.0).max_scale()
+        }
+    }
+    r.zoom(m)
+}
+
+/// Pixels that letters may be blurred over one by one in a frame. After that, letters with about
+/// the same blur share one, which only shows where they overlap.
+priv const MAX_BLURRED: u64 = 20_000_000
+/// How many such blurs a text may still have.
+priv const BLUR_LEVELS: u64 = 8
+
+/// Draws letters that were gathered because of their depth or blur. `m` places the layer.
+pub fn Renderer.sheaf(mut r: Renderer, d: Doc, h: Sheaf, m: svg.Transform, mut out: Sheet) fails { svg.Error } {
+    let rest: Vec<(u64, f64, f64)> = []
+    for i in h.order(r.space) {
+        let s = h.stamps[i]
+        // As wide as the blur effect makes it.
+        let zoom = if s.blur.0 > 0.0 || s.blur.1 > 0.0 { r.blur_zoom(h, i, m) * 0.3 } else { 0.0 }
+        let sx = std.num.min<f64>(std.num.max<f64>(s.blur.0, 0.0) * zoom, 1000.0)
+        let sy = std.num.min<f64>(std.num.max<f64>(s.blur.1, 0.0) * zoom, 1000.0)
+        if !(sx > 0.01 || sy > 0.01) { r.stamp_letter(d, h, i, s.opacity, mut out)?; continue }
+        if r.blurred >= MAX_BLURRED { rest.push((i, sx, sy)); continue }
+        let own = r.grab()?
+        r.stamp_letter(d, h, i, 1.0, mut own)?
+        blur(mut own, sx, sy)
+        r.blurred += (own.used.x1 - own.used.x0) * (own.used.y1 - own.used.y0)
+        let _ = r.wash(own.used, BLUR_COST)
+        over(mut out, own, std.num.clamp<f64>(s.opacity, 0.0, 1.0))
+        r.spare.push(move own)
+    }
+    if rest.len() == 0 { return }
+    for level in 0..BLUR_LEVELS {
+        let own = r.grab()?
+        let n: f64 = 0.0
+        let x: f64 = 0.0
+        let y: f64 = 0.0
+        for (i, sx, sy) in rest {
+            if blur_level(std.num.max<f64>(sx, sy)) != level { continue }
+            r.stamp_letter(d, h, i, h.stamps[i].opacity, mut own)?
+            n += 1.0
+            x += sx
+            y += sy
+        }
+        if n > 0.0 { blur(mut own, x / n, y / n); let _ = r.wash(own.used, BLUR_COST); over(mut out, own, 1.0) }
+        r.spare.push(move own)
+    }
+}
+
+priv fn blur_level(sigma: f64) -> u64 {
+    let k: u64 = 0
+    let top: f64 = 1.0
+    while k + 1 < BLUR_LEVELS && sigma > top { k += 1; top = top * 2.0 }
+    k
+}

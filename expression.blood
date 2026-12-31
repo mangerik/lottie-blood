@@ -41,7 +41,7 @@ pub enum Flow { Next, Break, Continue, Return(Val) }
 
 /// Where the script that is running belongs, and its time in frames.
 @derive(Copy)
-pub struct Place { script: u64, comp: u64, layer: u64, t: f64, scope: u64, seed: u64, dice: u64, timeless: bool }
+pub struct Place { script: u64, comp: u64, layer: u64, t: f64, scope: u64, seed: u64, dice: u64, timeless: bool, unit: (f64, f64) }
 
 pub struct Memo { t: f64, value: Vec<f64> }
 
@@ -53,6 +53,8 @@ pub struct Run {
     priv memo: Vec<Memo>,
     /// How much work is left for this frame.
     priv steps: u64,
+    /// The letter, word or line that the next script is for, from 1, and how many there are. Zeros for none.
+    priv unit: (f64, f64),
     /// Scripts that ran out of it once and are not tried again.
     priv stuck: Vec<u64>,
     priv depth: u64,
@@ -65,6 +67,10 @@ pub struct Run {
 priv const MAX_STEPS: u64 = 3_000_000
 /// And how much of that one script may take.
 priv const MAX_STEPS_EACH: u64 = 500_000
+/// How much of it one text selector may take for all its letters.
+priv const MAX_STEPS_SELECTOR: u64 = 1_000_000
+/// What selectors before this one add up to, in percent. Lottie files only have one for each animator.
+priv const SELECTOR_VALUE: f64 = 100.0
 /// How deep calls and nested syntax may go together.
 priv const MAX_DEPTH_OF_CALLS: u64 = 400
 /// The parent of the outermost scope.
@@ -73,8 +79,8 @@ priv const MAX_CELLS: u64 = 2_000_000
 
 pub fn Run.new() -> Run {
     Run {
-        heap: [], scopes: [], at: Place { script: 0, comp: 0, layer: 0, t: 0.0, scope: 0, seed: 0, dice: 0, timeless: false },
-        busy: [], memo: [], steps: 0, stuck: [], depth: 0, thrown: "", problems: [],
+        heap: [], scopes: [], at: Place { script: 0, comp: 0, layer: 0, t: 0.0, scope: 0, seed: 0, dice: 0, timeless: false, unit: (0.0, 0.0) },
+        busy: [], memo: [], steps: 0, unit: (0.0, 0.0), stuck: [], depth: 0, thrown: "", problems: [],
     }
 }
 
@@ -210,13 +216,14 @@ pub fn Run.fix_text(mut r: Run, doc: Doc, comp: u64, i: u64, mut x: Text, t: f64
         r.fix(doc, comp, i, mut q.reverse, t)
         r.fix(doc, comp, i, mut q.across, t)
         r.fix(doc, comp, i, mut q.force, t)
+        r.fix(doc, comp, i, mut q.last, t)
         x.path = .Some(move q)
     }
     for k in 0..x.animators.len() {
         r.fix(doc, comp, i, mut x.animators[k].start, t)
         r.fix_maybe(doc, comp, i, mut x.animators[k].end, t)
         r.fix(doc, comp, i, mut x.animators[k].offset, t)
-        r.fix(doc, comp, i, mut x.animators[k].amount, t)
+        if !x.animators[k].by_script { r.fix(doc, comp, i, mut x.animators[k].amount, t) }
         r.fix(doc, comp, i, mut x.animators[k].ease_low, t)
         r.fix(doc, comp, i, mut x.animators[k].ease_high, t)
         r.fix(doc, comp, i, mut x.animators[k].smooth, t)
@@ -231,7 +238,41 @@ pub fn Run.fix_text(mut r: Run, doc: Doc, comp: u64, i: u64, mut x: Text, t: f64
         r.fix_maybe(doc, comp, i, mut x.animators[k].fill, t)
         r.fix_maybe(doc, comp, i, mut x.animators[k].stroke, t)
         r.fix_maybe(doc, comp, i, mut x.animators[k].stroke_width, t)
+        r.fix_maybe(doc, comp, i, mut x.animators[k].rot_x, t)
+        r.fix_maybe(doc, comp, i, mut x.animators[k].rot_y, t)
+        r.fix_maybe(doc, comp, i, mut x.animators[k].blur, t)
+        r.fix_maybe(doc, comp, i, mut x.animators[k].hue, t)
+        r.fix_maybe(doc, comp, i, mut x.animators[k].saturation, t)
+        r.fix_maybe(doc, comp, i, mut x.animators[k].brightness, t)
     }
+    for k in 0..x.animators.len() { if x.animators[k].by_script { x.animators[k].given = r.unit_weights(doc, comp, i, x, k, t) } }
+}
+
+/// What the expression of selector `a` gives for each letter, word or line: three percentages each,
+/// or nothing at all when it takes too long.
+priv fn Run.unit_weights(mut r: Run, doc: Doc, comp: u64, i: u64, x: Text, a: u64, t: f64) -> Vec<f64> {
+    let p = x.animators[a].amount
+    let out: Vec<f64> = []
+    if p.script == 0 || r.memo.len() < p.script { return out }
+    let id = p.script - 1
+    if r.memo[id].t == t { return r.memo[id].value.clone() }
+    if r.busy.any({ b => b == id }) || r.stuck.any({ s => s == id }) { return out }
+    let count = doc.unit_count(x, a, t)
+    let left = r.steps
+    let mine = std.num.min<u64>(left, MAX_STEPS_SELECTOR)
+    r.steps = mine
+    for k in 0..count {
+        r.unit = ((k + 1).to_f64(), count.to_f64())
+        let v = r.launch(doc, p, id, comp, i, t, { mut run, got => run.numbers_from(got, [], 1.0) }) ?? [SELECTOR_VALUE]
+        // One number is for all axes. A list keeps the ones it leaves out.
+        for j in 0..3u64 { out.push(if v.len() == 1 { v[0] } else if j < v.len() { v[j] } else { SELECTOR_VALUE }) }
+        if r.steps == 0 || r.stuck.any({ s => s == id }) { out.clear(); break }
+    }
+    r.unit = (0.0, 0.0)
+    if r.steps == 0 && mine == MAX_STEPS_SELECTOR { r.stuck.push(id) }
+    r.steps = left - (mine - r.steps)
+    r.memo[id] = Memo { t, value: out.clone() }
+    out
 }
 
 // Starting a script.
@@ -269,7 +310,8 @@ pub fn Run.launch<T>(mut r: Run, doc: Doc, me: Prop, id: u64, comp: u64, layer: 
     let depth = r.depth
     r.busy.push(id)
     r.scopes.push(Scope { parent: NO_SCOPE, for_function: true, names: [], values: [] })
-    r.at = Place { script: id, comp, layer, t, scope: scopes, seed: mix_bits(comp * 7919 + layer * 104_729 + id), dice: 0, timeless: false }
+    r.at = Place { script: id, comp, layer, t, scope: scopes, seed: mix_bits(comp * 7919 + layer * 104_729 + id), dice: 0, timeless: false, unit: r.unit }
+    r.unit = (0.0, 0.0)
     r.thrown = ""
     let result: Option<T> = .None
     let ok = true
