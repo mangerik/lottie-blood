@@ -103,10 +103,10 @@ pub fn Text.move_deep(x: Text, w: [[f64; 3]], on_path: bool, t: f64, mut k: Plan
 priv struct Space { plane: Plane, view: View, outer: Lens }
 
 pub fn Space.of(list: [Layer], i: u64, t: f64, at: Comp) -> Space {
-    let camera: Option<u64> = if list[i].is_3d { camera_of(list, t) } else { .None }
+    let (plane, view) = at.sees(list, i, t)
     let outer = Lens.of(at.m)
     if at.lens is .Some(b) { outer = b.mul(outer) }
-    Space { plane: seen(list, i, t, camera), view: view_through(list, camera, t, at.w, at.h), outer }
+    Space { plane, view, outer }
 }
 
 priv fn Space.lens(s: Space, letter: Plane) -> Lens { s.outer.mul(s.plane.mul(letter).lens(s.view)) }

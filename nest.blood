@@ -1,0 +1,149 @@
+/// Collapsed precomps: their layers stand in the composition around them, at any depth of nesting.
+///
+/// A file marks them with `ct`, After Effects' "collapse transformations". Their layers are put among
+/// those of the outer composition, so they share its camera, its depth order and the lines where
+/// layers cross. Nothing is copied: a layer is found by the stage it is on and its number there.
+namespace lottie
+
+/// The space that the layers of a collapsed precomp stand in. `base` leads from the precomp to the
+/// outer composition, `eye` from there to what the camera sees. `solid` is for a 3D precomp, or one
+/// inside it: that makes all of its layers 3D.
+@derive(Copy)
+pub struct Room { base: Plane, eye: Plane, view: View, solid: bool }
+
+/// A composition at a point in time. `copy` has its layers when expressions change them.
+pub struct Stage { comp: u64, copy: Vec<Layer>, t: f64, at: Comp }
+
+/// Layer `layer` of stage `stage`.
+@derive(Copy)
+pub struct Seat { stage: u64, layer: u64 }
+
+/// A composition with the collapsed precomps in it, and all layers to draw, the lowest first.
+pub struct Scene { stages: Vec<Stage>, seats: Vec<Seat> }
+
+/// Most layers and most precomps in one scene. Precomps beyond that are drawn as a whole.
+priv const MAX_SEATS: u64 = 4096
+/// Most compositions with expressions that may be open at once, as each has its own copy of the layers.
+priv const MAX_LENT: u64 = 32
+
+/// What the layers are seen through, and the way there from the composition of `list`.
+pub fn Comp.eye(at: Comp, list: [Layer], t: f64) -> (Plane, View) {
+    if at.room is .Some(q) { return (q.eye, q.view) }
+    let camera = camera_of(list, t)
+    (eye_of(list, t, camera), view_through(list, camera, t, at.w, at.h))
+}
+
+/// Where layer `i` stands, and what it is seen through. A camera sees 3D layers only.
+pub fn Comp.sees(at: Comp, list: [Layer], i: u64, t: f64) -> (Plane, View) {
+    let none = View { has_camera: false, zoom: 0.0, w: at.w, h: at.h }
+    if at.room is .Some(q) {
+        let p = q.base.mul(seen(list, i, t, .None))
+        return if q.solid || list[i].is_3d { (q.eye.mul(p), q.view) } else { (p, none) }
+    }
+    if !list[i].is_3d { return (seen(list, i, t, .None), none) }
+    let camera = camera_of(list, t)
+    (seen(list, i, t, camera), view_through(list, camera, t, at.w, at.h))
+}
+
+/// The same place for the layers of `i`, a collapsed precomp.
+pub fn Comp.within(at: Comp, list: [Layer], i: u64, t: f64, fade: f64) -> Comp {
+    let (eye, view) = at.eye(list, t)
+    let base = seen(list, i, t, .None)
+    // Transform effects move the whole precomp, before its own transform does.
+    if list[i].effects.len() > 0 {
+        let m = list[i].effect_places(t, svg.tf_identity())[0]
+        base = base.mul(Plane { x: [m.a, m.c, 0.0, m.e], y: [m.b, m.d, 0.0, m.f], z: [0.0, 0.0, 1.0, 0.0] })
+    }
+    if at.room is .Some(q) { base = q.base.mul(base) }
+    let room = Room { base, eye, view, solid: list[i].is_3d || at.is_solid() }
+    Comp { m: at.m, lens: at.lens, near: at.near, w: at.w, h: at.h, depth: at.depth + 1, room: .Some(room), fade }
+}
+
+pub fn Comp.is_solid(at: Comp) -> bool { if at.room is .Some(q) { q.solid } else { false } }
+
+/// For mattes, which do not fade with the precomp they are in.
+pub fn Comp.unfaded(at: Comp) -> Comp {
+    let out = at
+    out.fade = 1.0
+    out
+}
+
+pub fn Doc.comp_of(d: Doc, l: Layer) -> Option<u64> {
+    for i in 0..d.assets.len() { if d.assets[i].id == l.asset { return .Some(i + 1) } }
+    .None
+}
+
+/// The time in a precomp when it is `t` around it.
+pub fn Layer.time_inside(l: Layer, t: f64) -> f64 { if l.has_remap { l.remap.num(t) } else { (t - l.st) / l.stretch } }
+
+/// Whether the layers of a precomp mix with those around it. Masks, mattes, effects and blend modes
+/// work on the precomp as a whole, so it is drawn on a sheet of its own then, as in After Effects.
+pub fn Layer.is_open(l: Layer) -> bool {
+    l.collapsed && l.matte == 0 && (l.blend == 0 || l.blend > 16) && !(l.masks.any { k => k.mode != .Skip }) && !(l.effects.any { e => e.drawn })
+}
+
+/// Whether the layer has a place of its own in the order at `t`.
+priv fn Layer.shows(l: Layer, t: f64) -> bool { !l.is_matte && l.is_drawn() && !l.hidden && t >= l.ip && t < l.op }
+
+pub fn Stage.list(s: Stage, doc: Doc) -> view Vec<Layer> from { s, doc } { if s.copy.len() > 0 { s.copy } else { doc.comp_layers(s.comp) } }
+
+pub fn Stage.view(s: Stage, doc: Doc) -> View {
+    let (_, v) = s.at.eye(s.list(doc).view_of(), s.t)
+    v
+}
+
+pub fn Stage.is_solid(s: Stage, doc: Doc, i: u64) -> bool {
+    let list = s.list(doc)
+    s.at.is_solid() || list[i].is_3d
+}
+
+pub fn Stage.card(s: Stage, doc: Doc, c: Seat) -> Card {
+    let list = s.list(doc)
+    let (box, outline) = list[c.layer].boxes(doc, s.t, mut Budget.side())
+    let (p, _) = s.at.sees(list.view_of(), c.layer, s.t)
+    let card = Card.on(c.layer, p, box, outline)
+    card.stage = c.stage
+    card
+}
+
+/// Finds the layers to draw on stage `k`, and opens the collapsed precomps among them.
+pub fn Renderer.fill_seats(mut r: Renderer, doc: Doc, mut scene: Scene, k: u64) {
+    let t = scene.stages[k].t
+    for (layer, open) in scene.stages[k].shown(doc) {
+        if open {
+            let s = scene.stages[k]
+            let list = s.list(doc)
+            let l = list[layer]
+            let fade = std.num.clamp<f64>(l.tr.opacity.num(t) / 100.0, 0.0, 1.0) * s.at.fade
+            if fade <= 0.0 { continue }
+            if r.can_open(doc, scene, l, s.at.depth) is .Some(comp) {
+                let inner = l.time_inside(t)
+                let at = s.at.within(list.view_of(), layer, t, fade)
+                if !r.work.take(LAYER_COST + list_cost(doc.comp_layers(comp).view_of(), inner, at.is_solid())) { return }
+                scene.stages.push(r.stage(doc, comp, inner, at))
+                r.fill_seats(doc, mut scene, scene.stages.len() - 1)
+                continue
+            }
+        }
+        scene.seats.push(Seat { stage: k, layer })
+    }
+}
+
+/// The layers to draw, the lowest first, and whether each is a precomp to open.
+priv fn Stage.shown(s: Stage, doc: Doc) -> Vec<(u64, bool)> {
+    let list = s.list(doc)
+    let out: Vec<(u64, bool)> = []
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        if list[i].shows(s.t) { out.push((i, list[i].is_open())) }
+    }
+    out
+}
+
+/// The composition in `l`, if the scene has room for it.
+priv fn Renderer.can_open(r: Renderer, doc: Doc, scene: Scene, l: Layer, depth: u64) -> Option<u64> {
+    let comp = doc.comp_of(l) ?? return .None
+    let full = scene.stages.len() >= MAX_SEATS || scene.seats.len() + doc.comp_layers(comp).len() > MAX_SEATS
+    if full || depth >= MAX_DEPTH || (r.lent >= MAX_LENT && doc.is_scripted(comp)) { .None } else { .Some(comp) }
+}

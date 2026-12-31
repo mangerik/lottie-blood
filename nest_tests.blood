@@ -1,0 +1,149 @@
+/// Tests of collapsed precomps. The helpers are those of depth_tests.blood and lottie_tests.blood.
+namespace lottie
+
+/// A 40 by 40 file: `layers` topmost first, and the compositions "a" and "b" that they may use.
+priv fn nested(layers: str, a: str, b: str, eye: bool) -> str {
+    r#"{"v":"5.7.0","w":40,"h":40,"fr":10,"ip":0,"op":10,"assets":[{"id":"a","layers":[IN_A]},{"id":"b","layers":[IN_B]}],"layers":[LAYERS]}"#
+        .replace("LAYERS", "${if eye { EYE } else { "" }}$layers").replace("IN_A", a).replace("IN_B", b)
+}
+
+/// A collapsed precomp of `id` as large as the file, turned about its middle. `more` can override its fields.
+priv fn fold(id: str, turn: str, at: str, more: str) -> str {
+    plate("000000", "40", turn, at, r#","w":40,"h":40,"ct":1,"refId":"ID"MORE"#.replace("ID", id).replace("MORE", more)).replace("\"ty\":1,", "\"ty\":0,")
+}
+
+/// What a layer needs to follow a null with number 9, and that null.
+priv const FOLLOWS: str = r#","parent":9"#
+priv fn stand(turn: str, at: str) -> str { plate("000000", "40", turn, at, r#","ind":9"#).replace("\"ty\":1,", "\"ty\":3,") }
+
+priv fn draws_same(a: str, b: str, frame: f64) -> bool fails { Error, svg.Error } {
+    let x = first_frame(a, frame)?
+    let y = first_frame(b, frame)?
+    let used = false
+    for i in 0..x.pixels.len() {
+        if x.pixels[i] != y.pixels[i] { return false }
+        used = used || x.pixels[i] != 0u8
+    }
+    used
+}
+
+priv fn red_plate(turn: str, more: str) -> str { plate("ff0000", "24", turn, "20,20,0", more) }
+priv fn blue_plate(turn: str, more: str) -> str { plate("0000ff", "24", turn, "20,20,0", more) }
+
+test "layers of a collapsed precomp cut through layers outside it" {
+    for eye in [true, false] {
+        let inside = nested("${fold("a", "0,30,0", "22,20,4", "")},${red_plate("0,-40,10", "")}", blue_plate("20,10,0", ""), "", eye)
+        let flat = nested("${blue_plate("20,10,0", FOLLOWS)},${red_plate("0,-40,10", "")},${stand("0,30,0", "22,20,4")}", "", "", eye)
+        assert draws_same(inside, flat, 0.0)?
+        // The name that older files give the flag.
+        assert draws_same(inside.replace("\"ct\":1", "\"cp\":true"), flat, 0.0)?
+        // Without the flag, the precomp is a picture on its plane.
+        assert !draws_same(inside.replace("\"ct\":1", "\"ct\":0"), flat, 0.0)?
+    }
+}
+
+test "collapsed precomps nest, and only the outermost camera counts" {
+    let eye_inside = EYE.replace("\"k\":60", "\"k\":20")
+    let inside = nested("${fold("a", "0,30,0", "22,20,4", "")},${red_plate("0,-40,10", "")}", "$eye_inside${fold("b", "0,0,0", "20,20,0", "")}", "$eye_inside${blue_plate("20,10,0", "")}", true)
+    let flat = nested("${blue_plate("20,10,0", FOLLOWS)},${red_plate("0,-40,10", "")},${stand("0,30,0", "22,20,4")}", "", "", true)
+    assert draws_same(inside, flat, 0.0)?
+}
+
+test "a 2D precomp hands its 3D layers on, and a 3D one makes all of its layers 3D" {
+    let level = blue_plate("0,0,0", "").replace("\"ddd\":1", "\"ddd\":0")
+    let solid = nested("${fold("a", "0,50,0", "20,20,0", "")},${red_plate("0,-50,0", "")}", level, "", true)
+    assert draws_same(solid, solid.replace("\"ddd\":0", "\"ddd\":1"), 0.0)?
+    let plain = nested("${fold("a", "0,0,0", "20,20,0", ",\"ddd\":0").replace("\"ddd\":1,", "")},${red_plate("0,-50,0", "")}", blue_plate("0,50,0", ""), "", true)
+    assert draws_same(plain, nested("${blue_plate("0,50,0", "")},${red_plate("0,-50,0", "")}", "", "", true), 0.0)?
+}
+
+test "a collapsed precomp does not cut its layers off" {
+    let small = fold("a", "0,0,0", "30,20,0", ",\"w\":20").replace("\"ddd\":1", "\"ddd\":0").replace("\"w\":40,\"h\":40,", "\"h\":40,")
+    let wide = r#"{"ty":1,"ip":0,"op":10,"st":0,"sw":40,"sh":40,"sc":"@ff0000","ks":{}}"#.replace("@", "#")
+    assert pixel(first_frame(nested(small, wide, "", false), 0.0)?, 35, 20) == IS_RED
+    assert pixel(first_frame(nested(small.replace("\"ct\":1", "\"ct\":0"), wide, "", false), 0.0)?, 35, 20) == 0u32
+}
+
+test "opacity fades each layer by itself" {
+    let two = "${blue_plate("0,0,0", "")},${red_plate("0,0,0", "")}"
+    let half = fold("a", "0,0,0", "20,20,0", "").replace("\"ks\":{", "\"ks\":{\"o\":{\"k\":50},")
+    let faded = two.replace("\"ks\":{", "\"ks\":{\"o\":{\"k\":50},")
+    assert draws_same(nested(half, two, "", false), nested(faded, "", "", false), 0.0)?
+}
+
+test "a collapsed precomp keeps its time, start and end" {
+    let moving = blue_plate("0,0,0", "").replace("\"k\":[20,20,0]", "\"a\":1,\"k\":[{\"t\":0,\"s\":[10,20,0],\"o\":{\"x\":0,\"y\":0},\"i\":{\"x\":1,\"y\":1}},{\"t\":4,\"s\":[30,20,0]}]")
+    let slow = fold("a", "0,0,0", "20,20,0", ",\"sr\":2").replace("\"st\":0", "\"st\":1").replace("\"ip\":0", "\"ip\":2")
+    let doc = nested(slow, moving, "", true)
+    assert draws_same(doc, nested(moving, "", "", true).replace("\"t\":4", "\"t\":9").replace("\"t\":0", "\"t\":1"), 5.0)?
+    assert pixel(first_frame(doc, 1.0)?, 20, 20) == 0u32
+    // Remapped to a tenth of a second, which is frame 1.
+    let held = nested(slow.replace("\"sr\":2", "\"sr\":2,\"tm\":{\"k\":0.1}"), moving, "", true)
+    assert draws_same(held, nested(moving, "", "", true), 5.0)? == false
+    assert first_frame(held, 5.0)?.pixels == first_frame(nested(moving, "", "", true), 1.0)?.pixels
+}
+
+test "masks, effects, mattes and blend modes draw a collapsed precomp as a whole" {
+    let list = [
+        r#","masksProperties":[{"mode":"a","o":{"k":100},"pt":{"k":{"c":true,"v":[[-90,-90],[130,-90],[130,130],[-90,130]],"i":[[0,0],[0,0],[0,0],[0,0]],"o":[[0,0],[0,0],[0,0],[0,0]]}}}]"#,
+        r#","bm":1"#,
+        r#","tt":1"#,
+        r#","ef":[{"ty":21,"en":1,"ef":[{"ty":10,"v":{"k":0}},{"ty":7,"v":{"k":0}},{"ty":2,"v":{"k":[1,0,0,1]}},{"ty":7,"v":{"k":0}},{"ty":0,"v":{"k":0}},{"ty":0,"v":{"k":0}},{"ty":0,"v":{"k":1}}]}]"#,
+    ]
+    let cover = r#"{"ty":1,"td":1,"ip":0,"op":10,"st":0,"sw":40,"sh":40,"sc":"@ffffff","ks":{}},"#.replace("@", "#")
+    for k in 0..list.len() {
+        let open = parse(nested(fold("a", "0,0,0", "20,20,0", ""), "", "", true))?
+        let whole = parse(nested(fold("a", "0,0,0", "20,20,0", list[k]), "", "", true))?
+        assert open.layers[1].is_open() && !whole.layers[1].is_open()
+        // Its layers no longer dip behind the red one, but the camera outside still sees them.
+        if k == 1 || k == 3 { continue }
+        let wall = plate("ff0000", "38", "0,0,0", "20,20,2", "")
+        let whole_file = nested("${if k == 2 { cover } else { "" }}${fold("a", "0,0,0", "20,20,0", list[k])},$wall", blue_plate("0,50,0", ""), "", true)
+        let c = first_frame(whole_file, 0.0)?
+        let mixed = first_frame(nested("${fold("a", "0,0,0", "20,20,0", "")},$wall", blue_plate("0,50,0", ""), "", true), 0.0)?
+        let alone = first_frame(nested(blue_plate("0,50,0", ""), "", "", true), 0.0)?
+        let hidden: u64 = 0
+        for y in 0..40u64 {
+            for x in 0..40u64 {
+                if pixel(alone, x, y) != IS_BLUE { continue }
+                assert pixel(c, x, y) == IS_BLUE
+                if pixel(mixed, x, y) == IS_RED { hidden += 1 }
+            }
+        }
+        assert hidden > 50
+    }
+}
+
+test "a transform effect moves a collapsed precomp" {
+    let values = "0,0;10,0;1;100;100;0;0;0;100"
+    let list: Vec<str> = []
+    for v in values.split(";") { list.push(if v.contains(",") { "{\"ty\":3,\"v\":{\"k\":[$v]}}" } else { "{\"ty\":0,\"v\":{\"k\":$v}}" }) }
+    let all = ""
+    for k in 0..list.len() { if k > 0 { all.push(",") }; all.push(list[k]) }
+    let moved = fold("a", "0,0,0", "20,20,0", r#","ef":[{"ty":35,"en":1,"ef":[ALL]}]"#.replace("ALL", all))
+    let flat = plate("0000ff", "10", "0,0,0", "30,20,0", "")
+    assert draws_same(nested(moved, plate("0000ff", "10", "0,0,0", "20,20,0", ""), "", false), nested(flat, "", "", false), 0.0)?
+}
+
+test "expressions work in collapsed precomps, also when one is used twice" {
+    let turning = blue_plate("0,0,0", "").replace("\"ry\":{\"k\":0}", "\"ry\":{\"k\":0,\"x\":\"var $$bm_rt = 20 + time * 100;\"}")
+    let two = nested("${fold("a", "0,0,0", "12,20,0", "")},${fold("a", "0,0,0", "28,20,0", ",\"st\":-2")}", turning, "", true)
+    let flat = nested("${blue_plate("0,40,0", FOLLOWS)},${blue_plate("0,60,0", ",\"parent\":8")},${stand("0,0,0", "12,20,0")},${stand("0,0,0", "28,20,0").replace("\"ind\":9", "\"ind\":8")}", "", "", true)
+    assert draws_same(two, flat, 2.0)?
+}
+
+test "precomps that hold themselves many times come to an end" {
+    let more = [fold("a", "0,10,0", "21,20,0", "") for _ in 0..12]
+    let list = blue_plate("0,0,0", "")
+    for m in more { list.push(","); list.push(m) }
+    let doc = parse(nested(fold("a", "0,0,0", "20,20,0", ""), list, "", true))?
+    let r = Renderer.new(40, 40)
+    let c = r.draw(doc, 0.0)?
+    assert pixel(c, 20, 20) >> 24u32 == 255u32
+    let at = Comp { m: svg.tf_identity(), lens: .None, near: svg.tf_identity(), w: 40.0, h: 40.0, depth: 0, room: .None, fade: 1.0 }
+    let scene = Scene { stages: [r.stage(doc, 0, 0.0, at)], seats: [] }
+    r.work = Budget.frame()
+    r.fill_seats(doc, mut scene, 0)
+    assert scene.stages.len() <= MAX_SEATS && scene.seats.len() <= MAX_SEATS * 2
+    assert r.work.spent() >= scene.stages.len() * LAYER_COST
+}

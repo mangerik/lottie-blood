@@ -41,6 +41,8 @@ pub struct Renderer {
     /// Runs expressions, and the copies of layers it writes to.
     priv run: Run,
     priv copies: Vec<CompCopy>,
+    /// How many of those are in use.
+    priv lent: u64,
     priv edits: u64,
     /// Pixels held for layers that cut through each other.
     priv kept: u64,
@@ -64,7 +66,7 @@ pub fn Renderer.new(w: u64, h: u64) -> Renderer {
         w, h, spare: [],
         raster: svg.raster_scratch_new(w, h), stroke: svg.stroke_scratch_new(),
         path: svg.path_buf_new(256), outline: svg.path_buf_new(256), straight: [],
-        lens: .None, near: svg.tf_identity(), space: .None, run: Run.new(), copies: [], edits: 0, kept: 0, blurred: 0,
+        lens: .None, near: svg.tf_identity(), space: .None, run: Run.new(), copies: [], lent: 0, edits: 0, kept: 0, blurred: 0,
         work: Budget.frame(),
     }
 }
@@ -128,11 +130,12 @@ pub fn Renderer.draw(mut r: Renderer, doc: Doc, frame: f64) -> svg.Canvas fails 
 priv fn Renderer.frame(mut r: Renderer, doc: Doc, frame: f64, mut out: Sheet) fails { svg.Error } {
     r.look(.None, 0.0, 0.0)
     r.kept = 0
+    r.lent = 0
     r.work = Budget.frame()
     r.blurred = 0
     if doc.scripts.len() > 0 { r.run.start(doc) }
     if r.edits != doc.edits { r.copies.clear(); r.edits = doc.edits }
-    let at = Comp { m: r.fit(doc), lens: .None, near: svg.tf_identity(), w: doc.w.to_f64(), h: doc.h.to_f64(), depth: 0 }
+    let at = Comp { m: r.fit(doc), lens: .None, near: svg.tf_identity(), w: doc.w.to_f64(), h: doc.h.to_f64(), depth: 0, room: .None, fade: 1.0 }
     r.layers(doc, 0, frame + doc.ip, at, mut out)?
 }
 
@@ -159,29 +162,49 @@ pub fn Renderer.draw_into(mut r: Renderer, doc: Doc, frame: f64, mut out: [u8]) 
 }
 
 /// The composition around a layer: its place on the canvas, its size, and how deep it is nested.
+/// The layers of a collapsed precomp have the one around it here, with their place in it as `room`
+/// and the precomp's opacity as `fade`.
 @derive(Copy)
-priv struct Comp { m: svg.Transform, lens: Option<Lens>, near: svg.Transform, w: f64, h: f64, depth: u64 }
+pub struct Comp { m: svg.Transform, lens: Option<Lens>, near: svg.Transform, w: f64, h: f64, depth: u64, room: Option<Room>, fade: f64 }
 
 /// Draws composition `comp`: 0 is the main one, and others follow in the order of the assets.
 priv fn Renderer.layers(mut r: Renderer, doc: Doc, comp: u64, t: f64, at: Comp, mut out: Sheet) fails { svg.Error } {
-    if at.depth > MAX_DEPTH || !r.work.take(list_cost(doc.comp_layers(comp).view_of(), t)) { return }
-    if !doc.is_scripted(comp) { return r.stack(doc, doc.comp_layers(comp).view_of(), t, at, mut out)? }
+    if at.depth > MAX_DEPTH || !r.work.take(list_cost(doc.comp_layers(comp).view_of(), t, at.is_solid())) { return }
+    let scene = Scene { stages: [r.stage(doc, comp, t, at)], seats: [] }
+    r.fill_seats(doc, mut scene, 0)
+    r.stack(doc, scene, mut out)?
+    for s in mut scene.stages { r.give_back(mut s) }
+}
+
+/// Composition `comp` at `t`, with what its expressions say.
+pub fn Renderer.stage(mut r: Renderer, doc: Doc, comp: u64, t: f64, at: Comp) -> Stage {
+    if !doc.is_scripted(comp) { return Stage { comp, copy: [], t, at } }
     let copy = CompCopy { comp, layers: [] }
     for i in 0..r.copies.len() { if r.copies[i].comp == comp { copy = r.copies.swap_remove(i) ?? break; break } }
     if copy.layers.len() == 0 { copy.layers = doc.comp_layers(comp).to_owned() }
     r.run.resolve(doc, comp, mut copy.layers, t)
-    r.stack(doc, copy.layers, t, at, mut out)?
-    r.copies.push(move copy)
+    r.lent += 1
+    let CompCopy { layers, .. } = move copy
+    Stage { comp, copy: move layers, t, at }
 }
 
-priv fn Renderer.stack(mut r: Renderer, doc: Doc, list: [Layer], t: f64, at: Comp, mut out: Sheet) fails { svg.Error } {
-    let order = order_of(doc, list, t, at.w, at.h)
+/// Keeps the copy that a stage was working on for the next one.
+priv fn Renderer.give_back(mut r: Renderer, mut s: Stage) {
+    if s.copy.len() == 0 { return }
+    r.lent -= 1
+    r.copies.push(CompCopy { comp: s.comp, layers: std.mem.take(mut s.copy) })
+}
+
+priv fn Renderer.stack(mut r: Renderer, doc: Doc, scene: Scene, mut out: Sheet) fails { svg.Error } {
+    let order = order_of(doc, scene)
     let held = Held { parts: [], pixels: 0 }
     for i in 0..order.layers.len() {
-        let .Some(knot) = order.knot_at(i) else { r.layer(doc, list, order.layers[i], t, at, mut out)?; continue }
+        let s = scene.stages[order.stages[i]]
+        let list = s.list(doc).view_of()
+        let .Some(knot) = order.knot_at(i) else { r.layer(doc, list, order.layers[i], s.t, s.at, mut out)?; continue }
         let own = r.grab()?
-        r.layer(doc, list, order.layers[i], t, at, mut own)?
-        r.hold(mut held, order.knots[knot], i, list[order.layers[i]].blend, at, own, mut out)
+        r.layer(doc, list, order.layers[i], s.t, s.at, mut own)?
+        r.hold(mut held, order.knots[knot], i, list[order.layers[i]].blend, s.at, own, mut out)
         r.spare.push(move own)
     }
 }
@@ -215,12 +238,12 @@ pub fn Renderer.layer(mut r: Renderer, doc: Doc, list: [Layer], i: u64, t: f64, 
 pub fn Renderer.place(mut r: Renderer, doc: Doc, list: [Layer], i: u64, t: f64, at: Comp, alone: bool, mut out: Sheet) fails { svg.Error } {
     let l = list[i]
     if t < l.ip || t >= l.op || !l.is_drawn() { return }
-    let opacity = std.num.clamp<f64>(l.tr.opacity.num(t) / 100.0, 0.0, 1.0)
+    let opacity = std.num.clamp<f64>(l.tr.opacity.num(t) / 100.0, 0.0, 1.0) * at.fade
     if opacity <= 0.0 { return }
     let m = at.m
     r.space = .None
-    if in_space(list, i) {
-        let lens = Lens.of(at.m).mul(lens_of(list, i, t, at.w, at.h))
+    if at.room is .Some(_) || in_space(list, i) {
+        let lens = Lens.of(at.m).mul(lens_of(list, i, t, at))
         if l.ty == 5 { r.space = .Some(Space.of(list, i, t, at)) }
         if at.lens is .Some(b) { lens = b.mul(lens) }
         if lens.as_flat() is .Some(flat) {
@@ -249,15 +272,19 @@ priv fn Renderer.composite(mut r: Renderer, doc: Doc, list: [Layer], i: u64, t: 
     let opacity = full * fade
     if opacity <= 0.0 { return }
     let matted = l.matte > 0 && !alone
-    let clip = l.ty == 0 && (r.lens is .Some(_) || !covers(m, l.w, l.h, r.w, r.h))
+    let clip = l.ty == 0 && !l.collapsed && (r.lens is .Some(_) || !covers(m, l.w, l.h, r.w, r.h))
     let masked = l.masks.any { k => k.mode != .Skip }
     let plain = l.blend == 0 || l.blend > 16
+    let within = if l.collapsed { at.within(list, i, t, 1.0) } else { Comp { m, lens: r.lens, near: r.near, w: l.w, h: l.h, depth: at.depth + 1, room: .None, fade: 1.0 } }
     if opacity >= 1.0 && !clip && !masked && !matted && plain && count == 0 {
-        r.content(doc, l, t, m, at.depth, mut out)?
+        r.content(doc, l, t, m, within, mut out)?
         return
     }
     let own = r.grab()?
-    r.content(doc, l, t, m, at.depth, mut own)?
+    let (lens, near) = (r.lens, r.near)
+    r.content(doc, l, t, m, within, mut own)?
+    r.lens = lens
+    r.near = near
     if clip {
         let cover = r.grab()?
         to_path([boxed(l.w, l.h, m)], mut r.path)
@@ -267,12 +294,12 @@ priv fn Renderer.composite(mut r: Renderer, doc: Doc, list: [Layer], i: u64, t: 
     }
     if masked { r.mask(l, t, m, mut own)? }
     r.effects(doc, list, i, count, t, places, at, alone, mut own)?
-    if fade < 1.0 { let _ = r.wash(own.used, 0.5) }
+    if fade * at.fade < 1.0 { let _ = r.wash(own.used, 0.5) }
     if matted && i > 0 {
         let source = r.grab()?
         r.lens = at.lens
         r.near = at.near
-        r.layer(doc, list, i - 1, t, at, mut source)?
+        r.layer(doc, list, i - 1, t, at.unfaded(), mut source)?
         if l.matte >= 3 { to_luma(mut source) }
         keep(mut own, source, l.matte == 2 || l.matte == 4)
         r.spare.push(move source)
@@ -298,7 +325,7 @@ priv fn boxed(w: f64, h: f64, m: svg.Transform) -> Contour {
     c
 }
 
-priv fn Renderer.content(mut r: Renderer, doc: Doc, l: Layer, t: f64, m: svg.Transform, depth: u64, mut out: Sheet) fails { svg.Error } {
+priv fn Renderer.content(mut r: Renderer, doc: Doc, l: Layer, t: f64, m: svg.Transform, within: Comp, mut out: Sheet) fails { svg.Error } {
     if !r.work.take(LAYER_COST) { return }
     if l.ty == 4 {
         r.items(l.items, t, m, [], mut out)?
@@ -312,13 +339,7 @@ priv fn Renderer.content(mut r: Renderer, doc: Doc, l: Layer, t: f64, m: svg.Tra
             if a.id == l.asset { r.picture(a, m, mut out)?; break }
         }
     } else {
-        let inner = if l.has_remap { l.remap.num(t) } else { (t - l.st) / l.stretch }
-        for i in 0..doc.assets.len() {
-            if doc.assets[i].id != l.asset { continue }
-            let at = Comp { m, lens: r.lens, near: r.near, w: l.w, h: l.h, depth: depth + 1 }
-            r.layers(doc, i + 1, inner, at, mut out)?
-            break
-        }
+        if doc.comp_of(l) is .Some(i) { r.layers(doc, i, l.time_inside(t), within, mut out)? }
     }
     // Laying the layer over what is below it.
     let _ = r.wash(out.used, if l.blend > 0 { 5.0 } else if l.ty == 0 || l.matte > 0 || l.tr.opacity.num(t) < 100.0 { 0.5 } else { 0.0 })
@@ -326,10 +347,10 @@ priv fn Renderer.content(mut r: Renderer, doc: Doc, l: Layer, t: f64, m: svg.Tra
 
 /// What it takes to find the place of every layer in a list, parents and all. 3D layers are
 /// measured on the way, which costs as much as their outlines.
-priv fn list_cost(list: [Layer], t: f64) -> u64 {
+priv fn list_cost(list: [Layer], t: f64, solid: bool) -> u64 {
     let cost = list.len() * (list.len() * 4 + LAYER_COST)
     for l in list {
-        if !l.is_3d || l.ty != 4 || t < l.ip || t >= l.op { continue }
+        if !(l.is_3d || solid) || l.ty != 4 || t < l.ip || t >= l.op { continue }
         let side = Budget.side()
         let shapes: Vec<Contour> = []
         outlines(l.items, t, mut shapes, mut side)

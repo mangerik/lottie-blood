@@ -199,7 +199,20 @@ priv fn seen(list: [Layer], i: u64, t: f64, camera: Option<u64>) -> Plane {
         p.place(list[at].tr, t)
         at = index_of(list, list[at].parent) ?? break
     }
-    let .Some(c) = camera else { return p }
+    p.face(list, t, camera)
+    p
+}
+
+/// The way from a composition to what its camera sees.
+priv fn eye_of(list: [Layer], t: f64, camera: Option<u64>) -> Plane {
+    let p = Plane.flat()
+    p.face(list, t, camera)
+    p
+}
+
+/// Moves the plane into the view of `camera`, if there is one.
+priv fn Plane.face(mut p: Plane, list: [Layer], t: f64, camera: Option<u64>) {
+    let .Some(c) = camera else { return }
     // Outermost parent first.
     let chain: Vec<u64> = []
     let up = c
@@ -210,7 +223,6 @@ priv fn seen(list: [Layer], i: u64, t: f64, camera: Option<u64>) -> Plane {
     let k = chain.len()
     while k > 0 { k -= 1; p.unplace(list[chain[k]].tr, t, false, true) }
     p.unplace(list[c].tr, t, list[c].aims, false)
-    p
 }
 
 /// A projective map between planes: `(x, y)` goes to `(X / W, Y / W)`.
@@ -269,11 +281,10 @@ pub fn Lens.near(l: Lens, x: f64, y: f64) -> svg.Transform {
     svg.Transform { a, b, c, d, e: u - a * x - c * y, f: v - b * x - d * y }
 }
 
-/// How layer `i` lands on its composition, which is `w` by `h`.
-priv fn lens_of(list: [Layer], i: u64, t: f64, w: f64, h: f64) -> Lens {
-    // A camera sees 3D layers only.
-    let camera: Option<u64> = if list[i].is_3d { camera_of(list, t) } else { .None }
-    seen(list, i, t, camera).lens(view_through(list, camera, t, w, h))
+/// How layer `i` lands on the composition `at`.
+priv fn lens_of(list: [Layer], i: u64, t: f64, at: Comp) -> Lens {
+    let (p, v) = at.sees(list, i, t)
+    p.lens(v)
 }
 
 priv fn view_through(list: [Layer], camera: Option<u64>, t: f64, w: f64, h: f64) -> View {
@@ -296,45 +307,35 @@ pub fn Plane.lens(p: Plane, v: View) -> Lens {
 }
 
 /// A 3D layer while its place in the order is worked out: its corners as the camera sees them.
-/// `outline` is the box around its outlines, with the handles of curves.
-pub struct Card { layer: u64, plane: Plane, outline: (f64, f64, f64, f64), corners: Vec<[f64; 3]>, normal: [f64; 3], middle: f64 }
+/// `outline` is the box around its outlines, with the handles of curves, and `stage` is for layers.
+pub struct Card { stage: u64, layer: u64, plane: Plane, outline: (f64, f64, f64, f64), corners: Vec<[f64; 3]>, normal: [f64; 3], middle: f64 }
 
 /// Above this many neighbouring 3D layers, only their middles are compared.
 priv const MAX_COMPARED: u64 = 128
 
 /// The order to draw layers in, first the ones behind. Only neighbouring 3D layers change places.
-priv fn order_of(doc: Doc, list: [Layer], t: f64, w: f64, h: f64) -> Order {
-    let out: Vec<u64> = []
-    let knots: Vec<Knot> = []
+priv fn order_of(doc: Doc, scene: Scene) -> Order {
+    let out = Order { layers: [], stages: [], knots: [] }
     let run: Vec<Card> = []
-    let camera = camera_of(list, t)
-    let v = view_through(list, camera, t, w, h)
-    let i = list.len()
-    while i > 0 {
-        i -= 1
-        let l = list[i]
-        if l.is_matte || !l.is_drawn() || l.hidden || t < l.ip || t >= l.op { continue }
-        if l.is_3d {
-            run.push(card_of(doc, list, i, t, camera))
+    let v = scene.stages[0].view(doc)
+    for c in scene.seats {
+        if scene.stages[c.stage].is_solid(doc, c.layer) {
+            run.push(scene.stages[c.stage].card(doc, c))
         } else {
-            place_run(doc, list, t, v, mut run, mut out, mut knots)
-            out.push(i)
+            place_run(doc, scene, v, mut run, mut out)
+            out.layers.push(c.layer)
+            out.stages.push(c.stage)
         }
     }
-    place_run(doc, list, t, v, mut run, mut out, mut knots)
-    Order { layers: move out, knots: move knots }
+    place_run(doc, scene, v, mut run, mut out)
+    out
 }
 
-priv fn place_run(doc: Doc, list: [Layer], t: f64, v: View, mut run: Vec<Card>, mut out: Vec<u64>, mut knots: Vec<Knot>) {
+priv fn place_run(doc: Doc, scene: Scene, v: View, mut run: Vec<Card>, mut out: Order) {
     let order = settle(run, v.has_camera)
-    if run.len() <= MAX_COMPARED { find_knots(doc, list, t, run, order, v, out.len(), mut knots) }
-    for i in order { out.push(run[i].layer) }
+    if run.len() <= MAX_COMPARED { find_knots(doc, scene, run, order, v, out.layers.len(), mut out.knots) }
+    for i in order { out.layers.push(run[i].layer); out.stages.push(run[i].stage) }
     run.clear()
-}
-
-priv fn card_of(doc: Doc, list: [Layer], i: u64, t: f64, camera: Option<u64>) -> Card {
-    let (box, outline) = list[i].boxes(doc, t, mut Budget.side())
-    Card.on(i, seen(list, i, t, camera), box, outline)
 }
 
 /// A card that covers `box` in the plane `p`.
@@ -344,7 +345,7 @@ pub fn Card.on(i: u64, p: Plane, box: (f64, f64, f64, f64), outline: (f64, f64, 
     let long = std.f64.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
     if long > 1e-9 { for k in 0..3u64 { n[k] /= long } }
     let middle = (corners[0][2] + corners[2][2]) / 2.0
-    Card { layer: i, plane: p, outline, corners: move corners, normal: n, middle }
+    Card { stage: 0, layer: i, plane: p, outline, corners: move corners, normal: n, middle }
 }
 
 /// Where the corners of a box in the plane are.
@@ -422,7 +423,7 @@ pub fn Layer.bounds(l: Layer, doc: Doc, t: f64) -> (f64, f64, f64, f64) { l.boun
 pub fn Layer.bounds_within(l: Layer, doc: Doc, t: f64, mut work: Budget) -> (f64, f64, f64, f64) { l.boxes(doc, t, mut work).0 }
 
 /// The layer's bounds, and a box that also holds the handles of its curves.
-priv fn Layer.boxes(l: Layer, doc: Doc, t: f64, mut work: Budget) -> ((f64, f64, f64, f64), (f64, f64, f64, f64)) {
+pub fn Layer.boxes(l: Layer, doc: Doc, t: f64, mut work: Budget) -> ((f64, f64, f64, f64), (f64, f64, f64, f64)) {
     let whole: (f64, f64, f64, f64) = (0.0, 0.0, l.w, l.h)
     if l.ty == 0 || l.ty == 1 { return (whole, whole) }
     if l.ty == 2 {

@@ -153,6 +153,8 @@ pub struct Layer {
     pub blend: u64,
     pub effects: Vec<Effect>,
     pub is_3d: bool,
+    /// For precomps: whether its layers take part in the composition around it ("collapse transformations").
+    pub collapsed: bool,
     /// For cameras: the distance at which things have their own size, and whether the anchor is
     /// a point to look at.
     pub zoom: Prop,
@@ -767,6 +769,7 @@ priv fn parse_layer(o: std.json.Value, fps: f64, mut c: Ctx) -> Layer {
         has_remap, remap: move remap,
         blend, effects: move effects,
         is_3d: flag_of(o, "ddd") && ty != CAMERA,
+        collapsed: ty == 0 && (flag_of(o, "ct") || flag_of(o, "cp")),
         zoom: prop_at(o, "pe", mut c, Prop.of(0.0)),
         aims: if o.get_view("ks") is .Some(ks) { ks.get_view("a") is .Some(_) } else { false },
         text: if ty == 5 { parse_text(o, mut c) } else { Text.none() },

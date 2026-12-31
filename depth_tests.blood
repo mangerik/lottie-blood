@@ -23,9 +23,18 @@ priv fn scene(layers: str, eye: bool) -> str {
 priv fn knots_in(text: str) -> (u64, u64) fails { Error } {
     let doc = parse(text)?
     let sum: u64 = 0
-    let order = order_of(doc, doc.layers, 0.0, 40.0, 40.0)
+    let order = flat_order(doc)
     for k in order.knots { sum += k.to - k.from }
     (order.knots.len(), sum)
+}
+
+/// The order of a file with no precomps.
+priv fn flat_order(doc: Doc) -> Order {
+    let r = Renderer.new(40, 40)
+    let at = Comp { m: svg.tf_identity(), lens: .None, near: svg.tf_identity(), w: 40.0, h: 40.0, depth: 0, room: .None, fade: 1.0 }
+    let scene = Scene { stages: [r.stage(doc, 0, 0.0, at)], seats: [] }
+    r.fill_seats(doc, mut scene, 0)
+    order_of(doc, scene)
 }
 
 priv const IS_RED: u32 = 0xFF0000FFu32
@@ -120,7 +129,7 @@ test "a label on a tilted card stays above it" {
         for eye in [true, false] {
             let label = plate("ff0000", "6", turn, "20,20,0", "").replace("\"a\":{\"k\":[3,3,0]}", "\"a\":{\"k\":[3,12,0]}")
             let doc = parse(scene("$label,${plate("0000ff", "30", turn, "20,20,0", "")}", eye))?
-            let order = order_of(doc, doc.layers, 0.0, 40.0, 40.0).layers
+            let order = flat_order(doc).layers
             let n = doc.layers.len()
             assert order[order.len() - 1] == n - 2 && order[order.len() - 2] == n - 1
         }
@@ -162,12 +171,12 @@ test "too many pixels to keep fall back to one order" {
     let doc = parse(scene("${plate("ff0000", "30", "0,45,0", "20,20,0", "")},${plate("0000ff", "30", "0,-45,0", "20,20,0", "")}", false))?
     let r = Renderer.new(40, 40)
     let good = r.draw(doc, 0.0)?
-    let order = order_of(doc, doc.layers, 0.0, 40.0, 40.0)
+    let order = flat_order(doc)
     let own = r.grab()?
     own.used = Box { x0: 0, y0: 0, x1: 40, y1: 40 }
     fill_box(mut own.c.pixels, 40, own.used, IS_RED)
     let out = r.grab()?
-    let at = Comp { m: svg.tf_identity(), lens: .None, near: svg.tf_identity(), w: 40.0, h: 40.0, depth: 0 }
+    let at = Comp { m: svg.tf_identity(), lens: .None, near: svg.tf_identity(), w: 40.0, h: 40.0, depth: 0, room: .None, fade: 1.0 }
     let held = Held { parts: [], pixels: 0 }
     r.kept = MAX_KEPT
     r.hold(mut held, order.knots[0], 0, 0, at, own, mut out)

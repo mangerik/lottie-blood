@@ -161,7 +161,7 @@ The player is an `EventTarget` that sends `frame` and `state` events.
 | **Compositing** | Opacity, alpha and luma mattes, masks in every mode, with expansion and feather | |
 | **Blend modes** | All 16 in the format | |
 | **Effects** | Gaussian blur, drop shadow, fill, tint, tritone, stroke, levels, set matte (alpha), transform, radial wipe | Others |
-| **3D** | Layers, rotation, orientation, parenting, cameras, depth order, layers that cut through each other | 3D inside a precomp mixing with layers outside it, lights |
+| **3D** | Layers, rotation, orientation, parenting, cameras, depth order, layers that cut through each other, also across collapsed precomps | Lights, which the After Effects exporter leaves out |
 
 ### Expressions
 
@@ -205,6 +205,8 @@ The picture above shows `features.json`, with one cell per feature. 23 of its 25
 
 **Crossing 3D layers** are in `crossing.json`. Each pixel stacks them by depth, so there is no seam where they meet. As files of their own, its four scenes match lottie-web's HTML player with a lowest SSIM of 0.9844. Inside precomps, as in the sample, that player puts what the camera sees in the wrong place.
 
+**Collapsed precomps** are in `nested.json`. When a file marks a precomp with After Effects' *collapse transformations*, its layers share the camera, depth order and crossings of the composition around it, and are not cut off at its edges. Frames are identical to those of a file with the same layers written flat. lottie-web ignores the mark: its HTML player always shares the space, with a lowest SSIM of 0.9968, and its SVG player always cuts the layers off. A precomp with a mask, matte, effect or blend mode is drawn as a whole.
+
 **Gradient highlights** match lottie-web with a lowest SSIM of 0.9988. The mask modes lighten, darken and difference, which it draws as plain adding, are tested by calculation instead. Both are in `paint.json`.
 
 **Letters in 3D** are in `letters.json`. On a 3D layer every letter turns in space by itself, as in After Effects, while lottie-web flattens them onto their layer. Compared with a file that has one 3D layer per letter, the lowest SSIM is 0.9957. Letter blur, checked the same way, gives 0.9992.
@@ -241,6 +243,7 @@ blood test
 | `eval.blood` | Keyframes, easing and transforms |
 | `geom.blood`, `modify.blood`, `merge.blood` | Contours, trimming and dashes, path modifiers, and merge paths |
 | `space.blood`, `depth.blood` | 3D layers, cameras and depth order, and layers that cross |
+| `nest.blood` | Collapsed precomps |
 | `text.blood`, `font.blood`, `variable.blood`, `letters.blood`, `cff.blood`, `kerning.blood` | Text layout and animators, and the font reader |
 | `script.blood`, `expression.blood`, `host.blood` | The expression parser, its interpreter, and what scripts can see and call |
 | `effects.blood`, `reveal.blood` | Blend modes and layer effects |

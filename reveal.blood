@@ -99,7 +99,7 @@ priv fn Renderer.set_matte(mut r: Renderer, doc: Doc, list: [Layer], e: Effect, 
     r.lens = at.lens
     r.near = at.near
     let source = r.grab()?
-    r.place(doc, list, i, t, at, true, mut source)?
+    r.place(doc, list, i, t, at.unfaded(), true, mut source)?
     keep(mut own, source, false)
     let _ = r.wash(own.used, 1.0)
     r.spare.push(move source)

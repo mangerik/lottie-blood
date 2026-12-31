@@ -12,8 +12,8 @@ namespace lottie
 /// wrong somewhere. All other pairs keep it, so edges that only touch look the same as ever.
 pub struct Knot { from: u64, to: u64, near: Vec<[f64; 3]>, mixed: Vec<bool> }
 
-/// The order to draw layers in, and which of them are knotted together.
-pub struct Order { layers: Vec<u64>, knots: Vec<Knot> }
+/// The order to draw layers in, and which of them are knotted together. Layer `layers[k]` is on stage `stages[k]`.
+pub struct Order { layers: Vec<u64>, stages: Vec<u64>, knots: Vec<Knot> }
 
 /// What 3D layers are seen through: a camera at a distance of `zoom`, or nothing when that is 0.
 @derive(Copy)
@@ -28,7 +28,7 @@ priv const TOUCH: f64 = 0.01
 priv const ANYWHERE: f64 = 1e6
 
 priv fn Card.with_box(c: Card, b: (f64, f64, f64, f64)) -> Card {
-    Card { layer: c.layer, plane: c.plane, outline: c.outline, corners: c.plane.corners(b), normal: c.normal, middle: c.middle }
+    Card { stage: c.stage, layer: c.layer, plane: c.plane, outline: c.outline, corners: c.plane.corners(b), normal: c.normal, middle: c.middle }
 }
 
 /// How far the corners of `c` get from the plane of `other`.
@@ -52,12 +52,23 @@ priv fn Face.of(doc: Doc, l: Layer, t: f64, c: Card, v: View) -> Face {
     Face { box, card: c.with_box(box), back, near }
 }
 
+/// The card of a layer with a box around all that it may paint.
+priv fn Stage.loose(s: Stage, doc: Doc, c: Card) -> Card {
+    let list = s.list(doc)
+    c.with_box(list[c.layer].reach(doc, s.t, c))
+}
+
+priv fn Stage.face(s: Stage, doc: Doc, c: Card, v: View) -> Face {
+    let list = s.list(doc)
+    Face.of(doc, list[c.layer], s.t, c, v)
+}
+
 /// Finds the layers of `run`, drawn in `order`, that this order gets wrong somewhere. `first` is where
 /// they start in the whole drawing order.
-priv fn find_knots(doc: Doc, list: [Layer], t: f64, run: [Card], order: [u64], v: View, first: u64, mut out: Vec<Knot>) {
+priv fn find_knots(doc: Doc, scene: Scene, run: [Card], order: [u64], v: View, first: u64, mut out: Vec<Knot>) {
     let n = order.len()
     if n < 2 { return }
-    let loose = [run[i].with_box(list[run[i].layer].reach(doc, t, run[i])) for i in order]
+    let loose = [scene.stages[run[i].stage].loose(doc, run[i]) for i in order]
     let spans = [c.span(v) for c in loose]
     let faces: Vec<Option<Face>> = [.None for _ in 0..n]
     let wrong: Vec<bool> = [false for _ in 0..n * n]
@@ -67,7 +78,7 @@ priv fn find_knots(doc: Doc, list: [Layer], t: f64, run: [Card], order: [u64], v
         for b in a + 1..n {
             if !meets(spans[a], spans[b]) || is_behind(loose[a], loose[b], v) { continue }
             for k in [a, b] {
-                if faces[k] is .None { faces[k] = .Some(Face.of(doc, list[loose[k].layer], t, run[order[k]], v)) }
+                if faces[k] is .None { faces[k] = .Some(scene.stages[loose[k].stage].face(doc, run[order[k]], v)) }
             }
             if faces[a] is .Some(x) && faces[b] is .Some(y) {
                 if hides(x, y, v) { ends[a] = b; wrong[a * n + b] = true; wrong[b * n + a] = true }

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Collapsed precomps share the camera, depth order and crossings of the composition around them.
+
 ## 0.1.0 (2026-12-31)
 
 The first release. It is an early prototype: expect breaking changes.
