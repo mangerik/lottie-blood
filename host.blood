@@ -77,6 +77,7 @@ pub fn Layer.prop_of(l: Layer, h: Host) -> Option<view Prop> from { l } {
     if kind == 't' { return l.tr.field(name) }
     if kind == 'e' { return control_of(l.effects[h.path[0]], h.path[1]) }
     if kind == 'm' && name == "maskexpansion" { return .Some(l.masks[h.path[0]].spread) }
+    if kind == 'm' && name == "maskfeather" { return .Some(l.masks[h.path[0]].feather) }
     if kind == 'm' { return if name == "maskopacity" { .Some(l.masks[h.path[0]].opacity) } else { .Some(l.masks[h.path[0]].path) } }
     if kind == 'r' { return .Some(l.remap) }
     if kind == 'z' { return .Some(l.zoom) }
@@ -225,7 +226,7 @@ pub fn Run.host_member(mut r: Run, doc: Doc, me: Prop, h: Host, name: str) -> Va
             r.oops<Val>("reads `$name` of a text, which is not supported")?
         },
         .Mask => {
-            if key == "maskpath" || key == "maskopacity" || key == "maskexpansion" { return r.host(h.to(.Prop, "m$key"))? }
+            if key == "maskpath" || key == "maskopacity" || key == "maskexpansion" || key == "maskfeather" { return r.host(h.to(.Prop, "m$key"))? }
             r.oops<Val>("reads `$name` of a mask, which is not supported")?
         },
         .Effect => { let i = r.str(name.clone())?; r.host_call(doc, me, h, [i])? },

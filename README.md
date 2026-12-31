@@ -18,7 +18,7 @@ Lottie Blood reads [Lottie](https://lottie.github.io) (Bodymovin) JSON and draws
 
 - **Video from the command line.** MP4, GIF, WebM with transparency, or single PNG frames.
 - **Video templates.** Swap text, pictures and colors, and make one video per row of a CSV file.
-- **Small on the web.** The module is about 275 KB gzipped and imports nothing.
+- **Small on the web.** The module is about 280 KB gzipped and imports nothing.
 - **Checked against lottie-web.** Frames are compared with the reference player, pixel by pixel.
 - **Honest about gaps.** The tool lists features a file uses that it cannot draw yet.
 
@@ -60,13 +60,13 @@ It has been built and tested on Linux x86-64.
 | Option | What it does |
 |---|---|
 | `--set NAME=VALUE` | Replaces the text, picture or color of the layer called `NAME` |
-| `--font NAME=FILE.ttf` | Uses a font file for the font called `NAME` in the animation |
+| `--font NAME=FILE` | Uses a font file for the font called `NAME` in the animation |
 
 WebM keeps transparency. MP4 and GIF are drawn on white.
 
 Images can be inside the JSON or beside it. Files are only read from the animation's own folder and the folders in it.
 
-Text is drawn from the letter shapes in the JSON when the file has them. Otherwise it needs a TrueType font, from `--font` or, failing that, the closest one installed on the system.
+Text is drawn from the letter shapes in the JSON when the file has them. Otherwise it needs a TrueType or OpenType font, from `--font` or, failing that, the closest one installed on the system.
 
 ## Templates
 
@@ -126,7 +126,7 @@ player.play();
 | `loadImages(base)` | Load images inside the file and, given a `base` URL, ones beside it. Resolves to the ids that failed |
 | `setImage(id, blob)` | Supply one image yourself |
 | `set(name, value)` | Replace the text or color of a layer |
-| `setFont(name, bytes)` | Supply a TrueType font |
+| `setFont(name, bytes)` | Supply a TrueType or OpenType font |
 | `speed`, `loop` | Playback rate, and whether to repeat |
 | `info` | Size, frame rate, frame count, warnings, replaceable fields, and the images and fonts still to load |
 | `close()` | Free the animation's memory |
@@ -138,11 +138,11 @@ The player is an `EventTarget` that sends `frame` and `state` events.
 | Area | Supported | Not yet |
 |---|---|---|
 | **Layers** | Shape, solid, null, precomp, text, camera, image (PNG, JPEG, WebP) | Audio |
-| **Text** | Embedded letters, TrueType fonts, text boxes, tracking, animators with range selectors | OpenType CFF fonts, text on a path, 3D letters |
+| **Text** | Embedded letters, TrueType and OpenType fonts, text boxes, text on a path, tracking, animators with range selectors | Variable fonts, ligatures and kerning, 3D letters |
 | **Shapes** | Path, rectangle, ellipse, star, polygon, group, repeater, rounded corners, merge paths | Other path modifiers |
 | **Paint** | Fill, stroke, dashes, linear and radial gradients | Gradient highlight |
 | **Animation** | Easing, hold, motion paths, trim paths, parenting, time remapping, auto-orient, [expressions](#expressions) | |
-| **Compositing** | Opacity, alpha and luma mattes, masks (add, subtract, intersect) with expansion | Other mask modes, mask feather |
+| **Compositing** | Opacity, alpha and luma mattes, masks (add, subtract, intersect) with expansion and feather | Other mask modes |
 | **Blend modes** | All 16 in the format | |
 | **Effects** | Gaussian blur, drop shadow, fill, tint, tritone | Others |
 | **3D** | Layers, rotation, orientation, parenting, cameras, depth order | Layers that cut through each other, 3D inside an uncollapsed precomp mixing with layers outside it, lights |
@@ -172,6 +172,7 @@ Three to ten frames of each sample are compared with lottie-web 5.12.2 in Chromi
 | `adrock` | 690×913 | 0.9995 |
 | `images` | 600×600 | 0.9991 |
 | `text` | 600×600 | 0.9991 |
+| `textpath` | 600×600 | 0.9991 |
 | `bodymovin` | 1820×275 | 0.9983 |
 | `effects` | 600×600 | 0.9978 |
 | `space` | 640×480 | 0.9975 |
@@ -183,7 +184,7 @@ The picture above shows `features.json`, with one cell per feature. 23 of its 25
 - **First cell of the fourth row:** an inverted mask, which lottie-web only applies right of and below the layer's origin.
 - **Last cell:** a repeater with a negative offset, where lottie-web draws two of the three copies on top of each other.
 
-**Merge paths** are why `happy2027` scores lowest: lottie-web leaves them out, so the dots in its digits spill over the outline instead of staying inside. Lottie Blood follows the file, and its merging is tested on random pairs of shapes instead. `shapes.json` shows every mode, along with auto-orient and mask expansion.
+**Merge paths** are why `happy2027` scores lowest: lottie-web leaves them out, so the dots in its digits spill over the outline instead of staying inside. Lottie Blood follows the file, and its merging is tested on random pairs of shapes instead. `shapes.json` shows every mode, along with auto-orient, mask expansion and mask feather, which lottie-web leaves out too.
 
 Other known differences: `valueAtTime` on another layer includes that layer's expression, as in After Effects, while lottie-web leaves it out. A mask that expands gets round corners here and square ones there. And lottie-web turns 3D orientations at an even speed, while Lottie Blood follows the easing in the file.
 
@@ -213,7 +214,7 @@ blood test
 | `eval.blood` | Keyframes, easing and transforms |
 | `geom.blood`, `merge.blood` | Contours, trimming and dashes, and merge paths |
 | `space.blood` | 3D layers, cameras and depth order |
-| `text.blood`, `font.blood` | Text layout and animators, and the TrueType reader |
+| `text.blood`, `font.blood`, `cff.blood` | Text layout and animators, and the font reader |
 | `script.blood`, `expression.blood`, `host.blood` | The expression parser, its interpreter, and what scripts can see and call |
 | `effects.blood` | Blend modes and layer effects |
 | `template.blood` | Replacing text, pictures and colors |

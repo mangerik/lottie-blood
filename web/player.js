@@ -69,7 +69,7 @@ export class LottiePlayer extends EventTarget {
     return this.#give(id, rgba, (at, n, data, size) => this.#m.e.lottie_image(this.#handle, at, n, width, height, data, size));
   }
 
-  /** Supplies the TrueType file for one of `info.fonts`, and draws. Returns whether it could be read. */
+  /** Supplies the TrueType or OpenType file for one of `info.fonts`, and draws. Returns whether it could be read. */
   setFont(name, bytes) {
     const ok = this.#give(name, new Uint8Array(bytes), (at, n, data, size) => this.#m.e.lottie_font(this.#handle, at, n, data, size));
     if (ok) this.draw();

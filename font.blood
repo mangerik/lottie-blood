@@ -1,4 +1,4 @@
-/// TrueType outlines: enough of the format to place and draw single characters.
+/// TrueType and OpenType fonts: enough of the format to place and draw single characters.
 namespace lottie
 
 /// A parsed font file. Reads past the end of a damaged file give zeros, never a trap.
@@ -15,6 +15,8 @@ pub struct Font {
     metrics: u64,
     cmap: u64,
     cmap_wide: bool,
+    /// The outlines of an OpenType font. They replace `loca` and `glyf`.
+    cff: Option<Cff>,
 }
 
 priv fn u16_at(d: [u8], at: u64) -> u64 {
@@ -34,7 +36,7 @@ priv fn table_at(d: [u8], base: u64, tag: str) -> u64 {
     0
 }
 
-/// Reads a `.ttf`, or the first font of a `.ttc`. None for other formats, including CFF outlines.
+/// Reads a `.ttf` or `.otf`, or the first font of a `.ttc`. None for other formats.
 pub fn Font.parse(move data: Vec<u8>) -> Option<Font> {
     let base: u64 = if u32_at(data, 0) == 0x7474_6366 { u32_at(data, 12) } else { 0 }
     let head = table_at(data, base, "head")
@@ -44,7 +46,10 @@ pub fn Font.parse(move data: Vec<u8>) -> Option<Font> {
     let glyf = table_at(data, base, "glyf")
     let hmtx = table_at(data, base, "hmtx")
     let maps = table_at(data, base, "cmap")
-    if head == 0 || hhea == 0 || maxp == 0 || loca == 0 || glyf == 0 || hmtx == 0 || maps == 0 { return .None }
+    let curves = table_at(data, base, "CFF ")
+    let cff: Option<Cff> = if curves != 0 { Cff.parse(data, curves) } else { .None }
+    if head == 0 || hhea == 0 || maxp == 0 || hmtx == 0 || maps == 0 { return .None }
+    if cff is .None && (loca == 0 || glyf == 0) { return .None }
     let upem = u16_at(data, head + 18).to_f64()
     if upem < 16.0 { return .None }
     let narrow: u64 = 0
@@ -62,7 +67,7 @@ pub fn Font.parse(move data: Vec<u8>) -> Option<Font> {
     let metrics = u16_at(data, hhea + 34)
     .Some(Font {
         data: move data, upem, ascent, glyphs, long_loca, loca, glyf, hmtx, metrics,
-        cmap: if wide != 0 { wide } else { narrow }, cmap_wide: wide != 0,
+        cmap: if wide != 0 { wide } else { narrow }, cmap_wide: wide != 0, cff: move cff,
     })
 }
 
@@ -106,7 +111,7 @@ pub fn Font.advance(f: Font, glyph: u64) -> f64 {
 /// The outline of a glyph for a text size of 1, with y pointing down.
 pub fn Font.outline(f: Font, glyph: u64) -> Vec<Contour> {
     let out: Vec<Contour> = []
-    f.gather(glyph, 0, mut out)
+    if f.cff is .Some(c) { c.draw(f.data, glyph, mut out) } else { f.gather(glyph, 0, mut out) }
     let k = 1.0 / f.upem
     for c in mut out { c.transform(svg.tf_scale(k, -k)) }
     out

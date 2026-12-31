@@ -38,7 +38,20 @@ pub struct Animator {
     pub fill: Option<Prop>, pub stroke: Option<Prop>, pub stroke_width: Option<Prop>,
 }
 
+/// Text that runs along one of the layer's masks.
+pub struct TextPath {
+    pub mask: u64,
+    /// Where the text starts, counted along the path.
+    pub first: Prop,
+    pub reverse: Prop,
+    /// Turns letters with the path.
+    pub across: Prop,
+    /// Spreads the letters over the whole path.
+    pub force: Prop,
+}
+
 pub struct Text {
+    pub path: Option<TextPath>,
     pub styles: Vec<TextStyle>,
     pub animators: Vec<Animator>,
     /// What animators turn letters around: 1 = letters, 2 = words, 3 = lines, 4 = everything.
@@ -74,6 +87,7 @@ priv struct Letter {
     /// Size of the letter's group, its start within the group, and the group's number.
     span: f64,
     add: f64,
+    group: u64,
     /// Which unit of each animator's selector this letter belongs to.
     unit: Vec<u64>,
     shift: f64,
@@ -88,7 +102,7 @@ priv struct Lines {
     units: Vec<u64>,
 }
 
-pub fn Text.none() -> Text { Text { styles: [], animators: [], group: 1, group_align: Prop.pair(0.0, 0.0), script: 0 } }
+pub fn Text.none() -> Text { Text { path: .None, styles: [], animators: [], group: 1, group_align: Prop.pair(0.0, 0.0), script: 0 } }
 
 pub fn Text.at(x: Text, t: f64) -> u64 {
     let i: u64 = 0
@@ -209,6 +223,7 @@ priv fn place(d: Doc, f: FontRef, x: Text, text: [u32], size: f64, line_height: 
     let line: u64 = 0
     let sum: f64 = 0.0
     let open: u64 = 0
+    let group: u64 = 0
     let n = text.len()
     for i in 0..n {
         let c = text[i]
@@ -222,7 +237,7 @@ priv fn place(d: Doc, f: FontRef, x: Text, text: [u32], size: f64, line_height: 
             line += 1
         }
         if c == 32u32 { trailing += w + gap } else { pen += w + gap + trailing; trailing = 0.0 }
-        letters.push(Letter { code: c, line, breaks, width: w, span: w, add: 0.0, unit: [], shift: 0.0 })
+        letters.push(Letter { code: c, line, breaks, width: w, span: w, add: 0.0, group, unit: [], shift: 0.0 })
         if x.group == 2 || x.group == 3 {
             letters[i].add = sum
             sum += w
@@ -232,7 +247,10 @@ priv fn place(d: Doc, f: FontRef, x: Text, text: [u32], size: f64, line_height: 
                 for k in open..i + 1 { letters[k].span = sum }
                 open = i + 1
                 sum = 0.0
+                group += 1
             }
+        } else {
+            group += 1
         }
     }
     widths.push(pen)
@@ -333,7 +351,56 @@ priv fn shift_lines(mut n: Lines, x: Text, s: TextStyle, t: f64) {
     for l in mut n.letters { l.shift = extra[l.line] }
 }
 
-pub fn Renderer.text(mut r: Renderer, d: Doc, x: Text, t: f64, m: svg.Transform, mut out: Sheet) fails { svg.Error } {
+/// A path as short straight pieces, to find places along it.
+priv struct Track {
+    /// The corners, and how far along the path each one is.
+    x: Vec<f64>, y: Vec<f64>, at: Vec<f64>,
+    long: f64,
+    closed: bool,
+}
+
+priv fn Track.of(p: TextPath, masks: [Mask], t: f64) -> Option<Track> {
+    if p.mask >= masks.len() { return .None }
+    let c = Contour.from_vertices(masks[p.mask].path.at(t), masks[p.mask].closed)
+    if c.segs.len() == 0 { return .None }
+    let back = p.reverse.num(t) != 0.0
+    let k = Track { x: [], y: [], at: [], long: 0.0, closed: c.closed }
+    let n = c.segs.len()
+    for i in 0..n {
+        let s = c.segs[if back { n - 1 - i } else { i }]
+        let steps: u64 = if s.x0 == s.x1 && s.y0 == s.y1 && s.x2 == s.x3 && s.y2 == s.y3 { 1 } else { 150 }
+        for j in 0..=steps {
+            let u = j.to_f64() / steps.to_f64()
+            let (x, y) = s.at(if back { 1.0 - u } else { u })
+            let last = k.x.len()
+            if last > 0 {
+                let d = dist(k.x[last - 1], k.y[last - 1], x, y)
+                if !(d > 1e-9) { continue }
+                k.long += d
+            }
+            k.x.push(x); k.y.push(y); k.at.push(k.long)
+        }
+    }
+    if k.x.len() > 1 { .Some(move k) } else { .None }
+}
+
+/// The point `far` along the path and the direction there, in degrees. An open path goes on
+/// straight beyond its ends.
+priv fn Track.point(k: Track, far: f64) -> (f64, f64, f64) {
+    let want = far
+    if k.closed { want = far - std.f64.floor(far / k.long) * k.long }
+    let low: u64 = 0
+    let high = k.at.len() - 1
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if k.at[mid] < want { low = mid } else { high = mid }
+    }
+    let u = (want - k.at[low]) / (k.at[high] - k.at[low])
+    let turn = std.f64.atan2(k.y[high] - k.y[low], k.x[high] - k.x[low]) * 180.0 / std.f64.PI
+    (mix(k.x[low], k.x[high], u), mix(k.y[low], k.y[high], u), turn)
+}
+
+pub fn Renderer.text(mut r: Renderer, d: Doc, x: Text, masks: [Mask], t: f64, m: svg.Transform, mut out: Sheet) fails { svg.Error } {
     if x.styles.len() == 0 { return }
     let s = x.styles[x.at(t)]
     let .Some(which) = d.font_index(s.font) else { return }
@@ -347,11 +414,19 @@ pub fn Renderer.text(mut r: Renderer, d: Doc, x: Text, t: f64, m: svg.Transform,
     let pen: f64 = 0.0
     let down: f64 = 0.0
     let first = true
-    for l in n.letters {
+    let track: Option<Track> = if x.path is .Some(p) { Track.of(p, masks, t) } else { .None }
+    let on_path = track is .Some(_)
+    // How far along the path the next letter is, for text on one.
+    let along: f64 = 0.0
+    let fresh = true
+    let count = n.letters.len()
+    for i in 0..count {
+        let l = n.letters[i]
         if l.breaks {
             pen = 0.0
             down += n.line_height + (if first { 1.0 } else { 0.0 })
             first = false
+            fresh = true
             continue
         }
         let w: Vec<f64> = [x.animators[a].weight(l.unit[a], n.units[a], t) for a in 0..x.animators.len()]
@@ -362,7 +437,24 @@ pub fn Renderer.text(mut r: Renderer, d: Doc, x: Text, t: f64, m: svg.Transform,
         let stroke = s.stroke.clone()
         let stroke_width = s.stroke_width
         let opacity: f64 = 1.0
+        let slide: f64 = 0.0
+        if track is .Some(k) {
+            if x.path is .Some(p) {
+                if fresh { along = p.first.num(t) + (k.long - n.widths[l.line]) * slack }
+                if fresh || n.letters[i - 1].group != l.group { along += l.span / 2.0 }
+                if p.force.num(t) != 0.0 {
+                    // The first and the last letter touch the ends.
+                    let a = n.letters[0].span / 2.0
+                    let b = n.letters[count - 1].span / 2.0
+                    let part = if count > 1 { l.group.to_f64() / (count - 1).to_f64() } else { 0.0 }
+                    along = p.first.num(t) + a + (k.long - p.first.num(t) - a - b) * part
+                }
+            }
+            fresh = false
+        }
         for a in 0..w.len() {
+            if x.animators[a].pos is .Some(p) { let (px, _) = p.xy(t); slide += px * w[a] }
+            if x.animators[a].anchor is .Some(p) { let (ax, _) = p.xy(t); slide += ax * w[a] }
             if x.animators[a].tracking is .Some(p) { if pen != 0.0 || s.align != 0 { pen += p.num(t) * w[a] } }
             if x.animators[a].anchor is .Some(p) { let (ax, ay) = p.xy(t); k = svg.tf_mul(svg.tf_translate(-ax * w[a], -ay * w[a]), k) }
         }
@@ -387,7 +479,8 @@ pub fn Renderer.text(mut r: Renderer, d: Doc, x: Text, t: f64, m: svg.Transform,
             if an.stroke is .Some(p) { toward_color(mut stroke, p.at(t), w[a]) }
         }
         for a in 0..w.len() {
-            if x.animators[a].pos is .Some(p) { let (px, py) = p.xy(t); k = svg.tf_mul(svg.tf_translate(px * w[a], py * w[a]), k) }
+            // Along a path, `slide` has moved the letter sideways already.
+            if x.animators[a].pos is .Some(p) { let (px, py) = p.xy(t); k = svg.tf_mul(svg.tf_translate(if on_path { 0.0 } else { px * w[a] }, py * w[a]), k) }
         }
         let left = pen + center + mid
         let top = down + cap - s.rise
@@ -397,7 +490,16 @@ pub fn Renderer.text(mut r: Renderer, d: Doc, x: Text, t: f64, m: svg.Transform,
             let room = if s.box.len() == 4 { s.box[2] } else { 0.0 }
             left += l.shift + (room - n.widths[l.line]) * slack
         }
-        k = svg.tf_mul(svg.tf_translate(left, top), k)
+        if track is .Some(way) {
+            let (px, py, turn) = way.point(along + mid + slide)
+            k = svg.tf_mul(svg.tf_translate(0.0, down + cap - s.rise), k)
+            if x.path is .Some(p) { if p.across.num(t) != 0.0 { k = svg.tf_mul(svg.tf_rotate_deg(turn), k) } }
+            k = svg.tf_mul(svg.tf_translate(px, py), k)
+            for a in 0..w.len() { if x.animators[a].tracking is .Some(p) { along += p.num(t) * w[a] } }
+            if i + 1 < count && n.letters[i + 1].group != l.group { along += l.span / 2.0 + gap + (if x.group == 2 || x.group == 3 { l.width } else { 0.0 }) }
+        } else {
+            k = svg.tf_mul(svg.tf_translate(left, top), k)
+        }
         pen += l.width + gap
         if opacity > 0.0 { r.letter(d, f, l.code, n.size, svg.tf_mul(m, k), fill, stroke, stroke_width, opacity, t, mut out)? }
     }

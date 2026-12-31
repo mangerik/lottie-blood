@@ -32,7 +32,7 @@ output{font-variant-numeric:tabular-nums}
 #fields input[type=color]{width:52px;padding:6px;cursor:pointer}
 #facts{flex-basis:100%;margin:0;font-size:14px;font-variant-numeric:tabular-nums}
 </style></head><body>
-<header><h1>Lottie Blood player</h1><div id="samples"></div><label class="file">Open files<input id="file" type="file" multiple accept=".json,.png,.jpg,.jpeg,.webp,.ttf,.ttc"></label></header>
+<header><h1>Lottie Blood player</h1><div id="samples"></div><label class="file">Open files<input id="file" type="file" multiple accept=".json,.png,.jpg,.jpeg,.webp,.ttf,.otf,.ttc"></label></header>
 <main id="stage"><canvas id="view" role="img" aria-label="Animation"></canvas><p id="note" role="status" hidden></p></main>
 <footer>
 <div id="fields"></div>
@@ -96,7 +96,7 @@ function report(failed = []) {
   const { warnings } = player.info, images = player.info.images.filter(i => i.path), parts = [];
   if (warnings.length) parts.push(warnings.map(w => w[0].toUpperCase() + w.slice(1) + ".").join(" "));
   if (images.length) parts.push("Drop these images here too: " + images.map(i => base(i.path)).join(", ") + ".");
-  if (player.info.fonts.length) parts.push("Drop a .ttf file here for the font " + player.info.fonts[0] + ".");
+  if (player.info.fonts.length) parts.push("Drop a .ttf or .otf file here for the font " + player.info.fonts[0] + ".");
   if (failed.length) parts.push("Could not read the images " + failed.join(", ") + ".");
   note(parts.join(" "));
 }
@@ -128,7 +128,7 @@ async function read(files) {
   if (!player || !rest.length) return;
   const bad = [];
   for (const f of rest) {
-    if (/\.tt[fc]$/i.test(f.name)) {
+    if (/\.(tt[fc]|otf)$/i.test(f.name)) {
       if (!player.info.fonts.length || !player.setFont(player.info.fonts[0], await f.arrayBuffer())) bad.push(f.name);
       continue;
     }

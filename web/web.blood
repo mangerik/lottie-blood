@@ -91,7 +91,7 @@ pub fn set_image(player: u64, id: [u8], width: u32, height: u32, rgba: [u8]) -> 
     } ?? false
 }
 
-/// Supplies the TrueType file for the font called `name`.
+/// Supplies the TrueType or OpenType file for the font called `name`.
 @export("lottie_font")
 pub fn set_font(player: u64, name: [u8], file: [u8]) -> bool {
     let key = std.bytes.to_str(name) catch { _ => return false }

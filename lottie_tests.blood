@@ -566,3 +566,85 @@ test "a merge that would take too long leaves the shapes alone" {
     let noise: Vec<Contour> = [Contour.from_vertices(v, true)]
     assert merge(many([noise.clone(), noise.clone()]), .Intersect).len() == 2
 }
+
+priv fn red_at(c: svg.Canvas, x: u64, y: u64) -> f64 { (pixel(c, x, y) & 255u32).to_f64() }
+
+test "a feathered mask fades across its edge" {
+    let c = first_frame(r##"{"v":"5.7.0","fr":10,"ip":0,"op":10,"w":60,"h":40,"layers":[{"ty":1,"ip":0,"op":10,"st":0,"sw":60,"sh":40,"sc":"#ff0000",
+"masksProperties":[{"mode":"a","inv":false,"o":{"k":100},"f":{"k":[20,0]},"pt":{"k":{"i":[[0,0],[0,0],[0,0],[0,0]],"o":[[0,0],[0,0],[0,0],[0,0]],"v":[[30,10],[90,10],[90,30],[30,30]],"c":true}}}],"ks":{}}]}"##, 0.0)?
+    // Half on the edge, nearly nothing and nearly everything ten units away, and sharp up and down.
+    assert std.f64.abs((red_at(c, 29, 20) + red_at(c, 30, 20)) / 2.0 - 127.5) < 4.0
+    assert red_at(c, 18, 20) < 12.0
+    assert red_at(c, 42, 20) > 243.0
+    assert red_at(c, 35, 9) == 0.0
+}
+
+/// One line of `ab` along a path from 0, 20 to 0, 20 plus `end`.
+priv fn on_path(style: str, options: str) -> str {
+    text_file(style, "").replace(r#""m":{"g":1"#, r#""p":{"m":0,OPTIONS},"m":{"g":1"#.replace("OPTIONS", options))
+        .replace(r#""ks":{"p":{"k":[0,20]}}"#, r#""ks":{},"masksProperties":[{"mode":"n","pt":{"k":{"i":[[0,0],[0,0]],"o":[[0,0],[0,0]],"v":[[10,0],[10,40]],"c":false}}}]"#)
+}
+
+test "text on a path goes along it and turns with it" {
+    // Straight down: letters 5 wide and 5 tall, 10 apart, lie to the right of the path.
+    let c = first_frame(on_path(r#""t":"ab","j":0"#, r#""f":{"k":4},"p":{"k":1}"#), 0.0)?
+    assert pixel(c, 12, 6) == 0xFF0000FFu32
+    assert pixel(c, 12, 11) == 0u32
+    assert pixel(c, 12, 16) == 0xFF0000FFu32
+    assert pixel(c, 7, 6) == 0u32
+    // Upright letters keep standing.
+    let up = first_frame(on_path(r#""t":"ab","j":0"#, r#""f":{"k":10},"p":{"k":0}"#), 0.0)?
+    assert pixel(up, 7, 12) == 0xFF0000FFu32
+    // The other way round, from the bottom up, and to the left of the path.
+    let back = first_frame(on_path(r#""t":"ab","j":0"#, r#""r":{"k":1},"p":{"k":1}"#), 0.0)?
+    assert pixel(back, 7, 37) == 0xFF0000FFu32
+    // Aligned to the end of the path.
+    let end = first_frame(on_path(r#""t":"ab","j":1"#, r#""p":{"k":1}"#), 0.0)?
+    assert pixel(end, 12, 32) == 0xFF0000FFu32
+    assert pixel(end, 12, 12) == 0u32
+    // A path that is not there leaves the text straight.
+    let lost = first_frame(on_path(r#""t":"ab","j":0"#, r#""p":{"k":1}"#).replace(r#""m":0"#, r#""m":9"#).replace(r#""ks":{},"mask"#, r#""ks":{"p":{"k":[0,20]}},"mask"#), 0.0)?
+    assert pixel(lost, 2, 17) == 0xFF0000FFu32
+}
+
+/// An OpenType font with the single letter `a`: a line, a curve and two more lines.
+priv const SMALL_OTF: str = """
+4f54544f0006004000020020434646201b86e4fc0000010400000047636d6170000c00b4000000d00000003468656164308967c20000006c000000366868656105de025b000000a4000000
+24686d747804b000640000014c000000086d61787000025000000000c800000006000100000001000067aab9915f0f3cf5000303e800000000e75b927700000000e75b9277006400000258
+01f4000000030002000000000000000100000320ff38000002bc00640064025800010000000000000000000000000000000200005000000200000000000200000003000000140003000100
+00001400040020000000040004000100000061ffff00000061ffffffa000010000000001000401000101010254000101010fef8bf8ecf88805ac0f8bd212af110000000000004200020101
+021e0e8bef018bbd0313c0ef8b15f888068bf75c27f7c0fb5c8b08fb5c060e0001f4000002bc0064
+"""
+
+priv fn from_hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let high: Option<u8> = .None
+    for b in std.bytes.of_str(text) {
+        if b < 48u8 { continue }
+        let v = if b > 57u8 { b - 87u8 } else { b - 48u8 }
+        if high is .Some(h) { out.push(h * 16u8 + v); high = .None } else { high = .Some(v) }
+    }
+    out
+}
+
+test "an OpenType font gives its curves" {
+    let bytes = from_hex(SMALL_OTF)
+    let made = Font.parse(bytes.clone())
+    assert made is .Some(_)
+    let .Some(font) = made else { return }
+    let g = font.glyph(97u32)
+    assert g == 1
+    assert near(font.advance(g), 0.7)
+    let list = font.outline(g)
+    assert list.len() == 1
+    let s = list[0].segs
+    assert s.len() == 4
+    assert near(s[0].x0, 0.1) && near(s[0].x3, 0.6) && near(s[0].y0, 0.0)
+    assert near(s[1].x1, 0.6) && near(s[1].y1, -0.2) && near(s[1].x2, 0.5) && near(s[1].y2, -0.5) && near(s[1].x3, 0.3)
+    assert near(s[3].x3, 0.1) && near(s[3].y3, 0.0)
+    assert font.outline(0).len() == 0
+    // Cut off anywhere, it is refused or draws something, and never stops the program.
+    for n in 0..bytes.len() {
+        if Font.parse([bytes[i] for i in 0..n]) is .Some(f) { assert f.outline(1).len() < 10 }
+    }
+}

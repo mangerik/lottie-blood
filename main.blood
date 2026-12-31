@@ -10,7 +10,7 @@ priv const USAGE: str = r"usage:
                                               one video per row, {#} is the row number
 options:
   --set NAME=VALUE      replace the text, picture or #rrggbb color of the layer called NAME
-  --font NAME=FILE.ttf  use this file for the font called NAME in the animation
+  --font NAME=FILE      use this file for the font called NAME in the animation
 WebM keeps transparency. MP4 and GIF are drawn on white. Videos need ffmpeg.
 "
 
@@ -38,10 +38,11 @@ priv fn pixels_of(doc: Doc, frame: u64, opaque: bool) -> Result<Vec<u8>, svg.Err
     }
 }
 
-/// Asks fontconfig for the installed font closest to `f`: its file and its real name.
-priv fn installed(f: FontRef) -> Option<(str, str)> needs { std.sys.Process } {
+/// Asks fontconfig for the installed font closest to `f`: its file and its real name. `format` can
+/// ask for more, in fontconfig's own notation.
+priv fn installed(f: FontRef, format: str) -> Option<(str, str)> needs { std.sys.Process } {
     let c = std.sys.command("fc-match")
-    for a in ["-f", "%{file}\n%{family[0]} %{style[0]}", "${f.family}:style=${f.style}:fontformat=TrueType"] { std.sys.arg(mut c, a) }
+    for a in ["-f", "%{file}\n%{family[0]} %{style[0]}", "${f.family}:style=${f.style}$format"] { std.sys.arg(mut c, a) }
     let out = std.sys.run_bytes(c, 65536) catch { _ => return .None }
     if !(out.status is .Code(0)) { return .None }
     let text = std.text.from_utf8_lossy(out.stdout)
@@ -56,20 +57,21 @@ priv fn load_fonts(mut doc: Doc, given: [(str, str)]) needs { std.sys.Fs, std.sy
         let (name, path) = g
         let bytes = std.sys.Fs.read(path) catch { _ => fail Stop { message: "cannot read $path" } }
         if doc.font_index(name) is .None { fail Stop { message: "the animation has no font called $name" } }
-        if !doc.set_font(name, move bytes) { fail Stop { message: "$path is not a TrueType font" } }
+        if !doc.set_font(name, move bytes) { fail Stop { message: "$path is not a TrueType or OpenType font" } }
     }
     for name in doc.missing_fonts() {
-        let found: Option<(str, str)> = if doc.font_index(name) is .Some(i) { installed(doc.fonts[i]) } else { .None }
-        if found is .Some(pair) {
+        // The closest font may be in a format that cannot be read. TrueType always can.
+        for format in ["", ":fontformat=TrueType"] {
+            let found: Option<(str, str)> = if doc.font_index(name) is .Some(i) { installed(doc.fonts[i], format) } else { .None }
+            let .Some(pair) = found else { continue }
             let (path, real) = pair
-            let bytes = std.sys.Fs.read(path) catch { _ => { doc.warnings.push("font $name, whose file cannot be read"); continue } }
-            if doc.set_font(name, move bytes) {
-                let i = doc.font_index(name) ?? 0
-                if real != "${doc.fonts[i].family} ${doc.fonts[i].style}" { doc.warnings.push("font $name is not installed, drawn with $real") }
-                continue
-            }
+            let bytes = std.sys.Fs.read(path) catch { _ => continue }
+            if !doc.set_font(name, move bytes) { continue }
+            let i = doc.font_index(name) ?? 0
+            if real != "${doc.fonts[i].family} ${doc.fonts[i].style}" { doc.warnings.push("font $name is not installed, drawn with $real") }
+            break
         }
-        doc.warnings.push("text in font $name, which was not found. Give it with --font")
+        if doc.missing_fonts().any({ n => n == name }) { doc.warnings.push("text in font $name, which was not found. Give it with --font") }
     }
 }
 

@@ -101,6 +101,7 @@ pub fn Run.resolve(mut r: Run, doc: Doc, comp: u64, mut list: Vec<Layer>, t: f64
             r.fix(doc, comp, i, mut list[i].masks[k].path, t)
             r.fix(doc, comp, i, mut list[i].masks[k].opacity, t)
             r.fix(doc, comp, i, mut list[i].masks[k].spread, t)
+            r.fix(doc, comp, i, mut list[i].masks[k].feather, t)
         }
         for k in 0..list[i].effects.len() {
             for j in 0..list[i].effects[k].values.len() { r.fix(doc, comp, i, mut list[i].effects[k].values[j], t) }
@@ -197,6 +198,15 @@ pub fn Run.fix_text(mut r: Run, doc: Doc, comp: u64, i: u64, mut x: Text, t: f64
         for s in mut x.styles { s.text = made.clone() }
     }
     r.fix(doc, comp, i, mut x.group_align, t)
+    let way = x.path.clone()
+    if way is .Some(p) {
+        let q = p.clone()
+        r.fix(doc, comp, i, mut q.first, t)
+        r.fix(doc, comp, i, mut q.reverse, t)
+        r.fix(doc, comp, i, mut q.across, t)
+        r.fix(doc, comp, i, mut q.force, t)
+        x.path = .Some(move q)
+    }
     for k in 0..x.animators.len() {
         r.fix(doc, comp, i, mut x.animators[k].start, t)
         r.fix_maybe(doc, comp, i, mut x.animators[k].end, t)

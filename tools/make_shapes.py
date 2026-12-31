@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes samples/shapes.json: merge paths, auto-orient and mask expansion, one per cell.
+"""Writes samples/shapes.json: merge paths, auto-orient, mask expansion and mask feather, one per cell.
 
 With `--no-merge` it leaves out the merge paths, which lottie-web does not draw, to compare the rest.
 """
@@ -55,7 +55,7 @@ lead = add(12, [group(rc(34, 18, r=5), fl(blue))], p=road(12, loop), ao=1)
 add(12, [group(el(12), fl(gold))], p=k([-24, 0]), parent=lead["ind"])
 for cell, spread in ((13, an((0, 0), (60, 14))), (14, an((0, 0), (60, -10)))):
     corners = path([[-22, -22], [22, -22], [22, 22], [-22, 22]])["ks"]
-    add(cell, [group(rc(100, 100), fl(green if cell == 13 else gold))], hasMask=True, masksProperties=[{"inv": False, "mode": "a", "pt": corners, "o": k(100), "x": spread}])
+    add(cell, [group(rc(100, 100), fl(green if cell == 13 else gold))], hasMask=True, masksProperties=[{"inv": False, "mode": "a", "pt": corners, "o": k(100), "x": spread, **({} if plain or cell == 13 else {"f": an((0, [0, 0]), (60, [16, 16]))})}])
 for i in range(10 if plain else 0, 15): add(i, [group(rc(110, 110, r=14), fl(pale))])
 layers.append({"ty": 1, "ind": len(layers) + 1, "sw": 600, "sh": 360, "sc": "#ffffff", "ip": 0, "op": 60, "st": 0, "sr": 1, "bm": 0, "ks": {"a": k([0, 0]), "p": k([0, 0]), "s": k([100, 100]), "r": k(0), "o": k(100)}})
 out = sys.argv[-1] if sys.argv[-1].endswith(".json") else os.path.join(os.path.dirname(os.path.abspath(__file__)), "../samples/shapes.json")

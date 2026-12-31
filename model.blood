@@ -115,6 +115,8 @@ pub struct Mask {
     pub opacity: Prop,
     /// How far the edge moves out, or in when it is negative.
     pub spread: Prop,
+    /// How wide the edge fades, across and down.
+    pub feather: Prop,
 }
 
 pub struct Layer {
@@ -614,7 +616,15 @@ priv fn parse_text(o: std.json.Value, mut c: Ctx) -> Text {
         }
         x.script = parse_expression(d, mut c)
     }
-    if t.get_view("p") is .Some(p) { if p.get_view("m") is .Some(_) { warn(mut c, "text on a path") } }
+    if t.get_view("p") is .Some(p) { if p.get_view("m") is .Some(_) {
+        let last = prop_at(p, "l", mut c, Prop.of(0.0))
+        if last.keys.len() > 0 || last.fixed.any({ v => v != 0.0 }) { warn(mut c, "the last margin of text on a path") }
+        x.path = .Some(TextPath {
+            mask: std.num.max<i64>(int_of(p, "m", 0), 0).to_u64(),
+            first: prop_at(p, "f", mut c, Prop.of(0.0)), reverse: prop_at(p, "r", mut c, Prop.of(0.0)),
+            across: prop_at(p, "p", mut c, Prop.of(1.0)), force: prop_at(p, "a", mut c, Prop.of(0.0)),
+        })
+    } }
     if t.get_view("m") is .Some(m) {
         x.group = std.num.max<i64>(int_of(m, "g", 1), 1).to_u64()
         x.group_align = prop_at(m, "a", mut c, Prop.pair(0.0, 0.0))
@@ -675,8 +685,6 @@ priv fn parse_layer(o: std.json.Value, fps: f64, mut c: Ctx) -> Layer {
                 let known: MaskMode = if mode == "a" { .Add } else if mode == "s" { .Subtract }
                     else if mode == "i" { .Intersect } else { .Skip }
                 if known == .Skip && mode != "n" { warn(mut c, "mask mode `$mode`") }
-                let feather = prop_at(m, "f", mut c, Prop.of(0.0))
-                if feather.keys.len() > 0 || feather.fixed.any({ v => v != 0.0 }) { warn(mut c, "mask feather") }
                 masks.push(Mask {
                     name: text_of(m, "nm"),
                     mode: known,
@@ -685,6 +693,7 @@ priv fn parse_layer(o: std.json.Value, fps: f64, mut c: Ctx) -> Layer {
                     path: prop_at(m, "pt", mut c, Prop.none()),
                     opacity: prop_at(m, "o", mut c, Prop.of(100.0)),
                     spread: prop_at(m, "x", mut c, Prop.of(0.0)),
+                    feather: prop_at(m, "f", mut c, Prop.pair(0.0, 0.0)),
                 })
             }
         }

@@ -269,7 +269,7 @@ priv fn Renderer.content(mut r: Renderer, doc: Doc, l: Layer, t: f64, m: svg.Tra
         to_path([boxed(l.w, l.h, m)], mut r.path)
         r.fill(svg.tf_identity(), .NonZero, premul(l.color, 0, 1.0), mut out)
     } else if l.ty == 5 {
-        r.text(doc, l.text, t, m, mut out)?
+        r.text(doc, l.text, l.masks, t, m, mut out)?
     } else if l.ty == 2 {
         for a in doc.assets {
             if a.id == l.asset { r.picture(a, m, mut out)?; break }
@@ -606,6 +606,12 @@ priv fn Renderer.mask(mut r: Renderer, l: Layer, t: f64, m: svg.Transform, mut o
             r.fill(m, .NonZero, WHITE, mut edge)
             if spread > 0.0 { over(mut cover, edge, 1.0) } else { keep(mut cover, edge, true) }
             r.spare.push(move edge)
+        }
+        let (fx, fy) = k.feather.xy(t)
+        if fx > 0.0 || fy > 0.0 {
+            // A Gaussian this wide fades over about the distance asked for.
+            let zoom = r.zoom(m) * 0.3
+            blur(mut cover, std.num.max<f64>(fx, 0.0) * zoom, std.num.max<f64>(fy, 0.0) * zoom)
         }
         if k.inverted { cover.used = all; flip(mut cover.c.pixels) }
         let opacity = k.opacity.num(t) / 100.0
