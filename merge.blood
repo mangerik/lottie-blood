@@ -37,6 +37,9 @@ priv fn Nodes.of(mut n: Nodes, x: f64, y: f64) -> u64 {
 /// player. Counted in comparisons of two curves.
 priv const MAX_WORK: u64 = 60_000_000
 
+/// What one step of the search for a crossing counts for.
+priv const STEP_COST: u64 = 10
+
 /// Combines operands in order. Each is a run of contours that counts as one filled shape.
 /// Shapes that would take too long are left as they are.
 pub fn merge(operands: Vec<Vec<Contour>>, mode: MergeMode) -> Vec<Contour> {
@@ -211,12 +214,15 @@ priv fn outline(mut edges: Vec<Edge>, mode: MergeMode, size: f64, mut whole: boo
     }
     for i in 0..edges.len() {
         let before = nodes.x.len()
+        let steps: u64 = 0
         for j in i + 1..edges.len() {
             if edges[i].x0 > edges[j].x1 + nodes.near || edges[j].x0 > edges[i].x1 + nodes.near { continue }
             if edges[i].y0 > edges[j].y1 + nodes.near || edges[j].y0 > edges[i].y1 + nodes.near { continue }
-            cross(mut edges, i, j, mut nodes)
+            steps += cross(mut edges, i, j, mut nodes)
+            // Curves that lie on each other take long to tell apart.
+            if steps * STEP_COST > work { work = 0; return [] }
         }
-        if !spend(mut work, edges.len() - i + (nodes.x.len() - before + 1) * nodes.x.len()) { return [] }
+        if !spend(mut work, steps * STEP_COST + edges.len() - i + (nodes.x.len() - before + 1) * nodes.x.len()) { return [] }
     }
     let pieces: Vec<Piece> = []
     let count: u64 = 0
@@ -278,8 +284,8 @@ priv fn repeats(pieces: Vec<Piece>, c: Cubic, from: u64, to: u64, near: f64) -> 
     false
 }
 
-/// Cuts edges `i` and `j` wherever they meet.
-priv fn cross(mut edges: Vec<Edge>, i: u64, j: u64, mut nodes: Nodes) {
+/// Cuts edges `i` and `j` wherever they meet, and returns how many steps that took.
+priv fn cross(mut edges: Vec<Edge>, i: u64, j: u64, mut nodes: Nodes) -> u64 {
     let budget: u64 = 3000
     let a = Span { c: edges[i].c, from: 0.0, to: 1.0, straight: edges[i].straight }
     let b = Span { c: edges[j].c, from: 0.0, to: 1.0, straight: edges[j].straight }
@@ -291,6 +297,7 @@ priv fn cross(mut edges: Vec<Edge>, i: u64, j: u64, mut nodes: Nodes) {
             if edges[other].c.nearest(nodes.x[n], nodes.y[n], edges[other].straight, nodes.near * 4.0) is .Some(t) { edges[other].cuts.push((t, n)) }
         }
     }
+    3000 - budget
 }
 
 /// The part of an edge between two parameters.

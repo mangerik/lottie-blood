@@ -86,7 +86,7 @@ test "versions compare by number" {
 }
 
 test "unsupported features are reported" {
-    let doc = parse(file(r#"{"ty":"zz"}"#, ""))?
+    let doc = parse(file(r#"{"ty":"wp"}"#, ""))?
     assert doc.warnings.len() == 1
 }
 

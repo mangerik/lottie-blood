@@ -1,0 +1,529 @@
+/// Path modifiers that bend outlines: pucker & bloat, zig zag, twist and offset path.
+///
+/// All but twist follow lottie-web, quirks included. lottie-web has no twist, so that one
+/// follows how After Effects draws it.
+namespace lottie
+
+@derive(Copy)
+pub enum Warp {
+    /// How far points go to the middle, where 1 is all the way.
+    Pucker(f64),
+    ZigZag(ZigZag),
+    Twist(Twist),
+    Offset(Offset),
+}
+
+@derive(Copy)
+pub struct ZigZag { pub size: f64, pub ridges: f64, pub smooth: bool }
+
+/// `angle` is in degrees. `x` and `y` are the center, seen from the middle of the outline.
+@derive(Copy)
+pub struct Twist { pub angle: f64, pub x: f64, pub y: f64 }
+
+/// `join` is 1 for miter, 2 for round and 3 for bevel.
+@derive(Copy)
+pub struct Offset { pub amount: f64, pub join: u64, pub limit: f64 }
+
+/// Bounds for files full of noise: how far things go, how many curves one modifier may make by
+/// cutting others up, how many a twist may make of one, how many it takes to not offset them, and
+/// how many boxes an offset may compare.
+priv const FAR: f64 = 1.0e7
+priv const MAX_AMOUNT: f64 = 1.0e6
+priv const MAX_CURVES: u64 = 8_000
+priv const MAX_TWISTED: u64 = 256
+priv const MAX_OFFSET: u64 = 3_000
+priv const MAX_TESTS: u64 = 1_000_000
+
+/// A number from the file, within reason. NaN counts as 0.
+priv fn tame(v: f64, most: f64) -> f64 { if v == v { std.num.clamp<f64>(v, -most, most) } else { 0.0 } }
+
+/// What an item does to the outlines above it at `t`, if it is one of these modifiers.
+pub fn Item.warp_at(it: Item, t: f64) -> Option<Warp> {
+    match it.kind {
+        .Pucker => .Some(.Pucker(tame(it.amount.num(t), MAX_AMOUNT) / 100.0)),
+        .ZigZag => .Some(.ZigZag(ZigZag {
+            size: tame(it.size.num(t), MAX_AMOUNT), ridges: std.f64.floor(tame(it.ridges.num(t), MAX_AMOUNT) + 0.5), smooth: it.points.num(t) == 2.0,
+        })),
+        .Twist => {
+            let (x, y) = it.pos.xy(t)
+            .Some(.Twist(Twist { angle: tame(it.amount.num(t), MAX_AMOUNT), x: tame(x, MAX_AMOUNT), y: tame(y, MAX_AMOUNT) }))
+        },
+        .Offset => .Some(.Offset(Offset { amount: tame(it.amount.num(t), MAX_AMOUNT), join: it.join, limit: tame(it.limit.num(t), MAX_AMOUNT) })),
+        _ => .None,
+    }
+}
+
+/// Changes the contours of `list` from `first` on, each in its own space: a group that scales a
+/// path also scales what a modifier below the group does to it.
+pub fn warp_placed(mut list: Vec<Contour>, places: [svg.Transform], first: u64, by: Warp) {
+    for i in first..list.len() {
+        if only_moves(places[i]) { continue }
+        // Squeezed flat, so there is nothing to see.
+        let .Some(back) = places[i].invert() else { list[i].segs.clear(); continue }
+        list[i].transform(back)
+    }
+    warp(mut list, first, by)
+    for i in first..list.len() { if !only_moves(places[i]) { list[i].transform(places[i]) } }
+}
+
+priv fn only_moves(m: svg.Transform) -> bool { m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 }
+
+/// Changes the contours of `list` from `first` on.
+pub fn warp(mut list: Vec<Contour>, first: u64, by: Warp) {
+    let idle = match by { .Pucker(r) => r == 0.0, .ZigZag(z) => z.size == 0.0, .Twist(w) => w.angle == 0.0, .Offset(o) => o.amount == 0.0 }
+    if idle { return }
+    let count: u64 = 0
+    for i in first..list.len() { count += list[i].segs.len() }
+    if count == 0 { return }
+    // The most pieces one curve may become.
+    let pieces = std.num.max<u64>(MAX_CURVES / count, 1)
+    if by is .Offset(_) { if count > MAX_OFFSET { return } }
+    let tests = MAX_TESTS
+    for i in first..list.len() {
+        let made: Vec<Cubic> = []
+        let closed = list[i].closed
+        let ok = list[i].segs.all { s => s.within(FAR) }
+        if !ok { continue }
+        for run in list[i].runs() {
+            closed = run.closed
+            match by {
+                .Pucker(r) => run.pucker(r, mut made),
+                .ZigZag(z) => run.zig_zag(z, pieces - 1, mut made),
+                .Twist(w) => run.twist(w, std.num.min<u64>(pieces, MAX_TWISTED), mut made),
+                .Offset(o) => run.offset(o, mut tests, mut made),
+            }
+        }
+        for s in mut made { s = s.tamed() }
+        list[i] = Contour { segs: move made, closed }
+    }
+}
+
+priv fn Cubic.within(c: Cubic, far: f64) -> bool {
+    is_near(c.x0, far) && is_near(c.y0, far) && is_near(c.x1, far) && is_near(c.y1, far)
+        && is_near(c.x2, far) && is_near(c.y2, far) && is_near(c.x3, far) && is_near(c.y3, far)
+}
+
+/// NaN is not near.
+priv fn is_near(v: f64, far: f64) -> bool { std.f64.abs(v) <= far }
+
+priv fn Cubic.tamed(c: Cubic) -> Cubic {
+    if c.within(FAR) { return c }
+    Cubic {
+        x0: tame(c.x0, FAR), y0: tame(c.y0, FAR), x1: tame(c.x1, FAR), y1: tame(c.y1, FAR),
+        x2: tame(c.x2, FAR), y2: tame(c.y2, FAR), x3: tame(c.x3, FAR), y3: tame(c.y3, FAR),
+    }
+}
+
+/// The connected parts of a contour. A trim that wraps around an open path leaves two.
+priv fn Contour.runs(c: Contour) -> Vec<Contour> {
+    let out: Vec<Contour> = []
+    let from: u64 = 0
+    for i in 1..=c.segs.len() {
+        if i < c.segs.len() && same(c.segs[i - 1].x3, c.segs[i].x0) && same(c.segs[i - 1].y3, c.segs[i].y0) { continue }
+        out.push(Contour { segs: c.segs[from..i].to_vec(), closed: c.closed && i - from == c.segs.len() })
+        from = i
+    }
+    out
+}
+
+pub fn Cubic.flip(c: Cubic) -> Cubic { Cubic { x0: c.x3, y0: c.y3, x1: c.x2, y1: c.y2, x2: c.x1, y2: c.y1, x3: c.x0, y3: c.y0 } }
+
+/// The same outline drawn the other way, from the same point if it is closed.
+pub fn Contour.reverse(mut c: Contour) {
+    let n = c.segs.len()
+    let segs: Vec<Cubic> = []
+    for i in 0..n { segs.push(c.segs[n - 1 - i].flip()) }
+    c.segs = move segs
+}
+
+/// Forgets the drawing direction of boxes and ellipses, except above a modifier here for which
+/// it matters. Other modifiers have never looked at it.
+pub fn settle_directions(mut items: Vec<Item>, below: bool) {
+    let matters = below
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        let k = items[i].kind
+        if k == .Pucker || k == .ZigZag || k == .Twist || k == .Offset { matters = true }
+        if k == .Group { settle_directions(mut items[i].kids, matters) }
+        if !matters && (k == .Rect || k == .Ellipse) { items[i].reversed = false }
+    }
+}
+
+// Points and angles. As in lottie-web, angles go counterclockwise while y goes down.
+
+@derive(Copy)
+priv struct Spot { x: f64, y: f64 }
+
+priv fn Spot.to(a: Spot, b: Spot, t: f64) -> Spot { Spot { x: a.x * (1.0 - t) + b.x * t, y: a.y * (1.0 - t) + b.y * t } }
+priv fn Spot.away(p: Spot, angle: f64, by: f64) -> Spot { Spot { x: p.x + std.f64.cos(angle) * by, y: p.y - std.f64.sin(angle) * by } }
+priv fn Spot.far_from(a: Spot, b: Spot) -> f64 { dist(a.x, a.y, b.x, b.y) }
+
+/// lottie-web's idea of equal. Next to zero it is strict.
+priv fn alike(a: f64, b: f64) -> bool { 1.0e5 * std.f64.abs(a - b) <= std.num.min<f64>(std.f64.abs(a), std.f64.abs(b)) }
+priv fn Spot.is(a: Spot, b: Spot) -> bool { alike(a.x, b.x) && alike(a.y, b.y) }
+
+priv fn Cubic.a(c: Cubic) -> Spot { Spot { x: c.x0, y: c.y0 } }
+priv fn Cubic.b(c: Cubic) -> Spot { Spot { x: c.x1, y: c.y1 } }
+priv fn Cubic.c(c: Cubic) -> Spot { Spot { x: c.x2, y: c.y2 } }
+priv fn Cubic.d(c: Cubic) -> Spot { Spot { x: c.x3, y: c.y3 } }
+priv fn curve_of(a: Spot, b: Spot, c: Spot, d: Spot) -> Cubic { Cubic { x0: a.x, y0: a.y, x1: b.x, y1: b.y, x2: c.x, y2: c.y, x3: d.x, y3: d.y } }
+
+/// Moves handles that lie on their own point a third of the way along, so the curve has a
+/// direction everywhere.
+priv fn Cubic.guided(c: Cubic) -> Cubic {
+    let b = if c.a().is(c.b()) { c.a().to(c.d(), 1.0 / 3.0) } else { c.b() }
+    let k = if c.c().is(c.d()) { c.a().to(c.d(), 2.0 / 3.0) } else { c.c() }
+    curve_of(c.a(), b, k, c.d())
+}
+
+/// The factors of t³, t² and t along one axis.
+priv fn factors(a: f64, b: f64, c: f64, d: f64) -> (f64, f64, f64) { (3.0 * b - a - 3.0 * c + d, 3.0 * a - 6.0 * b + 3.0 * c, 3.0 * b - 3.0 * a) }
+
+priv fn Cubic.speed(c: Cubic, t: f64) -> Spot {
+    let (ax, bx, cx) = factors(c.x0, c.x1, c.x2, c.x3)
+    let (ay, by, cy) = factors(c.y0, c.y1, c.y2, c.y3)
+    Spot { x: (3.0 * t * ax + 2.0 * bx) * t + cx, y: (3.0 * t * ay + 2.0 * by) * t + cy }
+}
+
+priv fn Cubic.tangent(c: Cubic, t: f64) -> f64 { let s = c.speed(t); std.f64.atan2(s.y, s.x) }
+priv fn Cubic.normal(c: Cubic, t: f64) -> f64 { let s = c.speed(t); std.f64.atan2(s.x, s.y) }
+
+/// Lottie vertices being written: x, y, and the handles relative to them.
+priv struct Pen { v: Vec<f64> }
+
+priv fn Pen.add(mut p: Pen, at: Spot, into: Spot, out: Spot) { vertex(mut p.v, at.x, at.y, into.x - at.x, into.y - at.y, out.x - at.x, out.y - at.y) }
+
+/// Changes the outgoing handle of the last vertex.
+priv fn Pen.leave(mut p: Pen, out: Spot) {
+    let n = p.v.len()
+    if n < 6 { return }
+    p.v[n - 2] = out.x - p.v[n - 6]
+    p.v[n - 1] = out.y - p.v[n - 5]
+}
+
+priv fn Pen.finish(p: Pen, closed: bool, mut out: Vec<Cubic>) {
+    let made = Contour.from_vertices(p.v, closed)
+    for s in made.segs { out.push(s) }
+}
+
+// Pucker & bloat.
+
+priv fn Contour.pucker(c: Contour, by: f64, mut out: Vec<Cubic>) {
+    let n = c.segs.len()
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    for s in c.segs { x += s.x0; y += s.y0 }
+    if !c.closed { x += c.segs[n - 1].x3; y += c.segs[n - 1].y3 }
+    let count = (if c.closed { n } else { n + 1 }).to_f64()
+    let mid = Spot { x: x / count, y: y / count }
+    // Points go one way and handles the other.
+    for s in c.segs { out.push(curve_of(s.a().to(mid, by), s.b().to(mid, -by), s.c().to(mid, -by), s.d().to(mid, by))) }
+}
+
+// Zig zag.
+
+/// Puts a ridge at `p`, `by` along `angle`, with handles across it.
+priv fn Pen.ridge(mut p: Pen, at: Spot, angle: f64, by: f64, into: f64, out: f64) {
+    let top = at.away(angle, by)
+    p.add(top, top.away(angle + std.f64.PI / 2.0, into), top.away(angle - std.f64.PI / 2.0, out))
+}
+
+priv fn Contour.zig_zag(c: Contour, z: ZigZag, most: u64, mut out: Vec<Cubic>) {
+    let ridges = std.num.clamp<f64>(z.ridges, 0.0, most.to_f64())
+    let pen = Pen { v: [] }
+    let side: f64 = -1.0
+    c.zig_corner(0, z, ridges, side, mut pen)
+    for i in 0..c.segs.len() {
+        side = -side
+        let s = c.segs[i].guided()
+        let handle = if z.smooth { s.a().far_from(s.d()) / (2.0 * (ridges + 1.0)) } else { 0.0 }
+        for k in 1..=ridges.to_u64() {
+            let t = k.to_f64() / (ridges + 1.0)
+            let (x, y) = s.at(t)
+            pen.ridge(Spot { x, y }, s.normal(t), side * z.size, handle, handle)
+            side = -side
+        }
+        c.zig_corner(i + 1, z, ridges, side, mut pen)
+    }
+    pen.finish(c.closed, mut out)
+}
+
+/// Vertex `i`, moved across the line between its neighbors. Even the ends of an open path have
+/// two neighbors here, as the path goes round.
+priv fn Contour.zig_corner(c: Contour, i: u64, z: ZigZag, ridges: f64, side: f64, mut pen: Pen) {
+    let n = if c.closed { c.segs.len() } else { c.segs.len() + 1 }
+    let here = c.vertex_at(i % n)
+    let before = c.vertex_at((i + n - 1) % n)
+    let after = c.vertex_at((i + 1) % n)
+    let angle = -std.f64.atan2(before.x - after.x, after.y - before.y)
+    let part = if z.smooth { 1.0 / (2.0 * (ridges + 1.0)) } else { 0.0 }
+    pen.ridge(here, angle, side * z.size, here.far_from(before) * part, here.far_from(after) * part)
+}
+
+priv fn Contour.vertex_at(c: Contour, i: u64) -> Spot { if i < c.segs.len() { c.segs[i].a() } else { c.segs[i - 1].d() } }
+
+// Twist.
+
+/// Turns points by the whole angle at the center, and less the farther out they are: the
+/// outermost vertex stays. After Effects does not bend the curves exactly. It picks points at
+/// even steps, more for long curves and big angles, and draws a smooth line through them.
+priv fn Contour.twist(c: Contour, w: Twist, most: u64, mut out: Vec<Cubic>) {
+    let (x0, y0, x1, y1) = c.bounds()
+    let mid = Spot { x: (x0 + x1) / 2.0 + w.x, y: (y0 + y1) / 2.0 + w.y }
+    let reach = mid.far_from(c.segs[0].a())
+    for s in c.segs { reach = std.num.max<f64>(reach, mid.far_from(s.d())) }
+    if reach <= 0.0 { for s in c.segs { out.push(s) }; return }
+    let spin = Spin { mid, reach, angle: w.angle * std.f64.PI / 180.0 }
+    let density: f64 = 1.0
+    let covered: f64 = 50.0
+    while covered < std.f64.abs(w.angle) { density = density * 2.0; covered = covered * 2.0 }
+    for s in c.segs {
+        let want = std.f64.ceil(s.length(LENGTH_STEPS) / 40.0 * density - 1.0e-6)
+        spin.curve(s, std.num.clamp<f64>(want, 1.0, most.to_f64()).to_u64(), mut out)
+    }
+}
+
+@derive(Copy)
+priv struct Spin { mid: Spot, reach: f64, angle: f64 }
+
+priv fn Spin.turn(w: Spin, p: Spot) -> Spot {
+    let a = w.angle * (1.0 - w.mid.far_from(p) / w.reach)
+    let (x, y) = (p.x - w.mid.x, p.y - w.mid.y)
+    let (c, s) = (std.f64.cos(a), std.f64.sin(a))
+    Spot { x: w.mid.x + x * c - y * s, y: w.mid.y + x * s + y * c }
+}
+
+/// The turned curve, in `n` pieces.
+priv fn Spin.curve(w: Spin, s: Cubic, n: u64, mut out: Vec<Cubic>) {
+    if n == 1 { out.push(curve_of(w.turn(s.a()), w.turn(s.b()), w.turn(s.c()), w.turn(s.d()))); return }
+    let step = 1.0 / n.to_f64()
+    let from = w.turn(s.a())
+    let leave = w.turn(s.part(0.0, step).b())
+    let to = w.turn(s.spot(step))
+    for i in 1..=n {
+        if i == n {
+            out.push(curve_of(from, leave, w.turn(s.part(1.0 - step, 1.0).c()), to))
+            return
+        }
+        // Handles go along the line between the two neighbors, a third of the way to each.
+        let next = w.turn(s.spot((i + 1).to_f64() * step))
+        let across = from.far_from(next)
+        let k = if across > 0.0 { 1.0 / (3.0 * across) } else { 0.0 }
+        let (dx, dy) = ((next.x - from.x) * k, (next.y - from.y) * k)
+        let back = to.far_from(from)
+        let ahead = to.far_from(next)
+        out.push(curve_of(from, leave, Spot { x: to.x - dx * back, y: to.y - dy * back }, to))
+        leave = Spot { x: to.x + dx * ahead, y: to.y + dy * ahead }
+        from = to
+        to = next
+    }
+}
+
+priv fn Cubic.spot(c: Cubic, t: f64) -> Spot { let (x, y) = c.at(std.num.min<f64>(t, 1.0)); Spot { x, y } }
+
+priv fn Contour.bounds(c: Contour) -> (f64, f64, f64, f64) {
+    let (x0, y0, x1, y1) = c.segs[0].bounds()
+    for s in c.segs {
+        let (a, b, d, e) = s.bounds()
+        x0 = std.num.min<f64>(x0, a); y0 = std.num.min<f64>(y0, b)
+        x1 = std.num.max<f64>(x1, d); y1 = std.num.max<f64>(y1, e)
+    }
+    (x0, y0, x1, y1)
+}
+
+priv fn Cubic.bounds(c: Cubic) -> (f64, f64, f64, f64) {
+    let (x0, x1) = span_of(c.x0, c.x1, c.x2, c.x3)
+    let (y0, y1) = span_of(c.y0, c.y1, c.y2, c.y3)
+    (x0, y0, x1, y1)
+}
+
+/// The least and most a curve reaches along one axis.
+priv fn span_of(p: f64, q: f64, r: f64, s: f64) -> (f64, f64) {
+    let low = std.num.min<f64>(p, s)
+    let high = std.num.max<f64>(p, s)
+    let (a, b, c) = factors(p, q, r, s)
+    let root = 4.0 * b * b - 12.0 * a * c
+    if a == 0.0 || root < 0.0 { return (low, high) }
+    for sign in [-1.0f64, 1.0f64] {
+        let t = (sign * std.f64.sqrt(root) - 2.0 * b) / (6.0 * a)
+        if t <= 0.0 || t >= 1.0 { continue }
+        let v = ((a * t + b) * t + c) * t + p
+        low = std.num.min<f64>(low, v)
+        high = std.num.max<f64>(high, v)
+    }
+    (low, high)
+}
+
+// Offset path.
+
+/// Moves the outline sideways. An open path gets an outline around both of its sides.
+priv fn Contour.offset(c: Contour, o: Offset, mut tests: u64, mut out: Vec<Cubic>) {
+    // The pieces each curve becomes, in one row.
+    let parts: Vec<Vec<Cubic>> = []
+    for s in c.segs { parts.push(s.guided().moved(o.amount)) }
+    if !c.closed { for i in 0..c.segs.len() { parts.push(c.segs[c.segs.len() - 1 - i].flip().guided().moved(o.amount)) } }
+    let n = parts.len()
+    for i in 1..n { prune(mut parts, i - 1, i, mut tests) }
+    if n > 1 { prune(mut parts, n - 1, 0, mut tests) }
+    let pen = Pen { v: [] }
+    let last: Option<Spot> = .None
+    let before: Option<Cubic> = .None
+    for p in parts {
+        if before is .Some(b) { last = .Some(pen.join(b, p[0], o)) }
+        for s in p {
+            let joined = if last is .Some(l) { s.a().is(l) } else { false }
+            if joined { pen.leave(s.b()) } else { pen.add(s.a(), s.a(), s.b()) }
+            pen.add(s.d(), s.c(), s.d())
+            last = .Some(s.d())
+            before = .Some(s)
+        }
+    }
+    if before is .Some(b) { let _ = pen.join(b, parts[0][0], o) }
+    pen.finish(c.closed, mut out)
+}
+
+/// The curve moved sideways, cut first where it changes the way it bends.
+priv fn Cubic.moved(c: Cubic, by: f64) -> Vec<Cubic> {
+    let out: Vec<Cubic> = []
+    let (count, t, u) = c.bends()
+    if count == 0 { return [c.shifted(by)] }
+    let (first, rest) = c.cut_at(t)
+    out.push(first.shifted(by))
+    if count == 2 && !alike(u, 1.0) {
+        let (second, third) = rest.cut_at((u - t) / (1.0 - t))
+        out.push(second.shifted(by))
+        rest = third
+    }
+    out.push(rest.shifted(by))
+    out
+}
+
+/// How many times the curve changes the way it bends, and where.
+priv fn Cubic.bends(c: Cubic) -> (u64, f64, f64) {
+    let (ax, bx, cx) = factors(c.x0, c.x1, c.x2, c.x3)
+    let (ay, by, cy) = factors(c.y0, c.y1, c.y2, c.y3)
+    let k = ay * bx - ax * by
+    if std.f64.abs(k) <= 1.0e-5 { return (0, 0.0, 0.0) }
+    let mid = -0.5 * (ay * cx - ax * cy) / k
+    let square = mid * mid - (by * cx - bx * cy) / (3.0 * k)
+    if square < 0.0 { return (0, 0.0, 0.0) }
+    let r = std.f64.sqrt(square)
+    if r <= 1.0e-5 { return if r > 0.0 { (1, mid, 0.0) } else { (0, 0.0, 0.0) } }
+    let low = mid - r > 0.0 && mid - r < 1.0
+    let high = mid + r > 0.0 && mid + r < 1.0
+    if low && high { (2, mid - r, mid + r) } else if low { (1, mid - r, 0.0) } else if high { (1, mid + r, 0.0) } else { (0, 0.0, 0.0) }
+}
+
+priv fn Cubic.cut_at(c: Cubic, t: f64) -> (Cubic, Cubic) {
+    if t <= 0.0 { return (curve_of(c.a(), c.a(), c.a(), c.a()), c) }
+    if t >= 1.0 { return (c, curve_of(c.d(), c.d(), c.d(), c.d())) }
+    let p = c.a().to(c.b(), t)
+    let q = c.b().to(c.c(), t)
+    let r = c.c().to(c.d(), t)
+    let u = p.to(q, t)
+    let v = q.to(r, t)
+    let m = u.to(v, t)
+    (curve_of(c.a(), p, u, m).guided(), curve_of(m, v, r, c.d()).guided())
+}
+
+/// Moves each side of the frame around the curve, and puts the handles where those sides meet.
+priv fn Cubic.shifted(c: Cubic, by: f64) -> Cubic {
+    let (a, b) = side_moved(c.a(), c.b(), by)
+    let (p, q) = side_moved(c.b(), c.c(), by)
+    let (r, s) = side_moved(c.c(), c.d(), by)
+    curve_of(a, crossing(a, b, p, q) ?? b, crossing(r, s, p, q) ?? r, s)
+}
+
+priv fn side_moved(a: Spot, b: Spot, by: f64) -> (Spot, Spot) {
+    let angle = std.f64.atan2(b.x - a.x, b.y - a.y)
+    (a.away(angle, by), b.away(angle, by))
+}
+
+/// Where the line through `a` and `b` meets the one through `c` and `d`.
+priv fn crossing(a: Spot, b: Spot, c: Spot, d: Spot) -> Option<Spot> {
+    let (ux, uy, uz) = (a.y - b.y, b.x - a.x, a.x * b.y - a.y * b.x)
+    let (vx, vy, vz) = (c.y - d.y, d.x - c.x, c.x * d.y - c.y * d.x)
+    let z = ux * vy - uy * vx
+    if std.f64.abs(z) <= 1.0e-5 { return .None }
+    let at = Spot { x: (uy * vz - uz * vy) / z, y: (uz * vx - ux * vz) / z }
+    if std.f64.abs(at.x) <= FAR && std.f64.abs(at.y) <= FAR { .Some(at) } else { .None }
+}
+
+/// The share of a round join's handle in the distance to its corner.
+priv const ROUND: f64 = 2.0 * 0.5519
+
+/// Joins the end of `e` to the start of `n`, and returns where the outline is then.
+priv fn Pen.join(mut p: Pen, e: Cubic, n: Cubic, o: Offset) -> Spot {
+    let a = e.d()
+    let b = n.a()
+    if o.join == 3 || a.is(b) { return a }
+    if o.join == 2 {
+        let out = -e.tangent(1.0)
+        let back = std.f64.PI - n.tangent(0.0)
+        let across = out + std.f64.PI / 2.0
+        let reach = if crossing(a, a.away(across, 100.0), b, b.away(across, 100.0)) is .Some(c) { c.far_from(a) } else { a.far_from(b) / 2.0 }
+        p.leave(a.away(out, ROUND * reach))
+        p.add(b, b.away(back, ROUND * reach), b)
+        return b
+    }
+    let from = if a.is(e.c()) { e.a() } else { e.c() }
+    let to = if b.is(n.b()) { n.d() } else { n.b() }
+    let .Some(tip) = crossing(from, a, b, to) else { return a }
+    // The limit is a plain distance in lottie-web, not a share of the width.
+    if tip.far_from(a) >= o.limit { return a }
+    p.add(tip, tip, tip)
+    tip
+}
+
+/// Cuts off the loops where the end of row `i` runs into the start of row `j`.
+priv fn prune(mut parts: Vec<Vec<Cubic>>, i: u64, j: u64, mut tests: u64) {
+    let end = parts[i].len() - 1
+    let far = parts[j].len() - 1
+    let head = parts[i][0]
+    let tail = parts[j][far]
+    if parts[i][end].meets(parts[j][0], mut tests) is .Some(at) {
+        let (keep, _) = parts[i][end].cut_at(at.0)
+        let (_, rest) = parts[j][0].cut_at(at.1)
+        parts[i][end] = keep
+        parts[j][0] = rest
+    }
+    if end == 0 || far == 0 { return }
+    if head.meets(tail, mut tests) is .Some(at) {
+        let (keep, _) = head.cut_at(at.0)
+        let (_, rest) = tail.cut_at(at.1)
+        parts[i] = [keep]
+        parts[j] = [rest]
+    }
+}
+
+/// A part of a curve, from parameter `from` to `to`, and the box around it.
+@derive(Copy)
+priv struct Patch { c: Cubic, from: f64, to: f64, x0: f64, y0: f64, x1: f64, y1: f64 }
+
+priv fn patch_of(c: Cubic, from: f64, to: f64) -> Patch {
+    let (x0, y0, x1, y1) = c.bounds()
+    Patch { c, from, to, x0, y0, x1, y1 }
+}
+
+priv fn Patch.mid(p: Patch) -> f64 { (p.from + p.to) / 2.0 }
+priv fn Patch.small(p: Patch) -> bool { p.x1 - p.x0 <= 2.0 && p.y1 - p.y0 <= 2.0 }
+priv fn Patch.halves(p: Patch) -> [Patch; 2] {
+    let (a, b) = p.c.cut_at(0.5)
+    [patch_of(a, p.from, p.mid()), patch_of(b, p.mid(), p.to)]
+}
+
+/// The first place where two curves meet, as a parameter of each.
+priv fn Cubic.meets(c: Cubic, d: Cubic, mut tests: u64) -> Option<(f64, f64)> { meeting(patch_of(c, 0.0, 1.0), patch_of(d, 0.0, 1.0), 0, mut tests) }
+
+priv fn meeting(a: Patch, b: Patch, depth: u64, mut tests: u64) -> Option<(f64, f64)> {
+    if tests == 0 { return .None }
+    tests -= 1
+    if !(a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1) { return .None }
+    if depth >= 7 || (a.small() && b.small()) { return .Some((a.mid(), b.mid())) }
+    let others = b.halves()
+    for p in a.halves() {
+        for q in others { if meeting(p, q, depth + 1, mut tests) is .Some(at) { return .Some(at) } }
+    }
+    .None
+}

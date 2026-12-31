@@ -537,7 +537,7 @@ priv fn letter_shapes(d: Doc, f: FontRef, l: Letter, size: f64, t: f64) -> Vec<C
     if f.file is .Some(font) {
         shapes = font.outline(l.glyph)
     } else if d.char_index(f, l.code) is .Some(i) {
-        collect(d.chars[i].items, d.chars[i].items.len(), t, mut shapes)
+        outlines(d.chars[i].items, t, mut shapes)
         scale = size / 100.0
     }
     for c in mut shapes { c.transform(svg.tf_scale(scale, scale)) }

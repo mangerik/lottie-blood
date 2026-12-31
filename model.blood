@@ -52,7 +52,7 @@ pub struct Xform {
 }
 
 @derive(Copy, Eq)
-pub enum Kind { Group, Path, Ellipse, Rect, Star, Fill, Stroke, Trim, Round, Repeat, Merge, Other }
+pub enum Kind { Group, Path, Ellipse, Rect, Star, Fill, Stroke, Trim, Round, Pucker, ZigZag, Twist, Offset, Repeat, Merge, Other }
 
 /// One entry of a shape layer. Which properties matter depends on `kind`.
 pub struct Item {
@@ -96,6 +96,11 @@ pub struct Item {
     pub end: Prop,
     pub offset: Prop,
     pub sequential: bool,
+    /// How strong a pucker, twist or offset is. A zig zag has a `size` and ridges per curve.
+    pub amount: Prop,
+    pub ridges: Prop,
+    /// How far an offset path's sharp corners may reach.
+    pub limit: Prop,
     /// Repeater: how many copies, whether later ones go on top, and opacity at both ends.
     pub copies: Prop,
     pub stack_up: bool,
@@ -404,6 +409,7 @@ priv fn Item.empty(kind: Kind) -> Item {
         gradient: 0, stops: Prop.none(), stop_count: 0,
         g_start: Prop.pair(0.0, 0.0), g_end: Prop.pair(0.0, 0.0),
         start: Prop.of(0.0), end: Prop.of(100.0), offset: Prop.of(0.0), sequential: false,
+        amount: Prop.none(), ridges: Prop.none(), limit: Prop.none(),
         copies: Prop.of(0.0), stack_up: false, first_opacity: Prop.of(100.0), last_opacity: Prop.of(100.0),
     }
 }
@@ -461,6 +467,10 @@ priv fn parse_item(o: std.json.Value, mut c: Ctx) -> Item {
         else if ty == "st" || ty == "gs" { .Stroke }
         else if ty == "tm" { .Trim }
         else if ty == "rd" { .Round }
+        else if ty == "pb" { .Pucker }
+        else if ty == "zz" { .ZigZag }
+        else if ty == "tw" { .Twist }
+        else if ty == "op" { .Offset }
         else if ty == "rp" { .Repeat }
         else if ty == "mm" { .Merge }
         else { .Other }
@@ -507,6 +517,19 @@ priv fn parse_item(o: std.json.Value, mut c: Ctx) -> Item {
         it.sequential = int_of(o, "m", 1) == 2
     } else if kind == .Round {
         it.round = prop_at(o, "r", mut c, Prop.of(0.0))
+    } else if kind == .Pucker {
+        it.amount = prop_at(o, "a", mut c, Prop.of(0.0))
+    } else if kind == .ZigZag {
+        it.size = prop_at(o, "s", mut c, Prop.of(0.0))
+        it.ridges = prop_at(o, "r", mut c, Prop.of(0.0))
+        it.points = prop_at(o, "pt", mut c, Prop.of(1.0))
+    } else if kind == .Twist {
+        it.amount = prop_at(o, "a", mut c, Prop.of(0.0))
+        it.pos = prop_at(o, "c", mut c, Prop.pair(0.0, 0.0))
+    } else if kind == .Offset {
+        it.amount = prop_at(o, "a", mut c, Prop.of(0.0))
+        it.join = std.num.max<i64>(int_of(o, "lj", 1), 0).to_u64()
+        it.limit = prop_at(o, "ml", mut c, Prop.of(4.0))
     } else if kind == .Repeat {
         it.copies = prop_at(o, "c", mut c, Prop.of(0.0))
         it.offset = prop_at(o, "o", mut c, Prop.of(0.0))
@@ -556,6 +579,7 @@ priv fn parse_items(o: std.json.Value, mut c: Ctx) -> Vec<Item> {
             if list.at_view(k) is .Some(s) { items.push(parse_item(s, mut c)) }
         }
     }
+    settle_directions(mut items, false)
     items
 }
 

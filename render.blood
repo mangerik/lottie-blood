@@ -321,18 +321,21 @@ priv fn premul(c: [f64], at: u64, opacity: f64) -> u32 {
 
 /// A change to every path above it in the list.
 @derive(Copy)
-priv enum Mod { Trim(TrimRange), Round(f64) }
+priv enum Mod { Trim(TrimRange), Round(f64), Warp(Warp) }
 
 priv fn Item.mod_at(it: Item, t: f64) -> Option<Mod> {
     if it.kind == .Trim { .Some(.Trim(it.range(t))) }
     else if it.kind == .Round { .Some(.Round(it.round.num(t))) }
+    else if it.warp_at(t) is .Some(w) { .Some(.Warp(w)) }
     else { .None }
 }
 
-priv fn change(mut list: Vec<Contour>, first: u64, by: Mod) {
+/// `places` says where groups have put each contour.
+priv fn change(mut list: Vec<Contour>, places: [svg.Transform], first: u64, by: Mod) {
     match by {
         .Trim(range) => trim(mut list, first, range),
         .Round(radius) => { for i in first..list.len() { list[i].round(radius) } },
+        .Warp(w) => warp_placed(mut list, places, first, w),
     }
 }
 
@@ -348,6 +351,9 @@ priv fn mods_for(items: [Item], i: u64, t: f64, outer: [Mod]) -> Vec<Mod> {
 
 /// Most copies one repeater may make.
 priv const MAX_COPIES: f64 = 1000.0
+
+/// Most curves its copies may have together, when they are shapes and not drawings.
+priv const MAX_COPIED: u64 = 5_000_000
 
 priv fn Item.copy_count(it: Item, t: f64) -> u64 {
     std.num.clamp<f64>(std.f64.ceil(it.copies.num(t)), 0.0, MAX_COPIES).to_u64()
@@ -433,8 +439,9 @@ priv fn Renderer.items(mut r: Renderer, items: [Item], t: f64, m: svg.Transform,
             }
         } else if it.kind == .Fill || it.kind == .Stroke {
             let shapes: Vec<Contour> = []
-            collect(items, i, t, mut shapes)
-            for x in outer { change(mut shapes, 0, x) }
+            let places: Vec<svg.Transform> = []
+            collect(items, i, t, mut shapes, mut places)
+            for x in outer { change(mut shapes, places, 0, x) }
             r.paint(it, shapes, t, m, mut out)?
         }
     }
@@ -447,20 +454,32 @@ priv fn Item.range(it: Item, t: f64) -> TrimRange {
 /// Whether an item adds outlines to its list.
 priv fn Kind.is_shape(k: Kind) -> bool { k == .Path || k == .Ellipse || k == .Rect || k == .Star || k == .Group }
 
-/// Gathers the contours of `items[0..upto]`, changed by every trim, rounding and repeater below them.
-priv fn collect(items: [Item], upto: u64, t: f64, mut out: Vec<Contour>) {
+/// Every contour of `items`.
+priv fn outlines(items: [Item], t: f64, mut out: Vec<Contour>) {
+    let places: Vec<svg.Transform> = [svg.tf_identity() for _ in out]
+    collect(items, items.len(), t, mut out, mut places)
+}
+
+/// Gathers the contours of `items[0..upto]`, changed by every modifier and repeater below them.
+/// `places` gets the way from each contour's own space to that of `items`.
+priv fn collect(items: [Item], upto: u64, t: f64, mut out: Vec<Contour>, mut places: Vec<svg.Transform>) {
     let first = out.len()
     // Where each shape begins, for merging them.
     let starts: Vec<u64> = []
     for k in 0..items.len() {
         let it = items[k]
-        if it.mod_at(t) is .Some(x) { change(mut out, first, x) }
+        if it.mod_at(t) is .Some(x) { change(mut out, places, first, x) }
         if it.kind == .Repeat {
             let made = [c.clone() for c in out.view_of()[first..out.len()]]
+            let were = places.view_of()[first..places.len()].to_vec()
             out.truncate(first)
-            for j in 0..it.copy_count(t) {
+            places.truncate(first)
+            let curves: u64 = 1
+            for c in made { curves += c.segs.len() }
+            for j in 0..std.num.min<u64>(it.copy_count(t), MAX_COPIED / curves) {
                 let m = it.copy_at(j, t)
                 for c in made { let d = c.clone(); d.transform(m); out.push(move d) }
+                for p in were { places.push(svg.tf_mul(m, p)) }
             }
             if starts.len() > 0 { starts = [first] }
         }
@@ -474,6 +493,8 @@ priv fn collect(items: [Item], upto: u64, t: f64, mut out: Vec<Contour>) {
             }
             out.truncate(first)
             for c in merge(operands, it.merge) { out.push(c.clone()) }
+            places.truncate(first)
+            for _ in first..out.len() { places.push(svg.tf_identity()) }
             starts = [first]
             continue
         }
@@ -486,22 +507,27 @@ priv fn collect(items: [Item], upto: u64, t: f64, mut out: Vec<Contour>) {
             .Ellipse => {
                 let (x, y) = it.pos.xy(t)
                 let (w, h) = it.size.xy(t)
-                out.push(Contour.ellipse(x, y, w, h))
+                let c = Contour.ellipse(x, y, w, h)
+                if it.reversed { c.reverse() }
+                out.push(move c)
             },
             .Rect => {
                 let (x, y) = it.pos.xy(t)
                 let (w, h) = it.size.xy(t)
-                out.push(Contour.rect(x, y, w, h, it.round.num(t)))
+                let c = Contour.rect(x, y, w, h, it.round.num(t))
+                if it.reversed { c.reverse() }
+                out.push(move c)
             },
             .Star => out.push(Contour.star(it, t)),
             .Group => {
                 let from = out.len()
-                collect(it.kids, it.kids.len(), t, mut out)
+                collect(it.kids, it.kids.len(), t, mut out, mut places)
                 let m = it.tr.at(t)
-                for j in from..out.len() { out[j].transform(m) }
+                for j in from..out.len() { out[j].transform(m); places[j] = svg.tf_mul(m, places[j]) }
             },
             _ => {},
         }
+        if places.len() < out.len() { places.push(svg.tf_identity()) }
     }
 }
 

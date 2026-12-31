@@ -387,7 +387,7 @@ pub fn Layer.bounds(l: Layer, doc: Doc, t: f64) -> (f64, f64, f64, f64) {
     let (ax, ay) = l.tr.anchor.xy(t)
     if l.ty != 4 { return (ax, ay, ax, ay) }
     let shapes: Vec<Contour> = []
-    collect(l.items, l.items.len(), t, mut shapes)
+    outlines(l.items, t, mut shapes)
     let b = svg.bbox_empty()
     for c in shapes { for s in c.segs { svg.bbox_include(mut b, s.x0, s.y0); svg.bbox_include(mut b, s.x3, s.y3) } }
     if b.valid { (b.min_x, b.min_y, b.max_x, b.max_y) } else { (ax, ay, ax, ay) }

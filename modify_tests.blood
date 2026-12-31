@@ -1,0 +1,147 @@
+/// Tests of the modifiers in modify.blood. The helpers are those of lottie_tests.blood.
+namespace lottie
+
+priv fn boxed_by(w: Warp) -> Contour {
+    let list: Vec<Contour> = [Contour.rect(0.0, 0.0, 20.0, 10.0, 0.0)]
+    warp(mut list, 0, w)
+    list[0].clone()
+}
+
+priv fn box_around(c: Contour) -> (f64, f64, f64, f64) {
+    let b = svg.bbox_empty()
+    for s in c.segs { svg.bbox_include(mut b, s.x0, s.y0) }
+    (b.min_x, b.min_y, b.max_x, b.max_y)
+}
+
+priv fn curves_of(c: Contour) -> u64 { c.segs.len() }
+
+/// A box drawn with `mods` and then filled red, on the 20x20 file.
+priv fn with_mods(mods: str) -> str {
+    file(r#"{"ty":"rc","d":1,"p":{"k":[10,10]},"s":{"k":[10,10]},"r":{"k":0}},MODS,{"ty":"fl","c":{"k":[1,0,0,1]},"o":{"k":100}}"#.replace("MODS", mods), "")
+}
+
+priv const RED: u32 = 0xFF0000FFu32
+
+test "pucker pulls corners in and pushes handles out" {
+    let c = boxed_by(.Pucker(0.5))
+    assert c.closed && c.segs.len() == 4
+    assert near(c.segs[0].x0, 5.0) && near(c.segs[0].y0, -2.5)
+    assert near(c.segs[0].x1, 15.0) && near(c.segs[0].y1, -7.5)
+    // All the way in, every corner is the middle.
+    let d = boxed_by(.Pucker(1.0))
+    for s in d.segs { assert near(s.x0, 0.0) && near(s.y0, 0.0) }
+}
+
+test "zig zag adds ridges on alternating sides" {
+    let c = boxed_by(.ZigZag(ZigZag { size: 1.0, ridges: 3.0, smooth: false }))
+    // Four sides of three ridges, four corners, and the first corner once more.
+    assert c.segs.len() == 17
+    assert near(c.segs[1].x0, 11.0) && near(c.segs[1].y0, -2.5)
+    assert near(c.segs[2].x0, 9.0) && near(c.segs[2].y0, 0.0)
+    assert same(c.segs[1].x1, c.segs[1].x0)
+    let d = boxed_by(.ZigZag(ZigZag { size: 1.0, ridges: 3.0, smooth: true }))
+    // A quarter of the side between ridges, and a handle of half that.
+    assert near(d.segs[1].x1, 11.0) && near(d.segs[1].y1, -1.25)
+}
+
+test "twist turns the middle and leaves the farthest points" {
+    let list: Vec<Contour> = [Contour.from_vertices([-40.0, 0.0, 0.0, 0.0, 0.0, 0.0, 40.0, 0.0, 0.0, 0.0, 0.0, 0.0], false)]
+    warp(mut list, 0, .Twist(Twist { angle: 90.0, x: 0.0, y: 0.0 }))
+    let segs = list[0].segs.clone()
+    assert segs.len() == 4
+    assert near(segs[0].x0, -40.0) && near(segs[3].x3, 40.0) && near(segs[3].y3, 0.0)
+    assert near(segs[1].x3, 0.0) && near(segs[1].y3, 0.0)
+    // Clockwise, so the line goes through the center downward.
+    assert segs[2].y3 > 5.0 && near(segs[2].y3, -segs[0].y3)
+}
+
+test "the center of a twist is seen from the middle of the outline" {
+    let far: Vec<Contour> = [Contour.rect(500.0, 300.0, 20.0, 10.0, 0.0)]
+    warp(mut far, 0, .Twist(Twist { angle: 70.0, x: 3.0, y: 1.0 }))
+    let here = boxed_by(.Twist(Twist { angle: 70.0, x: 3.0, y: 1.0 }))
+    assert near(far[0].segs[0].x3, here.segs[0].x3 + 500.0) && near(far[0].segs[0].y3, here.segs[0].y3 + 300.0)
+}
+
+test "offset grows and shrinks a box, with every join" {
+    let miter = box_around(boxed_by(.Offset(Offset { amount: 2.0, join: 1, limit: 10.0 })))
+    assert near(miter.0, -12.0) && near(miter.1, -7.0) && near(miter.2, 12.0) && near(miter.3, 7.0)
+    // Two points per side, and a tip for each miter. A limit that is too short gives bevels.
+    assert curves_of(boxed_by(.Offset(Offset { amount: 2.0, join: 1, limit: 10.0 }))) == 12
+    assert curves_of(boxed_by(.Offset(Offset { amount: 2.0, join: 1, limit: 1.0 }))) == 8
+    assert curves_of(boxed_by(.Offset(Offset { amount: 2.0, join: 3, limit: 10.0 }))) == 8
+    let round = boxed_by(.Offset(Offset { amount: 2.0, join: 2, limit: 10.0 }))
+    assert !same(round.segs[1].x0, round.segs[1].x1) || !same(round.segs[1].y0, round.segs[1].y1)
+    let c = first_frame(with_mods(r#"{"ty":"op","a":{"k":-3},"lj":1,"ml":{"k":4}}"#), 0.0)?
+    assert pixel(c, 10, 10) == RED && pixel(c, 6, 6) == 0u32
+}
+
+test "offset puts an outline around an open path" {
+    let list: Vec<Contour> = [Contour.from_vertices([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0], false)]
+    warp(mut list, 0, .Offset(Offset { amount: 2.0, join: 3, limit: 4.0 }))
+    let (x0, y0, x1, y1) = box_around(list[0])
+    assert near(x0, 0.0) && near(y0, -2.0) && near(x1, 10.0) && near(y1, 2.0)
+}
+
+test "a box drawn the other way offsets the other way" {
+    let op = r#"{"ty":"op","a":{"k":3},"lj":1,"ml":{"k":9}}"#
+    let c = first_frame(with_mods(op), 0.0)?
+    let d = first_frame(with_mods(op).replace("\"d\":1", "\"d\":3"), 0.0)?
+    assert pixel(c, 3, 10) == RED && pixel(d, 3, 10) == 0u32
+    assert pixel(d, 6, 10) == 0u32 && pixel(d, 10, 10) == RED
+}
+
+test "modifiers work in the space of the path, inside scaled groups" {
+    // A 5x5 box, twice as large. An offset of 1 makes it 14 wide.
+    let shapes = r#"{"ty":"gr","it":[{"ty":"rc","d":1,"p":{"k":[0,0]},"s":{"k":[5,5]},"r":{"k":0}},{"ty":"tr","p":{"k":[10,10]},"s":{"k":[200,200]}}]},{"ty":"op","a":{"k":1},"lj":1,"ml":{"k":9}},{"ty":"fl","c":{"k":[1,0,0,1]},"o":{"k":100}}"#
+    let c = first_frame(file(shapes, ""), 0.0)?
+    assert pixel(c, 3, 10) == RED && pixel(c, 2, 10) == 0u32
+}
+
+test "modifiers can move, take expressions, and no longer warn" {
+    let doc = parse(with_mods(r#"{"ty":"op","a":{"k":[{"t":0,"s":[0],"o":{"x":[0],"y":[0]},"i":{"x":[1],"y":[1]}},{"t":8,"s":[4]}]},"lj":1,"ml":{"k":9}}"#))?
+    assert doc.warnings.len() == 0
+    let r = Renderer.new(20, 20)
+    assert pixel(r.draw(doc, 0.0)?, 3, 10) == 0u32
+    assert pixel(r.draw(doc, 8.0)?, 3, 10) == RED
+    let driven = parse(with_mods(r#"{"ty":"op","a":{"k":0,"x":"var $$bm_rt; $$bm_rt = 1 + 2;"},"lj":1,"ml":{"k":9}}"#))?
+    assert pixel(r.draw(driven, 0.0)?, 3, 10) == RED
+    let all = parse(with_mods(r#"{"ty":"pb","a":{"k":5}},{"ty":"zz","s":{"k":1},"r":{"k":2},"pt":{"k":2}},{"ty":"tw","a":{"k":5},"c":{"k":[0,0]}},{"ty":"wp"}"#))?
+    assert all.warnings.len() == 1
+}
+
+test "modifiers keep the order of the list" {
+    let zig = r#"{"ty":"zz","s":{"k":2},"r":{"k":2},"pt":{"k":1}}"#
+    let trim_half = r#"{"ty":"tm","s":{"k":0},"e":{"k":50},"o":{"k":0},"m":1}"#
+    let a = first_frame(with_mods("$zig,$trim_half"), 0.0)?
+    let b = first_frame(with_mods("$trim_half,$zig"), 0.0)?
+    assert a.pixels != b.pixels
+}
+
+test "noise in modifiers does no harm" {
+    let odd: [f64; 9] = [0.0, 1.0, -1.0, 1.0e6, -1.0e300, 1.0e-300, std.f64.NAN, std.f64.INFINITY, -std.f64.INFINITY]
+    let doc = parse(file(r#"{"ty":"zz"}"#, ""))?
+    for a in odd {
+        for b in odd {
+            for size in [0.0f64, 10.0, 1.0e7, 1.0e300, std.f64.NAN] {
+                let it = doc.layers[0].items[0].clone()
+                it.size = Prop.of(a)
+                it.ridges = Prop.of(b)
+                it.amount = Prop.of(a)
+                it.limit = Prop.of(b)
+                it.pos = Prop.pair(b, a)
+                it.points = Prop.of(2.0)
+                for kind in [Kind.Pucker, Kind.ZigZag, Kind.Twist, Kind.Offset] {
+                    it.kind = kind
+                    let list: Vec<Contour> = [
+                        Contour.rect(0.0, 0.0, size, 10.0, 0.0), Contour.from_vertices([], true), Contour.from_vertices([5.0, 5.0, 0.0, 0.0, 0.0, 0.0], true),
+                        Contour.from_vertices([5.0, 5.0, 0.0, 0.0, 0.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0.0, 0.0], false),
+                    ]
+                    if it.warp_at(0.0) is .Some(w) { warp(mut list, 0, w); warp(mut list, 0, w) }
+                    let count: u64 = 0
+                    for c in list { count += c.segs.len() }
+                    assert list.len() == 4 && count < 20000
+                }
+            }
+        }
+    }
+}
