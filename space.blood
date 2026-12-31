@@ -7,7 +7,7 @@ namespace lottie
 /// A plane in space: columns are its x axis, y axis, normal and origin. Like CSS, x goes right,
 /// y goes down and z comes toward the viewer.
 @derive(Copy)
-priv struct Plane { x: [f64; 4], y: [f64; 4], z: [f64; 4] }
+pub struct Plane { x: [f64; 4], y: [f64; 4], z: [f64; 4] }
 
 priv fn Plane.flat() -> Plane { Plane { x: [1.0, 0.0, 0.0, 0.0], y: [0.0, 1.0, 0.0, 0.0], z: [0.0, 0.0, 1.0, 0.0] } }
 
@@ -259,16 +259,21 @@ pub fn Lens.near(l: Lens, x: f64, y: f64) -> svg.Transform {
 priv fn lens_of(list: [Layer], i: u64, t: f64, w: f64, h: f64) -> Lens {
     // A camera sees 3D layers only.
     let camera: Option<u64> = if list[i].is_3d { camera_of(list, t) } else { .None }
-    let p = seen(list, i, t, camera)
-    let .Some(c) = camera else {
-        return Lens { x: [p.x[0], p.x[1], p.x[3]], y: [p.y[0], p.y[1], p.y[3]], w: [0.0, 0.0, 1.0] }
-    }
-    let zoom = list[c].zoom.num(t)
-    if zoom <= 0.0 { return Lens { x: [0.0, 0.0, 0.0], y: [0.0, 0.0, 0.0], w: [0.0, 0.0, 0.0] } }
-    let k = -1.0 / zoom
+    seen(list, i, t, camera).lens(view_through(list, camera, t, w, h))
+}
+
+priv fn view_through(list: [Layer], camera: Option<u64>, t: f64, w: f64, h: f64) -> View {
+    View { has_camera: camera is .Some(_), zoom: if camera is .Some(c) { list[c].zoom.num(t) } else { 0.0 }, w, h }
+}
+
+/// How the plane lands on the composition.
+pub fn Plane.lens(p: Plane, v: View) -> Lens {
+    if !v.has_camera { return Lens { x: [p.x[0], p.x[1], p.x[3]], y: [p.y[0], p.y[1], p.y[3]], w: [0.0, 0.0, 1.0] } }
+    if v.zoom <= 0.0 { return Lens { x: [0.0, 0.0, 0.0], y: [0.0, 0.0, 0.0], w: [0.0, 0.0, 0.0] } }
+    let k = -1.0 / v.zoom
     let away: [f64; 3] = [p.z[0] * k, p.z[1] * k, p.z[3] * k]
-    let cx = w / 2.0
-    let cy = h / 2.0
+    let cx = v.w / 2.0
+    let cy = v.h / 2.0
     Lens {
         x: [p.x[0] + away[0] * cx, p.x[1] + away[1] * cx, p.x[3] + away[2] * cx],
         y: [p.y[0] + away[0] * cy, p.y[1] + away[1] * cy, p.y[3] + away[2] * cy],
@@ -277,17 +282,19 @@ priv fn lens_of(list: [Layer], i: u64, t: f64, w: f64, h: f64) -> Lens {
 }
 
 /// A 3D layer while its place in the order is worked out: its corners as the camera sees them.
-priv struct Card { layer: u64, corners: Vec<[f64; 3]>, normal: [f64; 3], middle: f64 }
+/// `outline` is the box around its outlines, with the handles of curves.
+pub struct Card { layer: u64, plane: Plane, outline: (f64, f64, f64, f64), corners: Vec<[f64; 3]>, normal: [f64; 3], middle: f64 }
 
 /// Above this many neighbouring 3D layers, only their middles are compared.
 priv const MAX_COMPARED: u64 = 128
 
 /// The order to draw layers in, first the ones behind. Only neighbouring 3D layers change places.
-/// Layers that cut through each other are not split.
-priv fn order_of(doc: Doc, list: [Layer], t: f64) -> Vec<u64> {
+priv fn order_of(doc: Doc, list: [Layer], t: f64, w: f64, h: f64) -> Order {
     let out: Vec<u64> = []
+    let knots: Vec<Knot> = []
     let run: Vec<Card> = []
     let camera = camera_of(list, t)
+    let v = view_through(list, camera, t, w, h)
     let i = list.len()
     while i > 0 {
         i -= 1
@@ -296,27 +303,39 @@ priv fn order_of(doc: Doc, list: [Layer], t: f64) -> Vec<u64> {
         if l.is_3d {
             run.push(card_of(doc, list, i, t, camera))
         } else {
-            settle(mut run, camera is .Some(_), mut out)
+            place_run(doc, list, t, v, mut run, mut out, mut knots)
             out.push(i)
         }
     }
-    settle(mut run, camera is .Some(_), mut out)
-    out
+    place_run(doc, list, t, v, mut run, mut out, mut knots)
+    Order { layers: move out, knots: move knots }
+}
+
+priv fn place_run(doc: Doc, list: [Layer], t: f64, v: View, mut run: Vec<Card>, mut out: Vec<u64>, mut knots: Vec<Knot>) {
+    let order = settle(run, v.has_camera)
+    if run.len() <= MAX_COMPARED { find_knots(doc, list, t, run, order, v, out.len(), mut knots) }
+    for i in order { out.push(run[i].layer) }
+    run.clear()
 }
 
 priv fn card_of(doc: Doc, list: [Layer], i: u64, t: f64, camera: Option<u64>) -> Card {
     let p = seen(list, i, t, camera)
-    let (x0, y0, x1, y1) = list[i].bounds(doc, t)
-    let points: Vec<(f64, f64)> = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
-    let corners: Vec<[f64; 3]> = []
-    for (x, y) in points {
-        corners.push([p.x[0] * x + p.x[1] * y + p.x[3], p.y[0] * x + p.y[1] * y + p.y[3], p.z[0] * x + p.z[1] * y + p.z[3]])
-    }
+    let (box, outline) = list[i].boxes(doc, t)
+    let corners = p.corners(box)
     let n: [f64; 3] = [p.y[0] * p.z[1] - p.z[0] * p.y[1], p.z[0] * p.x[1] - p.x[0] * p.z[1], p.x[0] * p.y[1] - p.y[0] * p.x[1]]
     let long = std.f64.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
     if long > 1e-9 { for k in 0..3u64 { n[k] /= long } }
     let middle = (corners[0][2] + corners[2][2]) / 2.0
-    Card { layer: i, corners: move corners, normal: n, middle }
+    Card { layer: i, plane: p, outline, corners: move corners, normal: n, middle }
+}
+
+/// Where the corners of a box in the plane are.
+pub fn Plane.corners(p: Plane, box: (f64, f64, f64, f64)) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = []
+    for (x, y) in [(box.0, box.1), (box.2, box.1), (box.2, box.3), (box.0, box.3)] {
+        out.push([p.x[0] * x + p.x[1] * y + p.x[3], p.y[0] * x + p.y[1] * y + p.y[3], p.z[0] * x + p.z[1] * y + p.z[3]])
+    }
+    out
 }
 
 /// On which side of `c` all of `other` lies: 1 toward the eye, -1 away from it, 0 for neither.
@@ -342,17 +361,19 @@ priv fn goes_first(a: Card, b: Card, has_camera: bool) -> bool {
     if b_side != 0 { return b_side > 0 }
     let a_side = side(b, a, has_camera)
     if a_side != 0 { return a_side < 0 }
+    // In one plane, layers keep the order of the list.
+    if a.off(b) <= TOUCH || b.off(a) <= TOUCH { return true }
     a.middle <= b.middle + 0.01
 }
 
-/// Moves `run`, given in list order, into `out` with the farthest layers first.
-priv fn settle(mut run: Vec<Card>, has_camera: bool, mut out: Vec<u64>) {
+/// The places of `run`, given in list order, with the farthest layers first.
+priv fn settle(run: [Card], has_camera: bool) -> Vec<u64> {
     let n = run.len()
+    let out: Vec<u64> = []
     if n > MAX_COMPARED {
-        run.sort_by_key({ c => (c.middle * 100.0).to_i64() })
-        for c in run { out.push(c.layer) }
-        run.clear()
-        return
+        out = [i for i in 0..n]
+        out.sort_by_key({ i => (run[i].middle * 100.0).to_i64() })
+        return out
     }
     // `waits[b]` counts the layers that must come before `b`.
     let before: Vec<bool> = [false for _ in 0..n * n]
@@ -372,25 +393,33 @@ priv fn settle(mut run: Vec<Card>, has_camera: bool, mut out: Vec<u64>) {
             if best == n || waits[k] < waits[best] || (waits[k] == waits[best] && run[k].middle < run[best].middle) { best = k }
         }
         done[best] = true
-        out.push(run[best].layer)
+        out.push(best)
         for k in 0..n { if before[best * n + k] && !done[k] { waits[k] -= 1 } }
     }
-    run.clear()
+    out
 }
 
 /// The part of its own plane that a layer covers, without stroke widths: left, top, right, bottom.
-pub fn Layer.bounds(l: Layer, doc: Doc, t: f64) -> (f64, f64, f64, f64) {
-    if l.ty == 0 || l.ty == 1 { return (0.0, 0.0, l.w, l.h) }
+pub fn Layer.bounds(l: Layer, doc: Doc, t: f64) -> (f64, f64, f64, f64) { l.boxes(doc, t).0 }
+
+/// The layer's bounds, and a box that also holds the handles of its curves.
+priv fn Layer.boxes(l: Layer, doc: Doc, t: f64) -> ((f64, f64, f64, f64), (f64, f64, f64, f64)) {
+    let whole: (f64, f64, f64, f64) = (0.0, 0.0, l.w, l.h)
+    if l.ty == 0 || l.ty == 1 { return (whole, whole) }
     if l.ty == 2 {
-        for a in doc.assets { if a.id == l.asset { return (0.0, 0.0, a.w, a.h) } }
+        for a in doc.assets { if a.id == l.asset { return ((0.0, 0.0, a.w, a.h), (0.0, 0.0, a.w, a.h)) } }
     }
     let (ax, ay) = l.tr.anchor.xy(t)
-    if l.ty != 4 { return (ax, ay, ax, ay) }
+    let none = (ax, ay, ax, ay)
+    if l.ty != 4 { return (none, none) }
     let shapes: Vec<Contour> = []
     outlines(l.items, t, mut shapes)
     let b = svg.bbox_empty()
     for c in shapes { for s in c.segs { svg.bbox_include(mut b, s.x0, s.y0); svg.bbox_include(mut b, s.x3, s.y3) } }
-    if b.valid { (b.min_x, b.min_y, b.max_x, b.max_y) } else { (ax, ay, ax, ay) }
+    if !b.valid { return (none, none) }
+    let all = b
+    for c in shapes { for s in c.segs { svg.bbox_include(mut all, s.x1, s.y1); svg.bbox_include(mut all, s.x2, s.y2) } }
+    ((b.min_x, b.min_y, b.max_x, b.max_y), (all.min_x, all.min_y, all.max_x, all.max_y))
 }
 
 pub fn Layer.middle(l: Layer, doc: Doc, t: f64) -> (f64, f64) {

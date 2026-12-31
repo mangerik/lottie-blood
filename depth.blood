@@ -1,0 +1,567 @@
+/// 3D layers that cut through each other, or overlap in a ring.
+///
+/// No single order is right for them. Halves cut along the line where they meet would leave a faint
+/// seam, so nothing is cut: every such layer is drawn whole on a sheet of its own, and each pixel
+/// then stacks them by their depth at that spot. A pixel on the line itself is the average of its
+/// two sides, each stacked in its own order.
+namespace lottie
+
+/// Neighbours in the drawing order, `from` up to `to`, that need an order of their own at every pixel.
+/// `near` has for each a row that gives, at a point of the composition, a number that is higher the
+/// closer the layer is to the eye there. `mixed` holds, for two of them, whether the drawing order is
+/// wrong somewhere. All other pairs keep it, so edges that only touch look the same as ever.
+pub struct Knot { from: u64, to: u64, near: Vec<[f64; 3]>, mixed: Vec<bool> }
+
+/// The order to draw layers in, and which of them are knotted together.
+pub struct Order { layers: Vec<u64>, knots: Vec<Knot> }
+
+/// What 3D layers are seen through: a camera at a distance of `zoom`, or nothing when that is 0.
+@derive(Copy)
+priv struct View { has_camera: bool, zoom: f64, w: f64, h: f64 }
+
+/// A layer in space: the box it paints in, corner by corner, and the way back from the composition.
+priv struct Face { box: (f64, f64, f64, f64), card: Card, back: Option<Lens>, near: [f64; 3] }
+
+/// Closer than this, layers count as touching. The same distance as in `side`.
+priv const TOUCH: f64 = 0.01
+/// Farther out than any layer paints.
+priv const ANYWHERE: f64 = 1e6
+
+priv fn Card.with_box(c: Card, b: (f64, f64, f64, f64)) -> Card {
+    Card { layer: c.layer, plane: c.plane, outline: c.outline, corners: c.plane.corners(b), normal: c.normal, middle: c.middle }
+}
+
+/// How far the corners of `c` get from the plane of `other`.
+pub fn Card.off(c: Card, other: Card) -> f64 {
+    let n = other.normal
+    let o = other.corners[0]
+    let far: f64 = 0.0
+    for q in c.corners {
+        far = std.num.max<f64>(far, std.f64.abs(n[0] * (q[0] - o[0]) + n[1] * (q[1] - o[1]) + n[2] * (q[2] - o[2])))
+    }
+    far
+}
+
+priv fn Face.of(doc: Doc, l: Layer, t: f64, c: Card, v: View) -> Face {
+    let box = l.painted(doc, t)
+    let p = c.plane
+    let back = p.lens(v).invert()
+    // Along a line of sight, one over the distance is flat across the composition. So is depth without a camera.
+    let near: [f64; 3] = [0.0, 0.0, 0.0]
+    if back is .Some(b) { near = if v.has_camera { b.w } else { b.row([p.z[0], p.z[1], p.z[3]]) } }
+    Face { box, card: c.with_box(box), back, near }
+}
+
+/// Finds the layers of `run`, drawn in `order`, that this order gets wrong somewhere. `first` is where
+/// they start in the whole drawing order.
+priv fn find_knots(doc: Doc, list: [Layer], t: f64, run: [Card], order: [u64], v: View, first: u64, mut out: Vec<Knot>) {
+    let n = order.len()
+    if n < 2 { return }
+    let loose = [run[i].with_box(list[run[i].layer].reach(doc, t, run[i])) for i in order]
+    let spans = [c.span(v) for c in loose]
+    let faces: Vec<Option<Face>> = [.None for _ in 0..n]
+    let wrong: Vec<bool> = [false for _ in 0..n * n]
+    // For each layer, the last one drawn after it that should be behind it somewhere.
+    let ends = [i for i in 0..n]
+    for a in 0..n {
+        for b in a + 1..n {
+            if !meets(spans[a], spans[b]) || is_behind(loose[a], loose[b], v) { continue }
+            for k in [a, b] {
+                if faces[k] is .None { faces[k] = .Some(Face.of(doc, list[loose[k].layer], t, run[order[k]], v)) }
+            }
+            if faces[a] is .Some(x) && faces[b] is .Some(y) {
+                if hides(x, y, v) { ends[a] = b; wrong[a * n + b] = true; wrong[b * n + a] = true }
+            }
+        }
+    }
+    let at: u64 = 0
+    while at < n {
+        let end = ends[at]
+        let k = at
+        while k < end { k += 1; end = std.num.max<u64>(end, ends[k]) }
+        if end > at {
+            let knot = Knot { from: first + at, to: first + end + 1, near: [], mixed: [] }
+            for a in at..=end {
+                knot.near.push(if faces[a] is .Some(f) { f.near } else { [0.0, 0.0, 0.0] })
+                for b in at..=end { knot.mixed.push(wrong[a * n + b]) }
+            }
+            out.push(move knot)
+        }
+        at = end + 1
+    }
+}
+
+/// The box around the layer on the composition: everything when part of it is not in front of the camera.
+priv fn Card.span(c: Card, v: View) -> (f64, f64, f64, f64) {
+    let b = svg.bbox_empty()
+    for q in c.corners {
+        let k: f64 = 1.0
+        if v.has_camera {
+            if !(q[2] < -0.001 * v.zoom) { return (-std.f64.INFINITY, -std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY) }
+            k = -v.zoom / q[2]
+        }
+        svg.bbox_include(mut b, q[0] * k, q[1] * k)
+    }
+    (b.min_x, b.min_y, b.max_x, b.max_y)
+}
+
+priv fn meets(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool { !(a.2 < b.0 || b.2 < a.0 || a.3 < b.1 || b.3 < a.1) }
+
+/// Whether `a` lies behind `b` with all it paints.
+priv fn is_behind(a: Card, b: Card, v: View) -> bool { side(a, b, v.has_camera) > 0 || side(b, a, v.has_camera) < 0 }
+
+/// Whether `a` hides part of `b` on the composition, by more than touching it.
+priv fn hides(a: Face, b: Face, v: View) -> bool {
+    if a.back is .None || b.back is .None { return false }
+    if a.card.off(b.card) <= TOUCH || b.card.off(a.card) <= TOUCH { return false }
+    let shared: Vec<(f64, f64)> = [(0.0, 0.0), (v.w, 0.0), (v.w, v.h), (0.0, v.h)]
+    a.crop(mut shared)
+    b.crop(mut shared)
+    if area_of(shared) < 0.01 { return false }
+    let d = blend_rows(a.near, 1.0, b.near, -1.0)
+    let slope = std.f64.sqrt(d[0] * d[0] + d[1] * d[1])
+    for (x, y) in shared {
+        let ahead = row_at(d, x, y)
+        // The line where they meet has to be a visible distance away as well.
+        if ahead <= slope * 0.05 { continue }
+        let far = row_at(b.near, x, y)
+        let gap = if v.has_camera && far > 0.0 { v.zoom / far - v.zoom / row_at(a.near, x, y) } else { ahead }
+        if gap > TOUCH { return true }
+    }
+    false
+}
+
+/// Cuts `poly`, a part of the composition, to where the layer is.
+priv fn Face.crop(f: Face, mut poly: Vec<(f64, f64)>) {
+    let .Some(p) = f.back else { return }
+    let (x0, y0, x1, y1) = f.box
+    poly = cut_side(poly, blend_rows(p.x, 1.0, p.w, -x0))
+    poly = cut_side(poly, blend_rows(p.x, -1.0, p.w, x1))
+    poly = cut_side(poly, blend_rows(p.y, 1.0, p.w, -y0))
+    poly = cut_side(poly, blend_rows(p.y, -1.0, p.w, y1))
+}
+
+priv fn blend_rows(a: [f64; 3], ka: f64, b: [f64; 3], kb: f64) -> [f64; 3] {
+    [a[0] * ka + b[0] * kb, a[1] * ka + b[1] * kb, a[2] * ka + b[2] * kb]
+}
+
+priv fn row_at(r: [f64; 3], x: f64, y: f64) -> f64 { r[0] * x + r[1] * y + r[2] }
+
+/// The part of a convex shape where `row` is not negative.
+priv fn cut_side(poly: [(f64, f64)], row: [f64; 3]) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    if poly.len() == 0 { return out }
+    let last = poly[poly.len() - 1]
+    let a = row_at(row, last.0, last.1)
+    for p in poly {
+        let b = row_at(row, p.0, p.1)
+        if (a >= 0.0) != (b >= 0.0) {
+            let f = a / (a - b)
+            out.push((mix(last.0, p.0, f), mix(last.1, p.1, f)))
+        }
+        if b >= 0.0 { out.push(p) }
+        last = p
+        a = b
+    }
+    out
+}
+
+priv fn area_of(poly: [(f64, f64)]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..poly.len() {
+        let p = poly[i]
+        let q = poly[(i + 1) % poly.len()]
+        sum += p.0 * q.1 - q.0 * p.1
+    }
+    std.f64.abs(sum) / 2.0
+}
+
+// What a layer paints.
+
+/// A box that holds all of what `Layer.painted` does, found with less work. `c` has the layer's outlines.
+priv fn Layer.reach(l: Layer, doc: Doc, t: f64, c: Card) -> (f64, f64, f64, f64) {
+    let all = (-ANYWHERE, -ANYWHERE, ANYWHERE, ANYWHERE)
+    if l.tr.opacity.num(t) <= 0.0 || (l.ty != 4 && l.ty != 5) { return l.painted(doc, t) }
+    if l.ty == 5 { return all }
+    let more = line_reach(l.items, t)
+    if more is .Some(d) { grown(c.outline, d + l.effect_reach(t)) } else { all }
+}
+
+/// The part of its own plane that a layer paints, with strokes and effects.
+priv fn Layer.painted(l: Layer, doc: Doc, t: f64) -> (f64, f64, f64, f64) {
+    if l.tr.opacity.num(t) <= 0.0 { return (0.0, 0.0, 0.0, 0.0) }
+    let b = l.bounds(doc, t)
+    if l.ty == 2 && (b.2 <= 0.0 || b.3 <= 0.0) {
+        for a in doc.assets {
+            if a.id == l.asset && a.mips.len() > 0 {
+                b = (0.0, 0.0, if a.w > 0.0 { a.w } else { a.mips[0].w.to_f64() }, if a.h > 0.0 { a.h } else { a.mips[0].h.to_f64() })
+            }
+        }
+    }
+    if l.ty == 5 { b = l.text_reach(doc, t) }
+    if l.ty == 4 {
+        let ink = Ink { box: svg.bbox_empty(), stroke: svg.stroke_scratch_new(), outline: svg.path_buf_new(64), path: svg.path_buf_new(64) }
+        ink.items(l.items, t, svg.tf_identity(), [])
+        if !ink.box.valid { return (0.0, 0.0, 0.0, 0.0) }
+        b = (ink.box.min_x, ink.box.min_y, ink.box.max_x, ink.box.max_y)
+    }
+    grown(b, l.effect_reach(t))
+}
+
+priv fn grown(b: (f64, f64, f64, f64), by: f64) -> (f64, f64, f64, f64) {
+    if by <= 0.0 { b } else { (b.0 - by, b.1 - by, b.2 + by, b.3 + by) }
+}
+
+priv fn Layer.effect_reach(l: Layer, t: f64) -> f64 {
+    let sum: f64 = 0.0
+    for e in l.effects {
+        if !e.drawn { continue }
+        if e.ty == BLUR { sum += e.num(0, t) }
+        if e.ty == SHADOW { sum += std.f64.abs(e.num(3, t)) + e.num(4, t) }
+    }
+    sum
+}
+
+/// Letters as laid out, and as far around them as animators can move them.
+priv fn Layer.text_reach(l: Layer, doc: Doc, t: f64) -> (f64, f64, f64, f64) {
+    let x = l.text
+    if x.path is .Some(_) { return (-ANYWHERE, -ANYWHERE, ANYWHERE, ANYWHERE) }
+    if x.styles.len() == 0 { return (0.0, 0.0, 0.0, 0.0) }
+    let b = doc.text_bounds(x, t)
+    let s = x.styles[x.at(t)]
+    let more = s.stroke_width / 2.0
+    let size = b.2 - b.0 + b.3 - b.1
+    for a in x.animators {
+        if a.pos is .Some(p) { for v in p.at(t) { more += std.f64.abs(v) } }
+        if a.stroke_width is .Some(p) { more += std.f64.abs(p.num(t)) }
+        if a.tracking is .Some(p) { more += std.f64.abs(p.num(t)) / 1000.0 * s.size * s.text.len().to_f64() }
+        if a.anchor is .Some(p) { for v in p.at(t) { more += std.f64.abs(v) } }
+        if a.rot is .Some(_) || a.skew is .Some(_) { more += size }
+        if a.scale is .Some(p) { for v in p.at(t) { more += size * std.f64.abs(v) / 100.0 } }
+    }
+    grown(b, more)
+}
+
+/// How far strokes can reach beyond outlines. None when that takes a closer look.
+priv fn line_reach(items: [Item], t: f64) -> Option<f64> {
+    let most: f64 = 0.0
+    let repeats = false
+    for it in items {
+        if it.kind == .Merge { return .None }
+        if it.kind == .Repeat { repeats = true }
+        if it.kind == .Stroke { most = std.num.max<f64>(most, it.width.num(t) / 2.0 * (if it.has_points() { std.num.max<f64>(it.miter, 1.5) } else { 1.5 })) }
+        if it.kind == .Group {
+            let inner = line_reach(it.kids, t) ?? return .None
+            most = std.num.max<f64>(most, inner * it.tr.at(t).max_scale())
+        }
+    }
+    if repeats && most > 0.0 { return .None }
+    .Some(most)
+}
+
+/// Whether corners of a stroke reach farther than its width.
+priv fn Item.has_points(it: Item) -> bool { it.join != 2 && it.join != 3 }
+
+/// Finds the box that shapes paint in. Goes through them the way `Renderer.items` does.
+priv struct Ink { box: svg.BBox, stroke: svg.StrokeScratch, outline: svg.PathBuf, path: svg.PathBuf }
+
+priv fn Ink.items(mut k: Ink, items: [Item], t: f64, m: svg.Transform, outer: [Mod]) {
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        let it = items[i]
+        if it.kind == .Repeat {
+            let mods = mods_for(items, i, t, outer)
+            for j in 0..it.copy_count(t) { k.items(items[0..i], t, svg.tf_mul(m, it.copy_at(j, t)), mods) }
+            return
+        }
+        if it.kind == .Group {
+            if it.tr.opacity.num(t) > 0.0 { k.items(it.kids, t, svg.tf_mul(m, it.tr.at(t)), mods_for(items, i, t, outer)) }
+        } else if it.kind == .Fill || it.kind == .Stroke {
+            if it.opacity.num(t) <= 0.0 { continue }
+            let shapes: Vec<Contour> = []
+            let places: Vec<svg.Transform> = []
+            collect(items, i, t, mut shapes, mut places)
+            for x in outer { change(mut shapes, places, 0, x) }
+            to_path(shapes, mut k.path)
+            let more: f64 = 0.0
+            if it.kind == .Stroke {
+                let width = it.width.num(t)
+                if width <= 0.0 { continue }
+                if it.has_points() {
+                    std.mem.swap(mut k.path, mut k.outline)
+                    svg.expand_stroke(k.outline, it.line_style(width), 0.1, mut k.stroke, mut k.path)
+                } else {
+                    more = width / 2.0 * (if it.cap == 3 { 1.5 } else { 1.0 })
+                }
+            }
+            let e = svg.path_bbox(k.path)
+            if !e.valid { continue }
+            let (x0, y0, x1, y1) = grown((e.min_x, e.min_y, e.max_x, e.max_y), more)
+            for p in [m.apply(x0, y0), m.apply(x1, y0), m.apply(x0, y1), m.apply(x1, y1)] {
+                svg.bbox_include(mut k.box, p.x, p.y)
+            }
+        }
+    }
+}
+
+// Drawing.
+
+/// Most pixels kept for knotted layers at one time, at 4 bytes each. Beyond it they are drawn whole.
+priv const MAX_KEPT: u64 = 33554432
+/// Most parts that crossing layers may cut one pixel into.
+priv const MAX_PIECES: u64 = 8
+
+/// What one layer of a knot painted.
+pub struct Part { box: Box, px: Vec<u8>, near: [f64; 3], blend: u64 }
+
+/// Layer `part` of a knot at the pixel being drawn. `depth` is `near` in the middle of it.
+@derive(Copy)
+priv struct Dab { part: u64, color: u32, blend: u64, near: [f64; 3], depth: f64 }
+
+/// The layers of a knot that are drawn so far, and how many pixels that is.
+pub struct Held { parts: Vec<Part>, pixels: u64 }
+
+/// The knot that place `i` in the order is part of.
+pub fn Order.knot_at(o: Order, i: u64) -> Option<u64> {
+    for k in 0..o.knots.len() { if i >= o.knots[k].from && i < o.knots[k].to { return .Some(k) } }
+    .None
+}
+
+/// Takes in `own`, the layer at place `i`, and draws the whole knot when it is the last one.
+pub fn Renderer.hold(mut r: Renderer, mut held: Held, knot: Knot, i: u64, blend: u64, at: Comp, own: Sheet, mut out: Sheet) {
+    let place = Lens.of(at.m)
+    if at.lens is .Some(b) { place = b.mul(place) }
+    let near: [f64; 3] = if place.invert() is .Some(b) { b.row(knot.near[i - knot.from]) } else { [0.0, 0.0, 0.0] }
+    let part = own.part(near, blend)
+    let size = part.px.len() / 4
+    held.parts.push(move part)
+    held.pixels += size
+    r.kept += size
+    let last = i + 1 == knot.to
+    // When it is too much to keep, put down what there is, and carry on above it.
+    if !last && r.kept <= MAX_KEPT { return }
+    if last && held.parts.len() == knot.near.len() { weave(held.parts, knot.mixed, mut out) } else { for p in held.parts { p.lay(mut out) } }
+    held.parts.clear()
+    r.kept -= held.pixels
+    held.pixels = 0
+}
+
+priv fn Sheet.part(s: Sheet, near: [f64; 3], blend: u64) -> Part {
+    let b = s.used
+    if b.x1 <= b.x0 { return Part { box: Box.none(), px: [], near, blend } }
+    let long = (b.x1 - b.x0) * 4
+    let px = [0u8 for _ in 0..(b.y1 - b.y0) * long]
+    for y in b.y0..b.y1 {
+        let from = (y * s.c.width + b.x0) * 4
+        let line = px.slice_mut((y - b.y0) * long, (y - b.y0 + 1) * long)
+        let _ = std.slice.copy_bytes(mut line, s.c.pixels.view_of()[from..from + long])
+    }
+    Part { box: b, px: move px, near, blend }
+}
+
+/// Draws the part over `out`.
+priv fn Part.lay(p: Part, mut out: Sheet) {
+    out.used = out.used.join(p.box)
+    let at: u64 = 0
+    for y in p.box.y0..p.box.y1 {
+        for x in p.box.x0..p.box.x1 {
+            let c = std.bytes.load_u32_le(p.px, at)
+            let i = y * out.c.width + x
+            if c != 0u32 { put_px(mut out.c.pixels, i, stack_px(std.bytes.load_u32_le(out.c.pixels, i * 4), c, p.blend)) }
+            at += 4
+        }
+    }
+}
+
+priv fn stack_px(under: u32, c: u32, mode: u64) -> u32 {
+    if mode > 0 && mode <= 16 { blend_at(under, c, 1.0, mode) } else if (c >> 24u32) == 255u32 { c } else { over_px(under, c) }
+}
+
+/// The row of a part that is being drawn, with the place of its first byte.
+@derive(Copy)
+priv struct Strip { part: u64, x0: u64, x1: u64, at: u64 }
+
+/// With more layers than this in a row, or fewer pixels in a stretch, each pixel is sorted by itself.
+priv const MAX_ABREAST: u64 = 16
+priv const MIN_STRETCH: u64 = 8
+
+/// Draws all parts over `out`, stacking them by depth at every pixel.
+priv fn weave(parts: [Part], mixed: [bool], mut out: Sheet) {
+    let all = Box.none()
+    for p in parts { all = all.join(p.box) }
+    if all.x1 <= all.x0 { return }
+    out.used = out.used.join(all)
+    let n = parts.len()
+    let pairs: Vec<(u64, u64)> = []
+    for a in 0..n { for b in a + 1..n { if mixed[a * n + b] { pairs.push((a, b)) } } }
+    let row: Vec<Strip> = []
+    let dabs: Vec<Dab> = []
+    let turns = [0i64 for _ in 0..out.c.width + 1]
+    for y in all.y0..all.y1 {
+        row.clear()
+        for k in 0..n {
+            let b = parts[k].box
+            if y >= b.y0 && y < b.y1 { row.push(Strip { part: k, x0: b.x0, x1: b.x1, at: (y - b.y0) * (b.x1 - b.x0) * 4 }) }
+        }
+        for x in all.x0..=all.x1 { turns[x] = 0 }
+        for (a, b) in pairs { mark_meeting(parts[a], parts[b], y, all, mut turns) }
+        // Go by stretches where no layers meet, and pixel by pixel in between.
+        let meeting: i64 = 0
+        let x = all.x0
+        while x < all.x1 {
+            meeting += turns[x]
+            let end = x + 1
+            if meeting == 0 { while end < all.x1 && turns[end] == 0 { end += 1 } }
+            if end - x < MIN_STRETCH || row.len() > MAX_ABREAST || !lay_stretch(parts, mixed, row, x, end, y, mut dabs, mut out) {
+                for k in x..end { lay_pixel(parts, mixed, row, k, y, mut dabs, mut out) }
+            }
+            x = end
+        }
+    }
+}
+
+priv fn dab_of(p: Part, part: u64, color: u32, x: f64, y: f64) -> Dab { Dab { part, color, blend: p.blend, near: p.near, depth: row_at(p.near, x, y) } }
+
+priv fn lay_pixel(parts: [Part], mixed: [bool], row: [Strip], x: u64, y: u64, mut dabs: Vec<Dab>, mut out: Sheet) {
+    let n = parts.len()
+    dabs.clear()
+    for s in row {
+        if x < s.x0 || x >= s.x1 { continue }
+        let c = std.bytes.load_u32_le(parts[s.part].px, s.at + (x - s.x0) * 4)
+        if c != 0u32 { dabs.push(dab_of(parts[s.part], s.part, c, x.to_f64() + 0.5, y.to_f64() + 0.5)) }
+    }
+    if dabs.len() == 0 { return }
+    let i = y * out.c.width + x
+    let under = std.bytes.load_u32_le(out.c.pixels, i * 4)
+    sort_dabs(mut dabs, mixed, n, 0.0, 0.0)
+    put_px(mut out.c.pixels, i, if meeting_line(dabs, mixed, n, PIXEL) is .Some(_) { share(mut dabs, mixed, n, under) } else { pile(dabs, under) })
+}
+
+/// Draws a stretch where the order stays the same, one layer after the other. False if there is no
+/// such order, because layers go round in a ring.
+priv fn lay_stretch(parts: [Part], mixed: [bool], row: [Strip], x0: u64, x1: u64, y: u64, mut dabs: Vec<Dab>, mut out: Sheet) -> bool {
+    let n = parts.len()
+    dabs.clear()
+    // `color` holds the place in `row` here.
+    for k in 0..row.len() {
+        let s = row[k]
+        if s.x0 < x1 && s.x1 > x0 { dabs.push(dab_of(parts[s.part], s.part, k.to_u32(), (x0 + x1).to_f64() / 2.0, y.to_f64() + 0.5)) }
+    }
+    sort_dabs(mut dabs, mixed, n, 0.0, 0.0)
+    for a in 0..dabs.len() { for b in a + 1..dabs.len() { if is_over(dabs[a], dabs[b], mixed, n, 0.0, 0.0) { return false } } }
+    let width = out.c.width
+    for d in dabs {
+        let s = row[d.color.to_u64()]
+        let from = std.num.max<u64>(x0, s.x0)
+        let to = std.num.min<u64>(x1, s.x1)
+        let src = parts[s.part].px.view_of()[s.at + (from - s.x0) * 4..s.at + (to - s.x0) * 4]
+        let dst = out.c.pixels.slice_mut((y * width + from) * 4, (y * width + to) * 4)
+        let len = std.num.min<u64>(src.len(), dst.len())
+        let i: u64 = 0
+        while i + 4 <= len {
+            let c = std.bytes.load_u32_le(src, i)
+            if c != 0u32 { std.bytes.store_u32_le_slice(mut dst, i, stack_px(std.bytes.load_u32_le(dst, i), c, d.blend)) }
+            i += 4
+        }
+    }
+    true
+}
+
+/// Marks where in row `y` the line between two layers may touch a pixel: `turns` goes up where that
+/// starts and down where it ends.
+priv fn mark_meeting(a: Part, b: Part, y: u64, all: Box, mut turns: Vec<i64>) {
+    if y < a.box.y0 || y >= a.box.y1 || y < b.box.y0 || y >= b.box.y1 { return }
+    let d = blend_rows(b.near, 1.0, a.near, -1.0)
+    let at = d[1] * (y.to_f64() + 0.5) + d[2]
+    let half = (std.f64.abs(d[0]) + std.f64.abs(d[1])) / 2.0
+    let mid = -at / d[0]
+    let reach = half / std.f64.abs(d[0])
+    let x0 = all.x0
+    let x1 = all.x1
+    if mid.is_finite() && reach.is_finite() {
+        x0 = std.num.clamp<f64>(std.f64.floor(mid - reach) - 1.0, x0.to_f64(), x1.to_f64()).to_u64()
+        x1 = std.num.clamp<f64>(std.f64.ceil(mid + reach) + 1.0, x0.to_f64(), x1.to_f64()).to_u64()
+    } else if std.f64.abs(at) > half { return }
+    if x0 < x1 { turns[x0] += 1; turns[x1] -= 1 }
+}
+
+priv fn pile(dabs: [Dab], under: u32) -> u32 {
+    let p = under
+    for d in dabs { p = stack_px(p, d.color, d.blend) }
+    p
+}
+
+/// How near a layer is at `(dx, dy)` from the middle of the pixel.
+priv fn Dab.near_at(d: Dab, dx: f64, dy: f64) -> f64 { d.depth + d.near[0] * dx + d.near[1] * dy }
+
+/// Whether `a` has to be drawn after `b`.
+priv fn is_over(a: Dab, b: Dab, mixed: [bool], n: u64, dx: f64, dy: f64) -> bool {
+    if mixed[a.part * n + b.part] { a.near_at(dx, dy) > b.near_at(dx, dy) } else { a.part > b.part }
+}
+
+/// Puts the farthest first, but keeps pairs in the drawing order where that is right. `n` is the
+/// number of layers in the knot.
+priv fn sort_dabs(mut dabs: Vec<Dab>, mixed: [bool], n: u64, dx: f64, dy: f64) {
+    for i in 1..dabs.len() {
+        let d = dabs[i]
+        let k = i
+        while k > 0 {
+            let e = dabs[k - 1]
+            if !is_over(e, d, mixed, n, dx, dy) { break }
+            dabs[k] = e
+            k -= 1
+        }
+        dabs[k] = d
+    }
+}
+
+priv const PIXEL: [(f64, f64); 4] = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)]
+
+/// Cuts the pixel along the lines where layers meet, and averages its pieces by area.
+priv fn share(mut dabs: Vec<Dab>, mixed: [bool], n: u64, under: u32) -> u32 {
+    let pieces: Vec<Vec<(f64, f64)>> = [PIXEL.to_vec()]
+    let sum: [f64; 4] = [0.5, 0.5, 0.5, 0.5]
+    let cuts: u64 = 1
+    while pieces.len() > 0 {
+        let poly = pieces.pop() catch { _ => break }
+        let x: f64 = 0.0
+        let y: f64 = 0.0
+        for p in poly { x += p.0 / poly.len().to_f64(); y += p.1 / poly.len().to_f64() }
+        sort_dabs(mut dabs, mixed, n, x, y)
+        if cuts < MAX_PIECES {
+            if meeting_line(dabs, mixed, n, poly) is .Some(line) {
+                cuts += 1
+                pieces.push(cut_side(poly, line))
+                pieces.push(cut_side(poly, [-line[0], -line[1], -line[2]]))
+                continue
+            }
+        }
+        let area = area_of(poly)
+        let c = pile(dabs, under)
+        for k in 0..4u64 { sum[k] += ((c >> (k * 8).to_u32()) & 255u32).to_f64() * area }
+    }
+    sum[0].to_u32() | (sum[1].to_u32() << 8u32) | (sum[2].to_u32() << 16u32) | (sum[3].to_u32() << 24u32)
+}
+
+/// A line inside `poly` where two layers next to each other meet. If any two meet, such a pair does.
+priv fn meeting_line(dabs: [Dab], mixed: [bool], n: u64, poly: [(f64, f64)]) -> Option<[f64; 3]> {
+    for k in 1..dabs.len() {
+        let a = dabs[k - 1]
+        let b = dabs[k]
+        if !mixed[a.part * n + b.part] { continue }
+        let d: [f64; 3] = [b.near[0] - a.near[0], b.near[1] - a.near[1], b.depth - a.depth]
+        let slope = std.f64.abs(d[0]) + std.f64.abs(d[1])
+        if std.f64.abs(d[2]) * 2.0 >= slope { continue }
+        let slack = slope * 1e-6
+        let low: f64 = 0.0
+        let high: f64 = 0.0
+        for p in poly {
+            let v = row_at(d, p.0, p.1)
+            low = std.num.min<f64>(low, v)
+            high = std.num.max<f64>(high, v)
+        }
+        if low < -slack && high > slack { return .Some(d) }
+    }
+    .None
+}

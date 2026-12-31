@@ -40,6 +40,8 @@ pub struct Renderer {
     priv run: Run,
     priv copies: Vec<CompCopy>,
     priv edits: u64,
+    /// Pixels held for layers that cut through each other.
+    priv kept: u64,
 }
 
 priv struct CompCopy { comp: u64, layers: Vec<Layer> }
@@ -56,7 +58,7 @@ pub fn Renderer.new(w: u64, h: u64) -> Renderer {
         w, h, spare: [],
         raster: svg.raster_scratch_new(w, h), stroke: svg.stroke_scratch_new(),
         path: svg.path_buf_new(256), outline: svg.path_buf_new(256), straight: [],
-        lens: .None, near: svg.tf_identity(), run: Run.new(), copies: [], edits: 0,
+        lens: .None, near: svg.tf_identity(), run: Run.new(), copies: [], edits: 0, kept: 0,
     }
 }
 
@@ -116,6 +118,7 @@ pub fn Renderer.draw(mut r: Renderer, doc: Doc, frame: f64) -> svg.Canvas fails 
 
 priv fn Renderer.frame(mut r: Renderer, doc: Doc, frame: f64, mut out: Sheet) fails { svg.Error } {
     r.look(.None, 0.0, 0.0)
+    r.kept = 0
     if doc.scripts.len() > 0 { r.run.start(doc) }
     if r.edits != doc.edits { r.copies.clear(); r.edits = doc.edits }
     let at = Comp { m: r.fit(doc), lens: .None, near: svg.tf_identity(), w: doc.w.to_f64(), h: doc.h.to_f64(), depth: 0 }
@@ -161,7 +164,15 @@ priv fn Renderer.layers(mut r: Renderer, doc: Doc, comp: u64, t: f64, at: Comp, 
 }
 
 priv fn Renderer.stack(mut r: Renderer, doc: Doc, list: [Layer], t: f64, at: Comp, mut out: Sheet) fails { svg.Error } {
-    for i in order_of(doc, list, t) { r.layer(doc, list, i, t, at, mut out)? }
+    let order = order_of(doc, list, t, at.w, at.h)
+    let held = Held { parts: [], pixels: 0 }
+    for i in 0..order.layers.len() {
+        let .Some(knot) = order.knot_at(i) else { r.layer(doc, list, order.layers[i], t, at, mut out)?; continue }
+        let own = r.grab()?
+        r.layer(doc, list, order.layers[i], t, at, mut own)?
+        r.hold(mut held, order.knots[knot], i, list[order.layers[i]].blend, at, own, mut out)
+        r.spare.push(move own)
+    }
 }
 
 /// The transform of layer `i`, with its parents applied.
@@ -185,7 +196,7 @@ priv fn world(list: [Layer], i: u64, t: f64) -> svg.Transform {
     m
 }
 
-priv fn Renderer.layer(mut r: Renderer, doc: Doc, list: [Layer], i: u64, t: f64, at: Comp, mut out: Sheet) fails { svg.Error } {
+pub fn Renderer.layer(mut r: Renderer, doc: Doc, list: [Layer], i: u64, t: f64, at: Comp, mut out: Sheet) fails { svg.Error } {
     let l = list[i]
     if l.hidden || t < l.ip || t >= l.op { return }
     if !l.is_drawn() { return }
@@ -355,7 +366,7 @@ priv const MAX_COPIES: f64 = 1000.0
 /// Most curves its copies may have together, when they are shapes and not drawings.
 priv const MAX_COPIED: u64 = 5_000_000
 
-priv fn Item.copy_count(it: Item, t: f64) -> u64 {
+pub fn Item.copy_count(it: Item, t: f64) -> u64 {
     std.num.clamp<f64>(std.f64.ceil(it.copies.num(t)), 0.0, MAX_COPIES).to_u64()
 }
 
@@ -368,7 +379,7 @@ pub fn repeated(s: f64, n: f64) -> f64 {
 }
 
 /// Where a repeater puts its copy number `j`.
-priv fn Item.copy_at(it: Item, j: u64, t: f64) -> svg.Transform {
+pub fn Item.copy_at(it: Item, j: u64, t: f64) -> svg.Transform {
     let offset = it.offset.num(t)
     let k = offset + j.to_f64()
     let (ax, ay) = it.tr.anchor.xy(t)
@@ -531,6 +542,15 @@ priv fn collect(items: [Item], upto: u64, t: f64, mut out: Vec<Contour>, mut pla
     }
 }
 
+pub fn Item.line_style(it: Item, width: f64) -> svg.StrokeStyle {
+    svg.StrokeStyle {
+        width,
+        cap: if it.cap == 2 { .Round } else if it.cap == 3 { .Square } else { .Butt },
+        join: if it.join == 2 { .Round } else if it.join == 3 { .Bevel } else { .Miter },
+        miter_limit: it.miter,
+    }
+}
+
 priv fn Renderer.paint(mut r: Renderer, it: Item, shapes: Vec<Contour>, t: f64, m: svg.Transform, mut out: Sheet) fails { svg.Error } {
     let opacity = std.num.clamp<f64>(it.opacity.num(t) / 100.0, 0.0, 1.0)
     if opacity <= 0.0 { return }
@@ -546,14 +566,8 @@ priv fn Renderer.paint(mut r: Renderer, it: Item, shapes: Vec<Contour>, t: f64, 
         } else {
             to_path(shapes, mut r.outline)
         }
-        let style = svg.StrokeStyle {
-            width,
-            cap: if it.cap == 2 { .Round } else if it.cap == 3 { .Square } else { .Butt },
-            join: if it.join == 2 { .Round } else if it.join == 3 { .Bevel } else { .Miter },
-            miter_limit: it.miter,
-        }
         let scale = std.num.max<f64>(r.zoom(m), 0.0001)
-        svg.expand_stroke(r.outline, style, 0.1 / scale, mut r.stroke, mut r.path)
+        svg.expand_stroke(r.outline, it.line_style(width), 0.1 / scale, mut r.stroke, mut r.path)
         rule = .NonZero
     } else {
         to_path(shapes, mut r.path)

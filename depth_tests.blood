@@ -1,0 +1,200 @@
+namespace lottie
+
+priv const TURN: str = r#""rx":{"k":RX},"ry":{"k":RY},"rz":{"k":RZ},"or":{"k":[0,0,0]}"#
+
+/// A 3D layer in the middle of a 40 by 40 file, `size` wide and high. `more` goes before its transform.
+priv fn plate(color: str, size: str, turn: str, at: str, more: str) -> str {
+    let t = turn.split_once(",") catch { _ => return "" }
+    let u = t.after.split_once(",") catch { _ => return "" }
+    let half = (std.num.parse_f64(size) catch { _ => 0.0 }) / 2.0
+    r#"{"ty":1,"ddd":1,"ip":0,"op":10,"st":0,"sw":SIZE,"sh":SIZE,"sc":"@C"MORE,"ks":{"a":{"k":[MID,MID,0]},"p":{"k":[AT]},TURN}}"#
+        .replace("TURN", TURN).replace("RX", t.before).replace("RY", u.before).replace("RZ", u.after)
+        .replace("MID", "$half").replace("SIZE", size).replace("AT", at).replace("MORE", more).replace("@C", "#$color")
+}
+
+priv const EYE: str = r#"{"ty":13,"ddd":1,"ip":0,"op":10,"st":0,"pe":{"k":60},"ks":{"p":{"k":[20,20,-60]},"rx":{"k":0},"ry":{"k":0},"rz":{"k":0},"or":{"k":[0,0,0]}}},"#
+
+/// A 40 by 40 file with `layers`, topmost first, seen by a camera or not.
+priv fn scene(layers: str, eye: bool) -> str {
+    r#"{"v":"5.7.0","w":40,"h":40,"fr":10,"ip":0,"op":10,"layers":[LAYERS]}"#.replace("LAYERS", "${if eye { EYE } else { "" }}$layers")
+}
+
+/// How many knots the layers make, and how many layers are in them.
+priv fn knots_in(text: str) -> (u64, u64) fails { Error } {
+    let doc = parse(text)?
+    let sum: u64 = 0
+    let order = order_of(doc, doc.layers, 0.0, 40.0, 40.0)
+    for k in order.knots { sum += k.to - k.from }
+    (order.knots.len(), sum)
+}
+
+priv const IS_RED: u32 = 0xFF0000FFu32
+priv const IS_GREEN: u32 = 0xFF00FF00u32
+priv const IS_BLUE: u32 = 0xFFFF0000u32
+
+test "two layers that cross are each in front on their own side" {
+    let two = "${plate("ff0000", "30", "0,45,0", "20,20,0", "")},${plate("0000ff", "30", "0,-45,0", "20,20,0", "")}"
+    for eye in [true, false] {
+        let c = first_frame(scene(two, eye), 0.0)?
+        let left = pixel(c, 15, 20)
+        let right = pixel(c, 25, 20)
+        assert (left == IS_RED && right == IS_BLUE) || (left == IS_BLUE && right == IS_RED)
+        assert knots_in(scene(two, eye))? == (1, 2)
+    }
+    // A positive turn brings the right edge nearer, as in lottie-web.
+    let ahead = first_frame(scene("${plate("ff0000", "30", "0,45,0", "20,20,0", "")},${plate("0000ff", "30", "0,0,0", "20,20,0", "")}", false), 0.0)?
+    assert pixel(ahead, 14, 20) == IS_BLUE && pixel(ahead, 26, 20) == IS_RED
+}
+
+test "the line between crossing layers has no seam" {
+    // Both layers have the same color, so where they cross must not show at all.
+    let two = "${plate("ff0000", "30", "10,40,5", "20,20,0", "")},${plate("ff0000", "30", "0,-35,0", "20,20,0", "")}"
+    let c = first_frame(scene(two, true), 0.0)?
+    for y in 14..26u64 { for x in 14..26u64 { assert pixel(c, x, y) == IS_RED } }
+    // The same when they are half transparent: two layers of it everywhere.
+    let half = two.replace("\"ks\":{", "\"ks\":{\"o\":{\"k\":50},")
+    let d = first_frame(scene(half, true), 0.0)?
+    for y in 14..26u64 { for x in 14..26u64 { assert pixel(d, x, y) == pixel(d, 14, 14) } }
+    assert pixel(d, 20, 20) >> 24u32 >= 190u32 && pixel(d, 20, 20) >> 24u32 <= 193u32
+}
+
+test "a pixel on the line gets a share of both sides" {
+    // Crossing in the middle of column 20 when seen from ahead.
+    let c = first_frame(scene("${plate("ff0000", "30", "0,45,0", "20.5,20,0", "")},${plate("0000ff", "30", "0,-45,0", "20.5,20,0", "")}", false), 0.0)?
+    let p = pixel(c, 20, 20)
+    assert (p & 255u32) >= 126u32 && (p & 255u32) <= 129u32
+    assert (p >> 16u32 & 255u32) >= 126u32 && (p >> 16u32 & 255u32) <= 129u32
+    assert p >> 24u32 == 255u32
+    assert pixel(c, 19, 20) != pixel(c, 21, 20)
+}
+
+test "three layers that cross each other are sorted at every pixel" {
+    let three = "${plate("ff0000", "30", "0,45,0", "20,20,0", "")},${plate("0000ff", "30", "0,-45,0", "20,20,0", "")},${plate("00ff00", "30", "60,0,0", "20,20,0", "")}"
+    let c = first_frame(scene(three, false), 0.0)?
+    let seen: Vec<u32> = [pixel(c, 14, 20), pixel(c, 26, 20), pixel(c, 20, 15), pixel(c, 20, 25)]
+    assert seen[0] != seen[1]
+    // The green one is near at one end only.
+    assert (seen[2] == IS_GREEN) != (seen[3] == IS_GREEN)
+    assert knots_in(scene(three, false))? == (1, 3)
+}
+
+test "a ring of layers that overlap without crossing" {
+    // Three bars, each rising over the next.
+    let bar = r#"{"ty":1,"ddd":1,"ip":0,"op":10,"st":0,"sw":32,"sh":6,"sc":"@C","ks":{"a":{"k":[16,3,0]},"p":{"k":[P,0]},"rx":{"k":0},"ry":{"k":15},"rz":{"k":0},"or":{"k":[0,0,Z]}}}"#
+    let ring = "${bar.replace("@C", "#ff0000").replace("P", "20,26").replace("Z", "0")},${bar.replace("@C", "#0000ff").replace("P", "14.8,17").replace("Z", "120")},${bar.replace("@C", "#00ff00").replace("P", "25.2,17").replace("Z", "240")}"
+    let c = first_frame(scene(ring, false), 0.0)?
+    let (count, _) = knots_in(scene(ring, false))?
+    assert count == 1
+    // Where two bars overlap: bottom left, bottom right and top.
+    let spots = [pixel(c, 10, 26), pixel(c, 30, 26), pixel(c, 20, 8)]
+    assert spots[0] != spots[1] && spots[1] != spots[2] && spots[0] != spots[2]
+    for p in spots { assert p == IS_RED || p == IS_GREEN || p == IS_BLUE }
+}
+
+test "layers that only touch are left alone" {
+    // Two walls that share an edge, seen from several sides.
+    for turn in ["0,10,0", "20,30,10", "0,45,0", "-35,60,5", "70,20,0"] {
+        for eye in [true, false] {
+            let hub = r#",{"ty":3,"ind":9,"ddd":1,"ip":0,"op":10,"st":0,"ks":{"p":{"k":[20,20,0]},"a":{"k":[0,0,0]},TURN}}"#
+            let t = turn.split_once(",") catch { _ => return }
+            let u = t.after.split_once(",") catch { _ => return }
+            hub = hub.replace("TURN", TURN).replace("RX", t.before).replace("RY", u.before).replace("RZ", u.after)
+            let box = "${plate("ff0000", "20", "0,0,0", "0,0,-10", ",\"parent\":9")},${plate("00ff00", "20", "0,90,0", "10,0,0", ",\"parent\":9")},${plate("0000ff", "20", "90,0,0", "0,10,0", ",\"parent\":9")},${plate("ffff00", "20", "0,90,0", "-10,0,0", ",\"parent\":9")}"
+            assert knots_in(scene("$box$hub", eye))? == (0, 0)
+        }
+    }
+}
+
+test "layers in one plane, or nearly, keep one order" {
+    for off in ["0", "0.000001", "-0.000001", "0.009"] {
+        let card = "${plate("ff0000", "10", "30,40,0", "20,20,$off", "")},${plate("0000ff", "30", "30,40,0", "20,20,0", "")}"
+        assert knots_in(scene(card, true))? == (0, 0)
+        assert knots_in(scene(card, false))? == (0, 0)
+    }
+    assert knots_in(scene("${plate("ff0000", "30", "30,40.01,0", "20,20,0", "")},${plate("0000ff", "30", "30,40,0", "20,20,0", "")}", true))? == (0, 0)
+}
+
+test "a label on a tilted card stays above it" {
+    // Its middle is farther than the card's for one of the two turns.
+    for turn in ["60,0,0", "-60,0,0"] {
+        for eye in [true, false] {
+            let label = plate("ff0000", "6", turn, "20,20,0", "").replace("\"a\":{\"k\":[3,3,0]}", "\"a\":{\"k\":[3,12,0]}")
+            let doc = parse(scene("$label,${plate("0000ff", "30", turn, "20,20,0", "")}", eye))?
+            let order = order_of(doc, doc.layers, 0.0, 40.0, 40.0).layers
+            let n = doc.layers.len()
+            assert order[order.len() - 1] == n - 2 && order[order.len() - 2] == n - 1
+        }
+    }
+}
+
+test "crossing is looked for where layers paint, not where they do not" {
+    // These planes cross, but outside both layers, and in the last case behind the camera.
+    assert knots_in(scene("${plate("ff0000", "10", "0,45,0", "10,20,0", "")},${plate("0000ff", "10", "0,-45,0", "30,20,0", "")}", true))? == (0, 0)
+    assert knots_in(scene("${plate("ff0000", "10", "0,45,0", "20,20,-90", "")},${plate("0000ff", "10", "0,-45,0", "20,20,-90", "")}", true))? == (0, 0)
+    // A faded layer paints nothing.
+    let two = "${plate("ff0000", "30", "0,45,0", "20,20,0", "")},${plate("0000ff", "30", "0,-45,0", "20,20,0", "")}"
+    assert knots_in(scene(two.replace("\"ks\":{\"a\"", "\"ks\":{\"o\":{\"k\":0},\"a\""), true))? == (0, 0)
+}
+
+test "a wide stroke crosses where its outline does not" {
+    let line = r#"{"ty":4,"ddd":1,"ip":0,"op":10,"st":0,"ks":{"a":{"k":[0,0,0]},"p":{"k":[12,20,0]},"rx":{"k":0},"ry":{"k":0},"rz":{"k":0},"or":{"k":[0,0,0]}},"shapes":[{"ty":"rc","p":{"k":[0,0]},"s":{"k":[2,20]},"r":{"k":0}},{"ty":"st","c":{"k":[1,0,0,1]},"o":{"k":100},"w":{"k":W},"lc":1,"lj":1,"ml":4}]}"#
+    let wall = plate("0000ff", "30", "0,80,0", "20,20,0", "")
+    assert knots_in(scene("${line.replace("\"w\":{\"k\":W}", "\"w\":{\"k\":2}")},$wall", false))? == (0, 0)
+    let wide = scene("${line.replace("\"w\":{\"k\":W}", "\"w\":{\"k\":20}")},$wall", false)
+    assert knots_in(wide)? == (1, 2)
+    let c = first_frame(wide, 0.0)?
+    assert (pixel(c, 19, 20) == IS_RED) != (pixel(c, 21, 20) == IS_RED)
+}
+
+test "blending and flat layers in between still work" {
+    let two = "${plate("ff0000", "30", "0,45,0", "20,20,0", ",\"bm\":1")},${plate("ffff00", "30", "0,-45,0", "20,20,0", "")}"
+    let flat = r#",{"ty":1,"ddd":0,"ip":0,"op":10,"st":0,"sw":40,"sh":40,"sc":"@C","ks":{}}"#.replace("@C", "#ffffff")
+    let c = first_frame(scene("$two$flat", false), 0.0)?
+    // In front, red times yellow. Behind, the yellow one covers it.
+    let sides = (pixel(c, 14, 20), pixel(c, 26, 20))
+    assert (sides.0 == IS_RED && sides.1 == 0xFF00FFFFu32) || (sides.1 == IS_RED && sides.0 == 0xFF00FFFFu32)
+    // A flat layer between them ends the group.
+    let apart = "${plate("ff0000", "30", "0,45,0", "20,20,0", "")}$flat,${plate("ffff00", "30", "0,-45,0", "20,20,0", "")}"
+    assert knots_in(scene(apart, false))? == (0, 0)
+}
+
+test "too many pixels to keep fall back to one order" {
+    let doc = parse(scene("${plate("ff0000", "30", "0,45,0", "20,20,0", "")},${plate("0000ff", "30", "0,-45,0", "20,20,0", "")}", false))?
+    let r = Renderer.new(40, 40)
+    let good = r.draw(doc, 0.0)?
+    let order = order_of(doc, doc.layers, 0.0, 40.0, 40.0)
+    let own = r.grab()?
+    own.used = Box { x0: 0, y0: 0, x1: 40, y1: 40 }
+    fill_box(mut own.c.pixels, 40, own.used, IS_RED)
+    let out = r.grab()?
+    let at = Comp { m: svg.tf_identity(), lens: .None, near: svg.tf_identity(), w: 40.0, h: 40.0, depth: 0 }
+    let held = Held { parts: [], pixels: 0 }
+    r.kept = MAX_KEPT
+    r.hold(mut held, order.knots[0], 0, 0, at, own, mut out)
+    assert held.parts.len() == 0 && r.kept == MAX_KEPT
+    assert pixel(out.c, 20, 20) == IS_RED
+    assert pixel(good, 14, 20) != pixel(good, 26, 20)
+}
+
+test "strange 3D layers never stop the program" {
+    let odd = ["0", "1e308", "-1e308", "1e30", "1e-300", "90", "45"]
+    for a in odd {
+        for b in odd {
+            for eye in [true, false] {
+                let one = plate("ff0000", "30", "$a,$b,0", "20,20,0", "")
+                let two = plate("0000ff", "30", "0,45,0", "$b,20,$a", "")
+                let three = plate("00ff00", "0", "0,$a,0", "20,20,0", ",\"parent\":-5")
+                let c = first_frame(scene("$one,$two,$three", eye), 0.0)?
+                assert c.width == 40
+            }
+        }
+    }
+    // Hundreds through one point: up to 128 are compared.
+    for count in [100u64, 128u64, 300u64] {
+        let all = ""
+        for i in 0..count { all.push(plate("ff0000", "30", "${i * 7 % 180},${i * 13 % 180},0", "20,20,0", "")); if i + 1 < count { all.push(",") } }
+        let (knots, _) = knots_in(scene(all, true))?
+        assert knots == (if count > 128 { 0 } else { 1 })
+        assert pixel(first_frame(scene(all, true), 0.0)?, 20, 20) == IS_RED
+    }
+}

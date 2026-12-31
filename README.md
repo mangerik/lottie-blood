@@ -18,7 +18,7 @@ Lottie Blood reads [Lottie](https://lottie.github.io) (Bodymovin) JSON and draws
 
 - **Video from the command line.** MP4, GIF, WebM with transparency, or single PNG frames.
 - **Video templates.** Swap text, pictures and colors, and make one video per row of a CSV file.
-- **Small on the web.** The module is about 300 KB gzipped and imports nothing.
+- **Small on the web.** The module is about 310 KB gzipped and imports nothing.
 - **Checked against lottie-web.** Frames are compared with the reference player, pixel by pixel.
 - **Honest about gaps.** The tool lists features a file uses that it cannot draw yet.
 
@@ -145,7 +145,7 @@ The player is an `EventTarget` that sends `frame` and `state` events.
 | **Compositing** | Opacity, alpha and luma mattes, masks (add, subtract, intersect) with expansion and feather | Other mask modes |
 | **Blend modes** | All 16 in the format | |
 | **Effects** | Gaussian blur, drop shadow, fill, tint, tritone | Others |
-| **3D** | Layers, rotation, orientation, parenting, cameras, depth order | Layers that cut through each other, 3D inside an uncollapsed precomp mixing with layers outside it, lights |
+| **3D** | Layers, rotation, orientation, parenting, cameras, depth order, layers that cut through each other | 3D inside a precomp mixing with layers outside it, lights |
 
 ### Expressions
 
@@ -186,6 +186,8 @@ The picture above shows `features.json`, with one cell per feature. 23 of its 25
 
 **Merge paths** are why `happy2027` scores lowest: lottie-web leaves them out, so the dots in its digits spill over the outline instead of staying inside. Lottie Blood follows the file, and its merging is tested on random pairs of shapes instead. `shapes.json` shows every mode, along with auto-orient, mask expansion and mask feather, which lottie-web leaves out too.
 
+**Crossing 3D layers** are in `crossing.json`. Each pixel stacks them by depth, so there is no seam where they meet. As files of their own, its four scenes match lottie-web's HTML player with a lowest SSIM of 0.9844. Inside precomps, as in the sample, that player puts what the camera sees in the wrong place.
+
 **Path modifiers** are in `modifiers.json`. Pucker & bloat, zig zag and offset path match lottie-web, with a lowest SSIM of 0.9986. lottie-web has no twist, so that one follows how After Effects draws it: close for a single path, but not checked for several paths under one twist.
 
 Other known differences: `valueAtTime` on another layer includes that layer's expression, as in After Effects, while lottie-web leaves it out. A mask that expands gets round corners here and square ones there. And lottie-web turns 3D orientations at an even speed, while Lottie Blood follows the easing in the file.
@@ -215,7 +217,7 @@ blood test
 | `model.blood` | The animation model and the JSON parser |
 | `eval.blood` | Keyframes, easing and transforms |
 | `geom.blood`, `modify.blood`, `merge.blood` | Contours, trimming and dashes, path modifiers, and merge paths |
-| `space.blood` | 3D layers, cameras and depth order |
+| `space.blood`, `depth.blood` | 3D layers, cameras and depth order, and layers that cross |
 | `text.blood`, `font.blood`, `cff.blood`, `kerning.blood` | Text layout and animators, and the font reader |
 | `script.blood`, `expression.blood`, `host.blood` | The expression parser, its interpreter, and what scripts can see and call |
 | `effects.blood` | Blend modes and layer effects |

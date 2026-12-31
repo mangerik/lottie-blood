@@ -25,7 +25,7 @@ pub const LAYER_CONTROL: u64 = 10
 
 pub fn known_effect(ty: u64) -> bool { ty == TINT || ty == FILL || ty == TRITONE || ty == SHADOW || ty == BLUR }
 
-priv fn Effect.num(e: Effect, i: u64, t: f64) -> f64 { if i < e.values.len() { e.values[i].num(t) } else { 0.0 } }
+pub fn Effect.num(e: Effect, i: u64, t: f64) -> f64 { if i < e.values.len() { e.values[i].num(t) } else { 0.0 } }
 priv fn Effect.color(e: Effect, i: u64, t: f64) -> Vec<f64> {
     let c: Vec<f64> = if i < e.values.len() { e.values[i].at(t) } else { [] }
     while c.len() < 3 { c.push(0.0) }
@@ -248,23 +248,27 @@ priv fn blend(mut dst: Sheet, src: Sheet, opacity: f64, mode: u64) {
             let i = (y * width + x) * 4
             let p = std.bytes.load_u32_le(src.c.pixels, i)
             if p == 0u32 { continue }
-            let q = std.bytes.load_u32_le(dst.c.pixels, i)
-            let sa = (p >> 24u32).to_f64() / 255.0
-            let da = (q >> 24u32).to_f64() / 255.0
-            let s = unmultiply(p)
-            let d = unmultiply(q)
-            let m = if mode >= 12 && mode <= 15 { blend_hue(d, s, mode) } else {
-                (blend_one(d.0, s.0, mode), blend_one(d.1, s.1, mode), blend_one(d.2, s.2, mode))
-            }
-            let a = sa * opacity
-            let out = a + da * (1.0 - a)
-            let k0 = a * (1.0 - da)
-            let k1 = a * da
-            let k2 = (1.0 - a) * da
-            put_px(mut dst.c.pixels, y * width + x, to_byte(k0 * s.0 + k1 * m.0 + k2 * d.0) | (to_byte(k0 * s.1 + k1 * m.1 + k2 * d.1) << 8u32)
-                | (to_byte(k0 * s.2 + k1 * m.2 + k2 * d.2) << 16u32) | (to_byte(out) << 24u32))
+            put_px(mut dst.c.pixels, y * width + x, blend_at(std.bytes.load_u32_le(dst.c.pixels, i), p, opacity, mode))
         }
     }
+}
+
+/// One pixel of that: `p` over `q`.
+priv fn blend_at(q: u32, p: u32, opacity: f64, mode: u64) -> u32 {
+    let sa = (p >> 24u32).to_f64() / 255.0
+    let da = (q >> 24u32).to_f64() / 255.0
+    let s = unmultiply(p)
+    let d = unmultiply(q)
+    let m = if mode >= 12 && mode <= 15 { blend_hue(d, s, mode) } else {
+        (blend_one(d.0, s.0, mode), blend_one(d.1, s.1, mode), blend_one(d.2, s.2, mode))
+    }
+    let a = sa * opacity
+    let out = a + da * (1.0 - a)
+    let k0 = a * (1.0 - da)
+    let k1 = a * da
+    let k2 = (1.0 - a) * da
+    to_byte(k0 * s.0 + k1 * m.0 + k2 * d.0) | (to_byte(k0 * s.1 + k1 * m.1 + k2 * d.1) << 8u32)
+        | (to_byte(k0 * s.2 + k1 * m.2 + k2 * d.2) << 16u32) | (to_byte(out) << 24u32)
 }
 
 priv fn unmultiply(p: u32) -> (f64, f64, f64) {
