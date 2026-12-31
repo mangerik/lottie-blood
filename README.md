@@ -6,6 +6,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-a3142a)](LICENSE)
 ![Blood 0.0.26](https://img.shields.io/badge/blood-0.0.26-5e0818)
+[![Release](https://img.shields.io/github/v/release/mangerik/lottie-blood?color=e8590c)](https://github.com/mangerik/lottie-blood/releases/latest)
 ![Status: prototype](https://img.shields.io/badge/status-prototype-ffd23f)
 
 <img src="docs/preview.gif" alt="A title that turns from HAPPY into 2027, rendered from a Lottie file by Lottie Blood" width="720">
@@ -32,11 +33,24 @@ Lottie Blood reads [Lottie](https://lottie.github.io) (Bodymovin) JSON and draws
 
 ## Getting started
 
+### Download
+
+The [latest release](https://github.com/mangerik/lottie-blood/releases/latest) has a ready-made program for Linux x86-64 and the WebAssembly module with its player.
+
+```sh
+curl -LO https://github.com/mangerik/lottie-blood/releases/download/v0.1.0/lottie-blood-0.1.0-linux-x86_64.tar.gz
+tar xzf lottie-blood-0.1.0-linux-x86_64.tar.gz
+./lottie-blood-0.1.0-linux-x86_64/lottie --version
+```
+
+The program needs a processor with AVX2, which most have had since about 2013, and glibc 2.34 or newer, as in Ubuntu 22.04 and Debian 12. Writing video files also needs [FFmpeg](https://ffmpeg.org).
+
+### Build from source
+
 You need:
 
 - [Blood](https://blood-lang.org) 0.0.26
 - Clang 16 or newer, and LLD (`sudo apt install clang lld` on Debian and Ubuntu)
-- [FFmpeg](https://ffmpeg.org), to write video files
 
 ```sh
 git clone https://github.com/mangerik/lottie-blood
@@ -46,7 +60,7 @@ blood build lottie.main --release -o build/lottie
 ./build/lottie render samples/adrock.json adrock.mp4
 ```
 
-It has been built and tested on Linux x86-64.
+It has been built and tested on Linux x86-64. The result needs a processor with AVX2, like the download does. For an older one, set `BLOOD_CPU=generic` when you build.
 
 ## Command line
 
@@ -57,6 +71,7 @@ It has been built and tested on Linux x86-64.
 | `lottie render FILE.json OUT` | Writes the whole animation as `.mp4`, `.webm` or `.gif` |
 | `lottie fields FILE.json` | Lists the text, pictures and colors that can be replaced |
 | `lottie batch FILE.json DATA OUT` | Writes one video per row of a `.csv` or `.json` file |
+| `lottie --version` | Prints the version |
 
 | Option | What it does |
 |---|---|
@@ -206,10 +221,10 @@ Measured on a laptop with an 8-thread Intel Tiger Lake processor. Browser times 
 
 | Sample | Frames | To MP4, with encoding | In the browser, per frame |
 |---|---|---|---|
-| `gatin` | 80 | 0.4 s | 5.5 ms |
-| `bodymovin` | 103 | 0.6 s | 4.8 ms |
-| `happy2027` | 99 | 1.5 s | 10.6 ms |
-| `adrock` | 392 | 2.0 s | 2.6 ms |
+| `gatin` | 80 | 0.5 s | 5.5 ms |
+| `bodymovin` | 103 | 0.8 s | 4.8 ms |
+| `happy2027` | 99 | 1.6 s | 10.6 ms |
+| `adrock` | 392 | 1.9 s | 2.6 ms |
 
 Drawing alone takes about as long as lottie-web's canvas player, so size and running without a browser are the reasons to use this today, not raw speed.
 
@@ -247,6 +262,8 @@ tools/check.sh "$PWD/ref"
 ```
 
 `tools/check.sh` needs Python with NumPy and Pillow, and writes side-by-side sheets next to the results.
+
+`tools/release.sh` packs a release. Changes are listed in the [changelog](CHANGELOG.md).
 
 Bug reports are most useful with the Lottie file attached and the frame number that looks wrong.
 

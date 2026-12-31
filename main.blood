@@ -1,6 +1,9 @@
 /// The command line.
 namespace lottie
 
+/// The same as in `package.blood`.
+priv const VERSION: str = "0.1.0"
+
 priv const USAGE: str = r"usage:
   lottie info FILE.json
   lottie frame FILE.json N OUT.png
@@ -8,6 +11,7 @@ priv const USAGE: str = r"usage:
   lottie fields FILE.json                     list what a template lets you replace
   lottie batch FILE.json DATA.csv|DATA.json OUT_{column}.mp4
                                               one video per row, {#} is the row number
+  lottie --version
 options:
   --set NAME=VALUE      replace the text, picture or #rrggbb color of the layer called NAME
   --font NAME=FILE      use this file for the font called NAME in the animation
@@ -312,6 +316,10 @@ priv fn run(all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Proc
         }
         a.push(all[at].clone())
         at += 1
+    }
+    if a.len() == 1 && a[0] == "--version" {
+        std.sys.Stdio.write_out("lottie $VERSION\n")?
+        return 0
     }
     if a.len() == 4 && a[0] == "batch" {
         if sets.cells.len() > 0 { fail Stop { message: "--set does not go with batch. Add a column to the data" } }
