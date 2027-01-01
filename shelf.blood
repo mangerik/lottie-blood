@@ -1,0 +1,174 @@
+/// The fonts installed on a system without fontconfig, such as Windows and macOS.
+namespace lottie
+
+/// One font of a font file. A collection (`.ttc`) has several.
+pub struct FontFace {
+    pub path: str,
+    /// Its place in a collection.
+    pub index: u64,
+    pub family: str,
+    pub style: str,
+    /// The family and full name for programs that only know four styles, and the PostScript name.
+    other_family: str,
+    full: str,
+    script: str,
+    weight: f64,
+    width: f64,
+    leans: bool,
+    pub variable: bool,
+}
+
+/// Every installed font, in the order of the folders.
+pub struct Shelf { pub faces: Vec<FontFace>, filled: bool }
+
+/// How many files and folders to look at, and how deep.
+priv const MOST_ENTRIES: u64 = 20_000
+priv const DEEPEST: u64 = 6
+priv const MOST_FACES: u64 = 64
+/// The largest table worth reading to learn a font's name.
+priv const MOST_BYTES: u64 = 262_144
+
+/// Families made to take up the same room, best known first.
+priv const TWINS: [[str; 3]; 3] = [
+    ["arial", "helvetica", "liberationsans"],
+    ["timesnewroman", "times", "liberationserif"],
+    ["couriernew", "courier", "liberationmono"],
+]
+/// What to draw with when nothing else fits.
+priv const PLAIN: [str; 6] = ["arial", "helvetica", "segoeui", "liberationsans", "dejavusans", "notosans"]
+
+pub fn Shelf.new() -> Shelf { Shelf { faces: [], filled: false } }
+
+/// Where this system keeps fonts.
+priv fn font_folders() -> Vec<str> needs { std.sys.Env } {
+    let home = std.sys.home_dir() ?? ""
+    let out: Vec<str> = []
+    if std.os.target() is .Windows {
+        let root = std.os.env("SystemRoot") catch { _ => "C:\\Windows" }
+        out.push("$root\\Fonts")
+        let local = std.os.env("LOCALAPPDATA") catch { _ => "" }
+        if local != "" { out.push("$local\\Microsoft\\Windows\\Fonts") }
+    } else if std.os.target() is .MacOs {
+        if home != "" { out.push("$home/Library/Fonts") }
+        for p in ["/Library/Fonts", "/System/Library/Fonts"] { out.push(p.clone()) }
+    } else {
+        if home != "" { out.push("$home/.local/share/fonts"); out.push("$home/.fonts") }
+        for p in ["/usr/local/share/fonts", "/usr/share/fonts"] { out.push(p.clone()) }
+    }
+    out
+}
+
+/// Looks through the system's fonts, the first time only.
+pub fn Shelf.fill(mut s: Shelf) needs { std.sys.Fs, std.sys.Env } {
+    if s.filled { return }
+    s.filled = true
+    let left = MOST_ENTRIES
+    for f in font_folders() { s.add_folder(f, 0, mut left) }
+}
+
+priv fn Shelf.add_folder(mut s: Shelf, folder: str, depth: u64, mut left: u64) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) catch { _ => return }
+    let names: Vec<(str, bool)> = [(e.name.clone(), e.kind == .Dir) for e in entries]
+    // The same choice on every run, whatever order the disk gives.
+    names.sort_by({ a, b => a.0.cmp(b.0) })
+    for n in names {
+        if left == 0 { return }
+        left -= 1
+        let (name, inner) = n
+        let path = "$folder/$name"
+        if inner { if depth < DEEPEST { s.add_folder(path, depth + 1, mut left) }; continue }
+        let low = name.lower()
+        if [".ttf", ".otf", ".ttc", ".otc"].any({ e => low.ends_with(e) }) { s.add_file(path) }
+    }
+}
+
+/// Adds the fonts of one file. Only reads the parts that name them.
+pub fn Shelf.add_file(mut s: Shelf, path: str) needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return }
+    let head = piece(fd, 0, 12 + MOST_FACES * 4)
+    let count: u64 = if u32_at(head, 0) == 0x7474_6366 { std.num.min<u64>(u32_at(head, 8), MOST_FACES) } else { 1 }
+    for i in 0..count {
+        let base = if u32_at(head, 0) == 0x7474_6366 { u32_at(head, 12 + i * 4) } else { 0 }
+        let list = piece(fd, base, 12 + 64 * 16)
+        // What is left of the font is a small one, with its names and styles only.
+        let small: Vec<u8> = [0u8 for _ in 0..12 + 4 * 16]
+        small[5] = 4u8
+        let k: u64 = 0
+        for tag in ["name", "OS/2", "head", "fvar"] {
+            let (at, size) = table_span(list, 0, tag)
+            if at != 0 && size <= MOST_BYTES {
+                let bytes = piece(fd, at, size)
+                let to = 12 + k * 16
+                let name = std.bytes.of_str(tag)
+                for j in 0..4u64 { small[to + j] = name[j] }
+                put_u32(mut small, to + 8, small.len())
+                put_u32(mut small, to + 12, bytes.len())
+                for b in bytes { small.push(b) }
+            }
+            k += 1
+        }
+        let drawn = table_at(list, 0, "glyf") != 0 || table_at(list, 0, "CFF ") != 0
+        if !drawn { continue }
+        if FontFace.read(small, path, i) is .Some(face) { s.faces.push(face.clone()) }
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn piece(fd: std.os.Fd, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    while out.len() < size {
+        let n = std.sys.Fs.read_at(fd, at + out.len(), size - out.len(), mut out) catch { _ => 0u64 }
+        if n == 0 { break }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn put_u32(mut d: Vec<u8>, at: u64, v: u64) {
+    for j in 0..4u64 { d[at + j] = ((v >> (24 - j * 8)) & 255).to_u8() }
+}
+
+/// Learns what a font is called from its tables.
+priv fn FontFace.read(d: [u8], path: str, index: u64) -> Option<FontFace> {
+    let other = name_at(d, 0, 1)
+    let family = name_at(d, 0, 16)
+    let style = name_at(d, 0, 17)
+    if family == "" { family = other.clone() }
+    if style == "" { style = name_at(d, 0, 2) }
+    // macOS hides its own fonts behind a dot.
+    if family == "" || family.starts_with(".") { return .None }
+    let (weight, width, leans) = own_style(d, 0)
+    .Some(FontFace {
+        path: path.clone(), index, family: move family, style: move style, other_family: move other, full: name_at(d, 0, 4), script: name_at(d, 0, 6),
+        weight, width, leans, variable: table_at(d, 0, "fvar") != 0,
+    })
+}
+
+/// The installed fonts to try for `f`, best first. They all have the same family.
+pub fn Shelf.closest(s: Shelf, f: FontRef) -> Vec<FontFace> {
+    let name = squash(f.name)
+    let want = squash(f.family)
+    let out: Vec<FontFace> = [a.clone() for a in s.faces if name != "" && squash(a.script) == name]
+    let families: Vec<str> = [want.clone()]
+    for t in TWINS { if t.any({ x => x == want }) { for x in t { families.push(x.clone()) } } }
+    for p in PLAIN { families.push(p.clone()) }
+    let (style, wish) = f.wanted()
+    for family in families {
+        if family == "" { continue }
+        let found: Vec<(f64, FontFace)> = [(a.distance(wish, style), a.clone()) for a in s.faces if squash(a.family) == family || squash(a.other_family) == family || squash(a.full) == family]
+        if found.len() == 0 { continue }
+        found.sort_by({ a, b => a.0.cmp(b.0) })
+        for a in found { out.push(a.1.clone()) }
+        break
+    }
+    out
+}
+
+/// How far a font is from the style that is asked for.
+priv fn FontFace.distance(a: FontFace, wish: Wish, style: str) -> f64 {
+    if !a.variable && style != "" && squash(a.style) == squash(style) && (wish.weight is .None || (wish.weight ?? 400.0) == a.weight) { return -1.0 }
+    let out: f64 = if a.leans == wish.slant { 0.0 } else { 2000.0 }
+    // A variable font can turn to most weights and widths.
+    if a.variable { return out + 0.5 }
+    out += std.f64.abs(a.weight - (wish.weight ?? 400.0))
+    out + std.f64.abs(a.width - (wish.width ?? 100.0)) * 10.0
+}

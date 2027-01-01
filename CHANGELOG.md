@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The program runs on Windows (x86-64) and macOS (Apple Silicon), and draws the same pictures as on Linux.
+- Installed fonts are found without fontconfig, and the right font of a collection (`.ttc`) is used.
+- FFmpeg is only started from the folders in `PATH`, never from the folder one works in.
+
 ## 0.2.0 (2027-01-01)
 
 Sound, and 3D that reaches across precomps.

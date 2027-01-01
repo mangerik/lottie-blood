@@ -1,0 +1,40 @@
+/// What differs between operating systems: paths, and how to find ffmpeg.
+namespace lottie
+
+/// Whether a relative path cannot leave the folder it starts in.
+pub fn stays_inside(path: str) -> bool { inside_folder(path, std.os.windows()) }
+
+pub fn inside_folder(path: str, windows: bool) -> bool {
+    if path.starts_with("/") || path.contains("\\") || path.contains(":") { return false }
+    !path.split("/").any { p => p == ".." || (windows && is_device(p)) }
+}
+
+/// Whether Windows takes a file name for a device, such as `con` or `COM1.png`. Reading one can wait forever.
+pub fn is_device(name: str) -> bool {
+    let stem = name.split(".")[0].trim().upper()
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$$", "CONOUT$$"].any({ n => n == stem }) { return true }
+    if !stem.starts_with("COM") && !stem.starts_with("LPT") { return false }
+    let digits: [str; 13] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"]
+    digits.any { d => d == stem[3..stem.len()] }
+}
+
+/// The folder part of a path, with the slash at its end.
+pub fn folder_of(path: str) -> str { folder_in(path, std.os.windows()) }
+
+pub fn folder_in(path: str, windows: bool) -> str {
+    let end: u64 = 0
+    let b = std.bytes.of_str(path)
+    for i in 0..b.len() { if b[i] == 47u8 || (windows && (b[i] == 92u8 || b[i] == 58u8)) { end = i + 1 } }
+    path[0..end].clone()
+}
+
+/// Whether a path says by itself where it starts.
+pub fn is_rooted(path: str, windows: bool) -> bool { path.starts_with("/") || (windows && (path.starts_with("\\") || path[0..std.num.min<u64>(path.len(), 3)].contains(":"))) }
+
+/// Starts ffmpeg from the folders in `PATH`. Left to itself, Windows would first take one from the
+/// folder that the program is used in.
+pub fn start_ffmpeg(c: std.sys.Command, how: std.sys.SpawnOptions) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let program = std.sys.which("ffmpeg", .BinaryOnly) ?? return .None
+    let child = std.sys.spawn_io(std.sys.Command { program: move program, ..c.clone() }, how) catch { _ => return .None }
+    .Some(move child)
+}

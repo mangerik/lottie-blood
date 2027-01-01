@@ -342,7 +342,7 @@ priv fn between(c: f64, a: f64, b: f64, da: f64, db: f64) -> f64 {
 // Styles.
 
 /// What a style's name asks for. `rest` is the part that says nothing known.
-priv struct Wish { weight: Option<f64>, width: Option<f64>, slant: bool, rest: str }
+pub struct Wish { weight: Option<f64>, width: Option<f64>, slant: bool, rest: str }
 
 /// Longer names come first, since they contain the others.
 priv const WEIGHTS: [(str, f64); 23] = [
@@ -396,7 +396,7 @@ priv fn style_in(name: str, family: str) -> str {
 
 /// The style a font entry asks for. Like in a browser, `fWeight` wins over the style's name, and the
 /// font's full name only counts when the style says nothing.
-priv fn FontRef.wanted(f: FontRef) -> (str, Wish) {
+pub fn FontRef.wanted(f: FontRef) -> (str, Wish) {
     let style = f.style.clone()
     let wish = wish_of(style)
     if wish.weight is .None && wish.width is .None && !wish.slant {

@@ -43,18 +43,20 @@ priv fn pixels_of(doc: Doc, frame: u64, opaque: bool) -> Result<Vec<u8>, svg.Err
 }
 
 /// A font that fontconfig knows. A `variable` one can turn to any style.
-priv struct Found { path: str, family: str, style: str, variable: bool }
+priv struct Found { path: str, face: u64, family: str, style: str, variable: bool }
 
 /// Asks fontconfig for the installed font closest to a pattern in its own notation.
 priv fn closest(pattern: str) -> Option<Found> needs { std.sys.Process } {
     let c = std.sys.command("fc-match")
-    for a in ["-f", "%{file}\n%{family[0]}\n%{variable}\n%{style[0]}\n", pattern.clone()] { std.sys.arg(mut c, a) }
+    for a in ["-f", "%{file}\n%{family[0]}\n%{variable}\n%{style[0]}\n%{index}\n", pattern.clone()] { std.sys.arg(mut c, a) }
     let out = std.sys.run_bytes(c, 65536) catch { _ => return .None }
     if !(out.status is .Code(0)) { return .None }
     let text = std.text.from_utf8_lossy(out.stdout)
     let lines = text.lines()
-    if lines.len() < 4 { return .None }
-    .Some(Found { path: lines[0].clone(), family: lines[1].clone(), style: lines[3].clone(), variable: lines[2] == "True" })
+    if lines.len() < 5 { return .None }
+    // The upper half is the style of a variable font.
+    let index = std.num.parse_u64(lines[4]) catch { _ => 0u64 }
+    .Some(Found { path: lines[0].clone(), face: index % 65536, family: lines[1].clone(), style: lines[3].clone(), variable: lines[2] == "True" })
 }
 
 /// The installed font closest to `f`. `format` can ask for more, in fontconfig's own notation.
@@ -83,8 +85,19 @@ priv fn substitute(f: FontRef, found: Found) -> Option<str> {
     .Some("font ${f.name} is not installed, drawn with ${found.family} $style")
 }
 
+/// Fonts that may do for `f`, best first. The closest one can be in a format that cannot be read.
+priv fn candidates(f: FontRef, mut shelf: Shelf) -> Vec<Found> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let out: Vec<Found> = []
+    // TrueType can always be read.
+    if std.os.target() is .Linux { for format in ["", ":fontformat=TrueType"] { if installed(f, format) is .Some(x) { out.push(x.clone()) } } }
+    if out.len() > 0 { return out }
+    shelf.fill()
+    for a in shelf.closest(f) { out.push(Found { path: a.path.clone(), face: a.index, family: a.family.clone(), style: a.style.clone(), variable: a.variable }) }
+    out
+}
+
 /// Finds a file for every font the text needs: one that was given, else the closest installed one.
-priv fn load_fonts(mut doc: Doc, given: [(str, str)]) needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+priv fn load_fonts(mut doc: Doc, given: [(str, str)], mut shelf: Shelf) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Stop } {
     for g in given {
         let (name, path) = g
         let bytes = std.sys.Fs.read(path) catch { _ => fail Stop { message: "cannot read $path" } }
@@ -92,12 +105,10 @@ priv fn load_fonts(mut doc: Doc, given: [(str, str)]) needs { std.sys.Fs, std.sy
         if !doc.set_font(name, move bytes) { fail Stop { message: "$path is not a TrueType or OpenType font" } }
     }
     for name in doc.missing_fonts() {
-        // The closest font may be in a format that cannot be read. TrueType always can.
-        for format in ["", ":fontformat=TrueType"] {
-            let i = doc.font_index(name) ?? break
-            let found = installed(doc.fonts[i], format) ?? continue
+        let i = doc.font_index(name) ?? continue
+        for found in candidates(doc.fonts[i], mut shelf) {
             let bytes = std.sys.Fs.read(found.path) catch { _ => continue }
-            if !doc.set_font(name, move bytes) { continue }
+            if !doc.set_face(name, move bytes, found.face) { continue }
             if substitute(doc.fonts[i], found) is .Some(note) { doc.warnings.push(note) }
             break
         }
@@ -120,11 +131,6 @@ priv fn load(path: str) -> Doc needs { std.sys.Fs } fails { Stop } {
         if !doc.set_image(name, bytes) { doc.warnings.push("image $name, which cannot be decoded") }
     }
     doc
-}
-
-/// Whether a relative path cannot leave the folder it starts in.
-pub fn stays_inside(path: str) -> bool {
-    !path.starts_with("/") && !path.contains("\\") && !path.contains(":") && !path.split("/").any { p => p == ".." }
 }
 
 priv fn save_frame(doc: Doc, n: u64, path: str) needs { std.sys.Fs } fails { Stop } {
@@ -176,10 +182,10 @@ priv fn render(doc: Doc, path: str, mix: [f32]) needs { std.sys.Fs, std.sys.Env,
     if problem is .Some(p) { fail Stop { message: p.message.clone() } }
 }
 
-priv fn film(doc: Doc, path: str, sound: Option<str>) needs { std.sys.Process, std.tasks.Tasks } fails { Stop } {
+priv fn film(doc: Doc, path: str, sound: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { Stop } {
     let total = doc.frames()
     if total == 0 { fail Stop { message: "the animation has no frames" } }
-    let child = std.sys.spawn_io(encoder(doc, path, sound), std.sys.SpawnOptions.piped()) catch { _ => fail Stop { message: "cannot start ffmpeg. Is it installed?" } }
+    let child = start_ffmpeg(encoder(doc, path, sound), std.sys.SpawnOptions.piped()) ?? fail Stop { message: "cannot start ffmpeg. Is it installed?" }
     let opaque = !path.ends_with(".webm")
     let problem: Option<str> = .None
     let at: u64 = 0
@@ -214,8 +220,6 @@ priv fn pair_of(text: str, option: str) -> (str, str) fails { Stop } {
 /// One set of values for a template: field names and what to put there.
 pub struct Record { cells: Vec<(str, str)> }
 
-priv fn folder_of(path: str) -> str { if path.contains("/") { path[0..(path.rfind("/") ?? 0) + 1].clone() } else { "" } }
-
 /// Puts `row` into `doc`. Pictures are read relative to `folder`. Columns that match no layer are
 /// skipped, unless `strict`.
 priv fn apply(mut doc: Doc, row: Record, folder: str, strict: bool) needs { std.sys.Fs } fails { Stop } {
@@ -234,7 +238,7 @@ priv fn apply(mut doc: Doc, row: Record, folder: str, strict: bool) needs { std.
             } else if value == "" {
                 doc.hide_image(name)
             } else {
-                let path = if value.starts_with("/") { value.clone() } else { "$folder$value" }
+                let path = if is_rooted(value, std.os.windows()) { value.clone() } else { "$folder$value" }
                 let bytes = std.sys.Fs.read(path) catch { _ => fail Stop { message: "cannot read $path" } }
                 if doc.replace_image(name, bytes) is .Some(why) { fail Stop { message: "$path $why" } }
             }
@@ -290,7 +294,7 @@ pub fn name_for(pattern: str, row: Record, number: u64) -> str {
             let code: u32 = c
             safe.push(if code < 32u32 || "/\\:*?\"<>|{}".contains(std.text.from_scalar(code)) { "-" } else { std.text.from_scalar(code) })
         }
-        if safe.starts_with(".") { safe = "-$safe" }
+        if safe.starts_with(".") || (std.os.windows() && is_device(safe)) { safe = "-$safe" }
         out = out.replace("{$name}", safe)
     }
     out
@@ -313,10 +317,11 @@ priv fn batch(template: str, data: str, pattern: str, fonts: [(str, str)]) needs
     // No column can change the sound.
     let mix: Vec<f32> = if has_sound(pattern) { mix_of(mut base, folder_of(template)) } else { [] }
     let told: Vec<str> = []
+    let shelf = Shelf.new()
     for i in 0..rows.len() {
         let doc = base.clone()
         apply(mut doc, rows[i], folder_of(data), false)?
-        load_fonts(mut doc, fonts)?
+        load_fonts(mut doc, fonts, mut shelf)?
         for w in doc.warnings { if !(told.any { x => x == w }) { std.sys.Stdio.eprintln("warning: $w"); told.push(w.clone()) } }
         render(doc, names[i], mix)?
         std.sys.Stdio.eprintln("${i + 1} of ${rows.len()}: ${names[i]}")
@@ -360,7 +365,7 @@ priv fn run(all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock,
         return 0
     }
     apply(mut doc, sets, "", true)?
-    load_fonts(mut doc, fonts)?
+    load_fonts(mut doc, fonts, mut Shelf.new())?
     if a[0] == "info" {
         std.sys.Stdio.write_out("${doc.w}x${doc.h}, ${doc.fps} fps, ${doc.frames()} frames, ${doc.layers.len()} layers\n")?
         let count = doc.score().sounds.len()

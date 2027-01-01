@@ -1,0 +1,44 @@
+namespace lottie
+
+test "a path in an animation cannot leave its folder" {
+    for ok in ["a.png", "images/a.png", "images/con.png"] { assert inside_folder(ok, false) }
+    for bad in ["/a.png", "../a.png", "a/../../b.png", "C:a.png", "..\\a.png", "a.png:x"] { assert !inside_folder(bad, false) && !inside_folder(bad, true) }
+    for bad in ["con", "images/NUL.png", "Com1.png", "lpt9", "aux .png", "nul.tar.gz", "com¹.png"] { assert !inside_folder(bad, true) }
+    for ok in ["combo.png", "COMB.png", "com10.png", "console.png", "null.png"] { assert inside_folder(ok, true) }
+}
+
+test "the folder of a path" {
+    assert folder_in("a/b/c.json", false) == "a/b/" && folder_in("c.json", false) == ""
+    assert folder_in("a\\c.json", false) == ""
+    assert folder_in("C:\\a\\c.json", true) == "C:\\a\\" && folder_in("C:\\a/c.json", true) == "C:\\a/" && folder_in("C:c.json", true) == "C:"
+    assert is_rooted("/a.png", false) && !is_rooted("C:\\a.png", false)
+    assert is_rooted("C:\\a.png", true) && is_rooted("\\a.png", true) && is_rooted("/a.png", true) && !is_rooted("a.png", true) && !is_rooted("", true)
+}
+
+priv fn font_face(family: str, style: str, weight: f64, leans: bool, variable: bool) -> FontFace {
+    FontFace { path: "$family $style", index: 0, family: family.clone(), style: style.clone(), other_family: "", full: "$family $style", script: "${family.replace(" ", "")}-${style.replace(" ", "")}", weight, width: 100.0, leans, variable }
+}
+
+priv fn picked(s: Shelf, name: str, family: str, style: str, weight: str) -> str {
+    let found = s.closest(FontRef { name: name.clone(), family: family.clone(), style: style.clone(), weight: weight.clone(), ascent: 0.0, file: .None })
+    if found.len() == 0 { "" } else { found[0].path.clone() }
+}
+
+test "the closest installed font" {
+    let s = Shelf.new()
+    assert picked(s, "A", "A", "Bold", "") == ""
+    for f in [font_face("Arial", "Regular", 400.0, false, false), font_face("Arial", "Bold", 700.0, false, false), font_face("Arial", "Bold Italic", 700.0, true, false),
+        font_face("Inter", "Light", 300.0, false, false), font_face("Inter", "Black", 900.0, false, false), font_face("Vary", "Regular", 400.0, false, true), font_face("Vary", "Italic", 400.0, true, true)] { s.faces.push(f.clone()) }
+    assert picked(s, "Inter-Black", "Inter", "Black", "") == "Inter Black"
+    assert picked(s, "x", "Inter", "Regular", "") == "Inter Light"
+    assert picked(s, "x", "Inter", "Bold", "") == "Inter Black"
+    assert picked(s, "x", "Inter", "", "900") == "Inter Black"
+    // The PostScript name is the surest.
+    assert picked(s, "Arial-BoldItalic", "Something", "", "") == "Arial Bold Italic"
+    assert picked(s, "x", "ARIAL", "Bold", "") == "Arial Bold"
+    // Made to take up the same room.
+    assert picked(s, "LiberationSans-Bold", "Liberation Sans", "Bold", "") == "Arial Bold"
+    assert picked(s, "x", "Helvetica", "Regular", "") == "Arial Regular"
+    assert picked(s, "x", "Nowhere", "Bold", "") == "Arial Bold"
+    assert picked(s, "x", "Vary", "Bold Italic", "") == "Vary Italic" && picked(s, "x", "Vary", "Bold", "") == "Vary Regular"
+}

@@ -1,0 +1,111 @@
+name: Build
+
+# Builds and tests the program on each system, and keeps the results to download.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.26
+  PYTHONUTF8: 1
+
+jobs:
+  unix:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, runner: ubuntu-24.04, blood: linux-x86_64, sha: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 }
+          - { name: macos-arm64, runner: macos-15, blood: macos-arm64, sha: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-${{ matrix.blood }}.tar.gz"
+          echo "${{ matrix.sha }}  $RUNNER_TEMP/blood.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/blood" && tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          dirname "$(find "$RUNNER_TEMP/blood" -type f -name blood | head -1)" >> "$GITHUB_PATH"
+      - name: Install FFmpeg
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -q && sudo apt-get install -qy ffmpeg lld fonts-liberation fontconfig
+          else brew install -q ffmpeg; fi
+      - run: blood --version && clang --version
+      - run: blood check
+      - run: blood test
+      - run: mkdir -p build && blood build lottie.main --release -o build/lottie
+      - run: python3 tools/smoke.py build/lottie "$RUNNER_TEMP/smoke"
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with: { name: "frames-${{ matrix.name }}", path: "${{ runner.temp }}/smoke/**/*.png" }
+      - uses: actions/upload-artifact@v7
+        with: { name: "lottie-${{ matrix.name }}", path: build/lottie }
+
+  windows:
+    name: windows-x86_64
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run: { shell: pwsh }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          curl.exe -fsSL --retry 3 -o "$env:RUNNER_TEMP/install.ps1" "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1"
+          & "$env:RUNNER_TEMP/install.ps1" -Version $env:BLOOD_VERSION -ExpectedSha256 99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb -InstallRoot "$env:RUNNER_TEMP\blood" -NoPathUpdate
+          (Get-ChildItem "$env:RUNNER_TEMP\blood" -Recurse -Filter blood.exe | Select-Object -First 1).DirectoryName >> $env:GITHUB_PATH
+      - name: Install FFmpeg
+        run: choco install ffmpeg -y --no-progress
+      - run: blood --version; clang --version
+      - run: blood check
+      - run: blood test
+      - run: tools/build_windows.ps1
+      - name: The program must not need a DLL that Windows does not come with
+        run: |
+          $dlls = & llvm-readobj --coff-imports build/lottie.exe | Select-String 'Name: (.*\.dll)' | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique
+          $dlls
+          if (-not $dlls -or ($dlls -match '(?i)vcruntime|msvcp')) { throw 'unexpected DLLs' }
+      - run: python tools/smoke.py build/lottie.exe "$env:RUNNER_TEMP/smoke"
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with: { name: frames-windows-x86_64, path: "${{ runner.temp }}/smoke/**/*.png" }
+      - uses: actions/upload-artifact@v7
+        with: { name: lottie-windows-x86_64, path: build/lottie.exe }
+
+  elsewhere:
+    name: ${{ matrix.name }} on ${{ matrix.runner }}
+    needs: [unix, windows]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x86_64, runner: windows-2022, ffmpeg: choco install ffmpeg -y --no-progress, program: lottie.exe }
+          - { name: macos-arm64, runner: macos-26, ffmpeg: brew install -q ffmpeg, program: lottie }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: "lottie-${{ matrix.name }}", path: build }
+      - run: ${{ matrix.ffmpeg }}
+      - if: runner.os == 'macOS'
+        run: chmod +x build/lottie
+      - run: python3 tools/smoke.py build/${{ matrix.program }} "${{ runner.temp }}/smoke"
+
+  same:
+    name: The same pictures everywhere
+    needs: [unix, windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { pattern: frames-*, path: all }
+      # Two texts in `expressions` use a font of the system.
+      - run: |
+          test "$(ls all/frames-linux-x86_64/frames | wc -l)" -ge 80
+          for other in macos-arm64 windows-x86_64; do diff -r -x 'expressions-*' all/frames-linux-x86_64/frames "all/frames-$other/frames"; done

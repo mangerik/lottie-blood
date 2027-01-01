@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
-# Packs build/lottie and build/lottie.wasm into build/release, ready to upload. Build both first.
+# Packs a release into build/release, ready to upload. Before it, build build/lottie and build/lottie.wasm,
+# and put the programs that the Build workflow made for this commit in build/ports:
+#   gh run download RUN --dir build/ports --pattern 'lottie-*'
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version=$(sed -n 's/.*version: "\(.*\)".*/\1/p' package.blood)
 [ "$(build/lottie --version)" = "lottie $version" ] || { echo "build/lottie is not version $version"; exit 1; }
 grep -q "^## $version " CHANGELOG.md || { echo "CHANGELOG.md has no entry for $version"; exit 1; }
+mac=build/ports/lottie-macos-arm64/lottie
+windows=build/ports/lottie-windows-x86_64/lottie.exe
+for f in "$mac" "$windows"; do grep -aqF "$version" "$f" || { echo "$f is missing or not version $version"; exit 1; }; done
+chmod +x "$mac"
 blood=$(dirname "$(readlink -f "$(command -v blood)")")
 out=build/release
 
@@ -15,9 +21,14 @@ pack() {
     cp "$@" LICENSE CHANGELOG.md "$dir/"
     cp "$blood/LICENSE" "$dir/licenses/blood.txt"
     cp "$blood/THIRD-PARTY-NOTICES.md" "$blood/UNICODE-LICENSE.txt" "$dir/licenses/"
-    tar -C "$out" --sort=name --owner=0 --group=0 --numeric-owner -czf "$dir.tar.gz" "$(basename "$dir")"
+    case $dir in
+        *windows*) (cd "$out" && python3 -m zipfile -c "$(basename "$dir").zip" "$(basename "$dir")") ;;
+        *) tar -C "$out" --sort=name --owner=0 --group=0 --numeric-owner -czf "$dir.tar.gz" "$(basename "$dir")" ;;
+    esac
 }
 pack "lottie-blood-$version-linux-x86_64" build/lottie README.md
+pack "lottie-blood-$version-macos-arm64" "$mac" README.md
+pack "lottie-blood-$version-windows-x86_64" "$windows" README.md
 pack "lottie-blood-$version-web" build/lottie.wasm web/player.js
 cd "$out"
-sha256sum "lottie-blood-$version-linux-x86_64.tar.gz" "lottie-blood-$version-web.tar.gz" | tee SHA256SUMS
+sha256sum "lottie-blood-$version-"*.tar.gz "lottie-blood-$version-"*.zip | tee SHA256SUMS

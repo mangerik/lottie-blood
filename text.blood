@@ -189,8 +189,11 @@ priv fn Doc.fonts_wanted(d: Doc, list: [Layer], mut out: Vec<str>) {
 
 /// Supplies the font file for the font called `name` in the animation. The style that the animation asks
 /// for decides how a variable font looks.
-pub fn Doc.set_font(mut d: Doc, name: str, move bytes: Vec<u8>) -> bool {
-    let .Some(font) = Font.parse(move bytes) else { return false }
+pub fn Doc.set_font(mut d: Doc, name: str, move bytes: Vec<u8>) -> bool { d.set_face(name, move bytes, 0) }
+
+/// The same, with font number `face` of a collection.
+pub fn Doc.set_face(mut d: Doc, name: str, move bytes: Vec<u8>, face: u64) -> bool {
+    let .Some(font) = Font.parse_face(move bytes, face) else { return false }
     let i = d.font_index(name) ?? return false
     font.turn_to(d.fonts[i])
     if d.fonts[i].ascent == 0.0 { d.fonts[i].ascent = font.ascent * 100.0 }

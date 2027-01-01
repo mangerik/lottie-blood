@@ -47,8 +47,13 @@ priv fn table_span(d: [u8], base: u64, tag: str) -> (u64, u64) {
 }
 
 /// Reads a `.ttf` or `.otf`, or the first font of a `.ttc`. None for other formats.
-pub fn Font.parse(move data: Vec<u8>) -> Option<Font> {
-    let base: u64 = if u32_at(data, 0) == 0x7474_6366 { u32_at(data, 12) } else { 0 }
+pub fn Font.parse(move data: Vec<u8>) -> Option<Font> { Font.parse_face(move data, 0) }
+
+/// The same, for a later font of a `.ttc`.
+pub fn Font.parse_face(move data: Vec<u8>, face: u64) -> Option<Font> {
+    let several = u32_at(data, 0) == 0x7474_6366
+    if several && face >= u32_at(data, 8) { return .None }
+    let base: u64 = if several { u32_at(data, 12 + face * 4) } else { 0 }
     let head = table_at(data, base, "head")
     let hhea = table_at(data, base, "hhea")
     let maxp = table_at(data, base, "maxp")

@@ -60,7 +60,12 @@ blood build lottie.main --release -o build/lottie
 ./build/lottie render samples/adrock.json adrock.mp4
 ```
 
-It has been built and tested on Linux x86-64. The result needs a processor with AVX2, like the download does. For an older one, set `BLOOD_CPU=generic` when you build.
+Every change is built and tested on Linux (x86-64), macOS 15 (Apple Silicon) and Windows Server 2025 (x86-64), and draws the same pictures on all three.
+
+- **macOS:** Apple's command line tools have the compiler: `xcode-select --install`. Macs with Intel processors are not supported, as Blood has no compiler for them.
+- **Windows:** install what the [Blood guide for Windows](https://github.com/anomalyco/blood/blob/v0.0.26/docs/windows-bootstrap.md) lists, then run `tools/build_windows.ps1` in place of the last two commands. It makes `build/lottie.exe`, which needs no other DLLs.
+
+On x86-64 the result needs a processor with AVX2, like the download does. For an older one, set `BLOOD_CPU=generic` when you build.
 
 ## Command line
 
@@ -82,7 +87,7 @@ WebM keeps transparency. MP4 and GIF are drawn on white. MP4 and WebM carry the 
 
 Images and sounds can be inside the JSON or beside it. Files are only read from the animation's own folder and the folders in it.
 
-Text is drawn from the letter shapes in the JSON when the file has them. Otherwise it needs a TrueType or OpenType font, from `--font` or, failing that, the closest one installed on the system. A variable font is drawn at the weight, width and slant that the animation asks for. Text drawn from a font file uses the font's own kerning, and joins letters such as `fi` when they are not spaced or animated one by one. lottie-web does neither, so such text can be slightly narrower here.
+Text is drawn from the letter shapes in the JSON when the file has them. Otherwise it needs a TrueType or OpenType font, from `--font` or, failing that, the closest one installed on the system. Results can therefore differ a little between computers that have different fonts. A variable font is drawn at the weight, width and slant that the animation asks for. Text drawn from a font file uses the font's own kerning, and joins letters such as `fi` when they are not spaced or animated one by one. lottie-web does neither, so such text can be slightly narrower here.
 
 ## Templates
 
@@ -258,10 +263,11 @@ blood test
 | `template.blood` | Replacing text, pictures and colors |
 | `picture.blood` | Image loading, scaling and sampling |
 | `render.blood` | Layers, masks, mattes and painting |
+| `shelf.blood`, `system.blood` | Installed fonts on Windows and macOS, paths, and starting FFmpeg |
 | `budget.blood` | How much work one frame may take |
 | `main.blood` | The command line |
 | `web/` | WebAssembly exports, JavaScript player and demo |
-| `tools/` | Web build, sample generators and image comparison |
+| `tools/` | Web and Windows builds, a test of the whole program, sample generators and image comparison |
 
 To repeat the accuracy check, draw reference frames with `tools/reference.py`, which needs Chromium and lottie-web, then compare them:
 
@@ -274,7 +280,7 @@ tools/check.sh "$PWD/ref"
 
 `tools/check.sh` needs Python with NumPy and Pillow, and writes side-by-side sheets next to the results.
 
-`tools/release.sh` packs a release. Changes are listed in the [changelog](CHANGELOG.md).
+`python3 tools/smoke.py build/lottie OUT` uses the built program the way people do. `tools/release.sh` packs a release. Changes are listed in the [changelog](CHANGELOG.md), and plans in the [roadmap](ROADMAP.md).
 
 Bug reports are most useful with the Lottie file attached and the frame number that looks wrong.
 

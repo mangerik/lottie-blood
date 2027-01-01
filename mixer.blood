@@ -51,18 +51,19 @@ pub fn decoder(path: str, kind: SoundKind, from: u64, to: u64) -> std.sys.Comman
 }
 
 /// A temporary file for ffmpeg to read.
-pub linear struct Scratch { file: std.fs_ops.TempFile, fd: std.os.Fd, path: str }
+pub linear struct Scratch { file: std.fs_ops.TempFile, fd: Option<std.os.Fd>, path: str }
 
 /// Makes one. On Linux it loses its name right away and ffmpeg opens it through this program's
 /// list of open files, so that nothing stays behind however this program ends.
 pub fn Scratch.new() -> Option<Scratch> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let file = std.fs_ops.TempFile.create("lottie") catch { _ => return .None }
     let name = file.path().clone()
+    if !(std.os.target() is .Linux) { return .Some(Scratch { file: move file, fd: .None, path: move name }) }
     let fd = std.sys.Fs.open(name, .Read) catch { _ => { std.fs_ops.TempFile.remove(move file); return .None } }
     let open = "/proc/${std.sys.Process.pid()}/fd/${fd.borrow().raw_fd()}"
-    if !(std.sys.Fs.exists(open) catch { _ => false }) { return .Some(Scratch { file: move file, fd: move fd, path: move name }) }
+    if !(std.sys.Fs.exists(open) catch { _ => false }) { return .Some(Scratch { file: move file, fd: .Some(move fd), path: move name }) }
     std.sys.Fs.remove(name) catch { _ => {} }
-    .Some(Scratch { file: move file, fd: move fd, path: move open })
+    .Some(Scratch { file: move file, fd: .Some(move fd), path: move open })
 }
 
 pub fn Scratch.write(s: Scratch, bytes: [u8]) -> bool needs { std.sys.Fs } { try { s.file.write_all(bytes)?; true } catch { _ => false } }
@@ -72,7 +73,7 @@ pub fn Scratch.place(s: Scratch) -> str { s.path.clone() }
 
 pub fn Scratch.close(move s: Scratch) needs { std.sys.Fs } {
     let Scratch { file, fd, .. } = move s
-    std.sys.Fs.close_quiet(move fd)
+    match fd { .Some(f) => std.sys.Fs.close_quiet(move f), .None => {} }
     std.fs_ops.TempFile.remove(move file)
 }
 
@@ -95,9 +96,9 @@ pub fn Pcm.of_wav(move bytes: Vec<u8>) -> Option<Pcm> {
 
 /// Runs `c` and returns what it writes, at most `limit` bytes, or tells why not. It is stopped
 /// when `time` runs out, which is in milliseconds and goes down by what it took.
-priv fn output_of(c: std.sys.Command, limit: u64, mut time: u64) -> Result<Vec<u8>, str> needs { std.sys.Process, std.sys.Clock } {
+priv fn output_of(c: std.sys.Command, limit: u64, mut time: u64) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, ..std.sys.SpawnOptions.piped() }
-    let child = std.sys.spawn_io(c, how) catch { _ => return .Err("because ffmpeg cannot be started") }
+    let child = start_ffmpeg(c, how) ?? return .Err("because ffmpeg cannot be started")
     let begin = std.sys.Clock.now()
     let all = time * 1_000_000
     let out = std.bytes.Bytes.new()
