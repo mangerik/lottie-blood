@@ -1,9 +1,27 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2027-01-01)
 
-- Audio: MP4 and WebM videos carry the animation's sound, and the browser player plays it in sync, with `loadSounds`, `setSound`, `volume` and `muted`.
-- Collapsed precomps share the camera, depth order and crossings of the composition around them.
+Sound, and 3D that reaches across precomps.
+
+### Added
+
+- **Audio in videos:** MP4 and WebM carry the animation's sound, also in batches. GIF stays silent.
+- **Audio in the browser:** the player keeps sound in step with the picture, with `loadSounds`, `setSound`, `volume`, `muted` and `hasSound`.
+- **Formats:** MP3, WAV, Ogg, Opus, FLAC and AAC, inside the JSON or beside it.
+- **Timing and volume:** trimmed, stretched, time-remapped and nested sounds, and animated volume, in percent or decibels.
+- **Collapsed precomps:** their layers share the camera, depth order and crossings of the composition around them.
+
+### Known gaps
+
+- Sound after the first ten minutes is left out, with a warning.
+- Stretched sound changes its pitch.
+- Browser sound has only been tested in Chromium.
+- Lights, which the After Effects exporter leaves out, wiggle paths and other effects.
+- Variable fonts with CFF2 outlines.
+- Set matte uses only the alpha of the other layer.
+- Reading a very large file can take several gigabytes of memory. The work limit covers drawing, not reading.
+- Results are compared with lottie-web, not with After Effects.
 
 ## 0.1.0 (2026-12-31)
 

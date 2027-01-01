@@ -38,9 +38,9 @@ Lottie Blood reads [Lottie](https://lottie.github.io) (Bodymovin) JSON and draws
 The [latest release](https://github.com/mangerik/lottie-blood/releases/latest) has a ready-made program for Linux x86-64 and the WebAssembly module with its player.
 
 ```sh
-curl -LO https://github.com/mangerik/lottie-blood/releases/download/v0.1.0/lottie-blood-0.1.0-linux-x86_64.tar.gz
-tar xzf lottie-blood-0.1.0-linux-x86_64.tar.gz
-./lottie-blood-0.1.0-linux-x86_64/lottie --version
+curl -LO https://github.com/mangerik/lottie-blood/releases/download/v0.2.0/lottie-blood-0.2.0-linux-x86_64.tar.gz
+tar xzf lottie-blood-0.2.0-linux-x86_64.tar.gz
+./lottie-blood-0.2.0-linux-x86_64/lottie --version
 ```
 
 The program needs a processor with AVX2, which most have had since about 2013, and glibc 2.34 or newer, as in Ubuntu 22.04 and Debian 12. Writing video files also needs [FFmpeg](https://ffmpeg.org).
