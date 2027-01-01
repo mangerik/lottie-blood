@@ -1,10 +1,31 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2027-01-01)
 
-- The program runs on Windows (x86-64) and macOS (Apple Silicon), and draws the same pictures as on Linux.
-- Installed fonts are found without fontconfig, and the right font of a collection (`.ttc`) is used.
+Programs for Windows and macOS.
+
+### Added
+
+- **Windows and macOS:** ready-made programs for Windows (x86-64) and macOS (Apple Silicon), which draw the same pictures as on Linux.
+- **Installed fonts:** they are found without fontconfig, and the right font of a collection (`.ttc`) is used.
+
+### Changed
+
 - FFmpeg is only started from the folders in `PATH`, never from the folder one works in.
+
+### Known gaps
+
+- The programs are not signed, so Windows and macOS may warn before the first start.
+- The Windows program has been tested on Windows Server 2022 and 2025, not on Windows 10 or 11.
+- There is no program for Macs with Intel processors.
+- Sound after the first ten minutes is left out, with a warning.
+- Stretched sound changes its pitch.
+- Browser sound has only been tested in Chromium.
+- Lights, which the After Effects exporter leaves out, wiggle paths and other effects.
+- Variable fonts with CFF2 outlines.
+- Set matte uses only the alpha of the other layer.
+- Reading a very large file can take several gigabytes of memory. The work limit covers drawing, not reading.
+- Results are compared with lottie-web, not with After Effects.
 
 ## 0.2.0 (2027-01-01)
 

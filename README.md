@@ -35,15 +35,32 @@ Lottie Blood reads [Lottie](https://lottie.github.io) (Bodymovin) JSON and draws
 
 ### Download
 
-The [latest release](https://github.com/mangerik/lottie-blood/releases/latest) has a ready-made program for Linux x86-64 and the WebAssembly module with its player.
+| System | File | Needs |
+|---|---|---|
+| Linux, x86-64 | [lottie-blood-0.3.0-linux-x86_64.tar.gz](https://github.com/mangerik/lottie-blood/releases/download/v0.3.0/lottie-blood-0.3.0-linux-x86_64.tar.gz) | glibc 2.34 or newer, as in Ubuntu 22.04 and Debian 12 |
+| macOS, Apple Silicon | [lottie-blood-0.3.0-macos-arm64.tar.gz](https://github.com/mangerik/lottie-blood/releases/download/v0.3.0/lottie-blood-0.3.0-macos-arm64.tar.gz) | macOS 15 or newer |
+| Windows, x86-64 | [lottie-blood-0.3.0-windows-x86_64.zip](https://github.com/mangerik/lottie-blood/releases/download/v0.3.0/lottie-blood-0.3.0-windows-x86_64.zip) | Windows 10 or newer |
+| Browser | [lottie-blood-0.3.0-web.tar.gz](https://github.com/mangerik/lottie-blood/releases/download/v0.3.0/lottie-blood-0.3.0-web.tar.gz) | See [Browser](#browser) |
+
+On Linux, and on macOS with `macos-arm64` in place of `linux-x86_64`:
 
 ```sh
-curl -LO https://github.com/mangerik/lottie-blood/releases/download/v0.2.0/lottie-blood-0.2.0-linux-x86_64.tar.gz
-tar xzf lottie-blood-0.2.0-linux-x86_64.tar.gz
-./lottie-blood-0.2.0-linux-x86_64/lottie --version
+curl -LO https://github.com/mangerik/lottie-blood/releases/download/v0.3.0/lottie-blood-0.3.0-linux-x86_64.tar.gz
+tar xzf lottie-blood-0.3.0-linux-x86_64.tar.gz
+./lottie-blood-0.3.0-linux-x86_64/lottie --version
 ```
 
-The program needs a processor with AVX2, which most have had since about 2013, and glibc 2.34 or newer, as in Ubuntu 22.04 and Debian 12. Writing video files also needs [FFmpeg](https://ffmpeg.org).
+On Windows, in PowerShell:
+
+```powershell
+curl.exe -LO https://github.com/mangerik/lottie-blood/releases/download/v0.3.0/lottie-blood-0.3.0-windows-x86_64.zip
+Expand-Archive lottie-blood-0.3.0-windows-x86_64.zip .
+.\lottie-blood-0.3.0-windows-x86_64\lottie.exe --version
+```
+
+Writing video files also needs [FFmpeg](https://ffmpeg.org) in the `PATH`. The x86-64 programs need a processor with AVX2, which most have had since about 2013.
+
+The programs are not signed, so a copy downloaded with a browser may be stopped at first. `SHA256SUMS` in the [release](https://github.com/mangerik/lottie-blood/releases/latest) has the checksums to compare with. Then, on macOS, run `xattr -d com.apple.quarantine lottie` in the program's folder. On Windows, choose **More info** and **Run anyway**.
 
 ### Build from source
 

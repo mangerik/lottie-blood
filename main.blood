@@ -2,7 +2,7 @@
 namespace lottie
 
 /// The same as in `package.blood`.
-priv const VERSION: str = "0.2.0"
+priv const VERSION: str = "0.3.0"
 
 priv const USAGE: str = r"usage:
   lottie info FILE.json
